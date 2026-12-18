@@ -1,0 +1,358 @@
+"""SQLite 数据层（标准库 sqlite3，无 ORM）。"""
+import json
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("NETOPS_DATA_DIR", PROJECT_ROOT / "data"))
+DB_PATH = DATA_DIR / "netops.db"
+CONFIG_DIR = DATA_DIR / "configs"
+
+_lock = threading.Lock()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    pw_salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    kdf_salt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    vendor TEXT NOT NULL,
+    model TEXT DEFAULT '',
+    ip TEXT NOT NULL,
+    port INTEGER DEFAULT 22,
+    username TEXT DEFAULT '',
+    password_enc TEXT DEFAULT '',
+    group_name TEXT DEFAULT '默认分组',
+    is_mock INTEGER DEFAULT 0,
+    mock_key TEXT DEFAULT '',
+    remark TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inspections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT DEFAULT '',
+    status TEXT DEFAULT 'running',
+    summary_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS inspection_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inspection_id INTEGER NOT NULL REFERENCES inspections(id),
+    device_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT DEFAULT '{}',
+    raw_json TEXT DEFAULT '{}',
+    anomalies_json TEXT DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS config_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    size INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    username TEXT DEFAULT '',
+    action TEXT NOT NULL,
+    detail TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- ===== v1.0 完整版新增表 =====
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'inspection',   -- inspection | backup | report_weekly | report_monthly
+    device_ids_json TEXT DEFAULT '[]',          -- 空数组表示全部设备
+    template_id INTEGER,
+    schedule_type TEXT NOT NULL DEFAULT 'daily',-- daily | weekly | interval
+    time_of_day TEXT DEFAULT '08:00',
+    weekday INTEGER DEFAULT 1,                  -- 1=周一 ... 7=周日
+    interval_hours REAL DEFAULT 24,
+    enabled INTEGER DEFAULT 1,
+    last_run_at TEXT DEFAULT '',
+    last_result TEXT DEFAULT '',
+    next_run_at TEXT DEFAULT '',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inspection_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    thresholds_json TEXT DEFAULT '{}',
+    is_default INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'warn',         -- warn | crit
+    category TEXT DEFAULT '',
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    detail TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'unread',      -- unread | acked | recovered
+    source TEXT DEFAULT '',                     -- inspection | health | optical | compliance | system
+    dedup_key TEXT DEFAULT '',
+    acked_by TEXT DEFAULT '',
+    acked_at TEXT DEFAULT '',
+    recovered_at TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS compliance_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_key TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    severity TEXT DEFAULT 'medium',             -- high | medium | low
+    check_type TEXT NOT NULL DEFAULT 'require', -- require 必须出现 | forbid 不得出现
+    patterns_json TEXT NOT NULL DEFAULT '[]',   -- 正则列表，任一命中即视为出现
+    enabled INTEGER DEFAULT 1,
+    weight INTEGER DEFAULT 10
+);
+CREATE TABLE IF NOT EXISTS compliance_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT DEFAULT '',
+    score REAL,
+    summary_json TEXT DEFAULT '{}',
+    trigger TEXT DEFAULT 'manual'
+);
+CREATE TABLE IF NOT EXISTS compliance_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES compliance_runs(id),
+    device_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
+    rule_key TEXT NOT NULL,
+    rule_name TEXT NOT NULL,
+    severity TEXT DEFAULT 'medium',
+    passed INTEGER NOT NULL,
+    evidence TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS deploy_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    created_by TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    config_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',       -- draft | running | done | partial | failed | rolled_back
+    summary_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS deploy_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES deploy_jobs(id),
+    device_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',     -- pending | success | failed | rolled_back
+    pre_backup_id INTEGER,
+    output TEXT DEFAULT '',
+    verify_diff TEXT DEFAULT '',
+    error TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS topology_overrides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,                         -- add_link | remove_link | hide_node
+    source TEXT DEFAULT '',
+    target TEXT DEFAULT '',
+    source_interface TEXT DEFAULT '',
+    target_interface TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS traffic_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    device_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
+    interface TEXT NOT NULL,
+    in_bps REAL DEFAULT 0,
+    out_bps REAL DEFAULT 0,
+    in_errors INTEGER DEFAULT 0,
+    out_errors INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS kb_docs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    filetype TEXT DEFAULT '',
+    size INTEGER DEFAULT 0,
+    chunk_count INTEGER DEFAULT 0,
+    embed_status TEXT DEFAULT 'bm25',           -- bm25 | embedded
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kb_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id INTEGER NOT NULL REFERENCES kb_docs(id),
+    idx INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    embedding_json TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,                         -- weekly | monthly
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    content_md TEXT NOT NULL DEFAULT '',
+    summary_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    success INTEGER NOT NULL,
+    ip TEXT DEFAULT ''
+);
+"""
+
+# 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
+MIGRATION_COLUMNS = [
+    ("users", "role", "TEXT DEFAULT 'admin'"),
+    ("users", "wrapped_key", "TEXT DEFAULT ''"),  # 管理员设备凭证密钥的包装副本（用本人密码派生密钥加密）
+    ("devices", "tags", "TEXT DEFAULT ''"),
+    ("devices", "status", "TEXT DEFAULT 'unknown'"),
+    ("devices", "last_seen", "TEXT DEFAULT ''"),
+    ("devices", "last_check", "TEXT DEFAULT ''"),
+    ("inspections", "template_id", "INTEGER"),
+    ("inspections", "trigger", "TEXT DEFAULT 'manual'"),
+    ("config_backups", "source", "TEXT DEFAULT 'manual'"),
+]
+
+DEFAULT_SETTINGS = {
+    "cpu_warn": "80",
+    "cpu_crit": "90",
+    "mem_warn": "85",
+    "mem_crit": "95",
+    "err_warn": "100",
+    "err_crit": "1000",
+    # LLM 配置：每种提供方独立保存（llm_<provider>_base_url/model/api_key_enc），
+    # 默认值在 app/llm.py 的 PROVIDERS 中，环境变量 NETOPS_LLM_* 可作初始值
+    "llm_provider": "ollama",
+    # 告警通知
+    "alert_notify_enabled": "0",
+    "alert_notify_min_level": "crit",      # warn | crit
+    "alert_silence_start": "",             # HH:MM，留空不静默
+    "alert_silence_end": "",
+    "alert_smtp_host": "",
+    "alert_smtp_port": "465",
+    "alert_smtp_user": "",
+    "alert_smtp_password_enc": "",
+    "alert_smtp_from": "",
+    "alert_smtp_to": "",
+    "alert_smtp_ssl": "1",
+    "alert_webhook_type": "wecom",         # wecom 企业微信 | generic 通用JSON | dingtalk | feishu
+    "alert_webhook_url": "",
+    # 探活与会话
+    "health_interval_min": "5",
+    "session_timeout_min": "720",
+    # 光功率阈值（dBm，收光低于此值告警）
+    "opt_rx_warn": "-24",
+    "opt_rx_crit": "-28",
+    # 知识库 embedding 模型（Ollama）
+    "kb_embedding_model": "nomic-embed-text",
+}
+
+
+def _ensure_columns(conn) -> None:
+    for table, column, ddl in MIGRATION_COLUMNS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if cols and column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def init_db() -> None:
+    with _lock:
+        conn = connect()
+        try:
+            conn.executescript(SCHEMA)
+            _ensure_columns(conn)
+            for k, v in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v)
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def query(sql: str, params=()) -> list[dict]:
+    conn = connect()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def query_one(sql: str, params=()):
+    rows = query(sql, params)
+    return rows[0] if rows else None
+
+
+def execute(sql: str, params=()) -> int:
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+
+
+def get_settings() -> dict:
+    return {r["key"]: r["value"] for r in query("SELECT key, value FROM settings")}
+
+
+def set_setting(key: str, value: str) -> None:
+    execute(
+        "INSERT INTO settings(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+def audit(username: str, action: str, detail: str = "") -> None:
+    execute(
+        "INSERT INTO audit_logs(ts, username, action, detail) VALUES (?, ?, ?, ?)",
+        (now_iso(), username or "", action, detail[:2000]),
+    )
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def loads(text: str, default):
+    try:
+        return json.loads(text) if text else default
+    except (ValueError, TypeError):
+        return default

@@ -1,0 +1,183 @@
+# 架构说明（NetOps Lite）
+
+给二次开发/调优的人看：模块怎么分、数据怎么流、安全红线怎么落地、
+新厂商/新工具怎么扩展。部署问题看 [DEPLOY.md](DEPLOY.md)。
+
+## 总体形态
+
+单进程单机应用：FastAPI 后端同时托管前端单页，SQLite 存结构化数据，
+配置备份存本地文件，设备采集走 SSH，大模型走 HTTP API（本地 Ollama 或云端）。
+无消息队列、无外部服务依赖，`python run.py` 一个进程跑全部。
+
+```
+浏览器（static/index.html 单页）
+        │  HTTP / JSON（session cookie 鉴权）
+        ▼
+app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校验、组装响应）
+   ├── app/inspection.py ── 巡检引擎（模板/并发采集/规则判定/趋势/导出/拓扑/批量备份）
+   ├── app/scheduler.py ─── 进程内定时调度（巡检/备份/报表计划，30 秒轮询）
+   ├── app/discovery.py ─── 网段扫描发现（TCP 探测 + SSH banner 识别厂商）
+   ├── app/devices_io.py ── CSV 批量导入 + 定时探活（离线/恢复触发告警）
+   ├── app/alerts.py ────── 告警中心（去重/确认/恢复/静默）+ 邮件/Webhook 通知
+   ├── app/compliance.py ── 配置合规基线检查（正则规则库 + 加权得分）
+   ├── app/deploy.py ────── 配置下发门禁（回滚点/二次确认/校验/一键回滚）
+   ├── app/playbooks.py ─── 6 个故障剧本（只读检查 + 判定 + 处置建议）
+   ├── app/kb.py ────────── 知识库（PDF/TXT/MD 切块，向量/BM25 检索）
+   ├── app/reports.py ───── 周报/月报汇总与导出
+   ├── app/monitor.py ───── 流量（CLI 计数器差值）/光功率监控
+   ├── app/agent.py ─────── 对话 Agent（只读工具 + 白名单 + 知识库引用）
+   ├── app/llm.py ───────── LLM 适配层（OpenAI 兼容 / Anthropic 双协议）
+   ├── app/crypto.py ────── 主密码哈希、凭证加解密、多管理员密钥包装
+   ├── app/db.py ────────── SQLite 数据层（data/netops.db，老库平滑迁移）
+   └── app/devices/ ─────── 采集层
+        ├── transport.py   Transport 抽象：SSHTransport(netmiko) / MockTransport
+        ├── templates.py   各厂商只读命令模板 + netmiko 驱动类型
+        ├── parsers.py     回显文本 → 结构化字段的正则解析器
+        └── mock_data.py   演示设备回显数据
+        │
+        ├── SSH ──► 交换机 / 路由器（华为/华三/锐捷/思科）
+        └── HTTP ─► Ollama 本地 / OpenAI / Anthropic / 自定义兼容 API
+```
+
+## 模块职责
+
+| 模块 | 职责 | 改它时注意 |
+|---|---|---|
+| `run.py` | 启动入口：端口（`NETOPS_PORT`）、监听 127.0.0.1、开浏览器 | 监听地址是安全决定，不要改 0.0.0.0 |
+| `app/main.py` | 全部 HTTP 接口、双角色鉴权/登录锁定/session、设置读写、整站备份恢复 | 新接口加在这里；写操作走 require_admin 并写审计 |
+| `app/db.py` | 建表与数据访问（22 张表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单 |
+| `app/scheduler.py` | 定时计划计算与到期执行（防重复、无密钥跳过留痕） | 凭证密钥由管理员登录后驻留内存传入 |
+| `app/alerts.py` | 告警产生/去重/恢复、SMTP 与四种 Webhook 通知 | 通知失败不抛异常；内网地址不走代理 |
+| `app/compliance.py` | 合规规则种子与判定（剔除否定/注释行防误判） | seed 不覆盖用户改过的规则 |
+| `app/deploy.py` | 下发门禁全流程 | **变更红线所在**：大模型只有 draft_config，无执行权 |
+| `app/playbooks.py` | 剧本定义与判定 | 参数白名单校验防命令注入；判定不了降级 info 不误报 |
+| `app/kb.py` | 文档切块、Ollama embedding / BM25 双路检索 | 无 Ollama 自动降级并标记 embed_status |
+| `app/monitor.py` | 流量差值采样、光功率采集与告警 | 计数器回绕记 0 并注明 |
+| `app/crypto.py` | PBKDF2 主密码哈希、主密码派生 Fernet 密钥、凭证加解密 | 改派生参数会让已存凭证解不开，慎改 |
+| `app/inspection.py` | 线程池并发巡检、规则判定（阈值/异常分级）、LLDP 拓扑构建 | 阈值默认值与设置页联动 |
+| `app/agent.py` | 工具定义与实现、白名单校验、Agent 工具调用循环 | **只读红线所在**，见下 |
+| `app/llm.py` | 提供方配置解析、双协议请求/响应转换、测试连接、Key 掩码 | 新提供方优先走 OpenAI 兼容协议 |
+| `app/devices/transport.py` | Transport 抽象：run_command（只读）/ send_config（变更，仅下发流程） | 上层只依赖接口；Mock 有状态配置支持下发/回滚演示 |
+| `app/devices/templates.py` | 厂商 → netmiko 类型 + 各采集项只读命令 | 新厂商从这里加 |
+| `app/devices/parsers.py` | CPU/内存/接口/路由/日志/LLDP/环境回显解析 | 改解析必须配测试用例 |
+| `app/devices/mock_data.py` | 3 台演示设备的命令回显与预置异常 | 演示与真机同路径，改采集逻辑要同步 |
+| `app/static/index.html` | 前端单页 13 个视图（看板/纳管/巡检/配置/拓扑/监控/对话/剧本/知识库/告警/报表/审计/设置） | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
+
+## 核心数据流
+
+### 巡检
+
+```
+前端点「一键巡检」
+  → main.py 校验登录，取台账设备（凭证用会话内密钥解密）
+  → inspection.py 线程池并发，每台设备一个 Transport
+  → transport.collect() 按 templates.py 模板逐项跑只读命令
+      （version/cpu/memory/interfaces/routes/log/lldp/environment，
+        单项失败不中断，错误写进该项回显）
+  → parsers.py 把回显解析成结构化字段
+  → 规则判定：CPU/内存超阈值、接口 down、错包、日志 error 关键词等 → 异常清单（分级）
+  → 原始回显 + 结构化结果 + 异常落库（inspections / inspection_results）
+  → 前端渲染报告（总览 / 每台详情 / 异常 / 原始回显）
+```
+
+配置备份是独立流程：拉 `config` 模板命令回显 → 存
+`data/configs/<设备>/时间戳` 文件 → `config_backups` 表记索引；
+diff 由 `difflib` 生成，前端高亮增删行。
+拓扑由最近巡检的 LLDP 解析结果构建节点/链路，邻居名与台账设备名匹配则合并节点。
+
+### 对话排障
+
+```
+用户提问 → main.py → agent.run_agent()
+  → llm.py 按设置页提供方组装请求（带 7 个只读工具的 schema）
+  → 模型返回 tool_call → agent.py 执行对应工具 → 结果回喂模型 → 循环至最终回答
+  → 回答连同工具调用轨迹返回前端
+```
+
+7 个工具：`list_devices`、`get_device_status`、`run_readonly_command`、
+`get_config`、`diff_config`、`get_topology`、`search_inspection`，全部只读。
+
+### 配置下发（唯一变更通道）
+
+```
+前端创建任务（标题+配置片段+目标设备）
+  → deploy.validate_config 拦截危险命令（reload/format/erase 等）
+  → 管理员输入「确认下发」二次确认（路由层校验）
+  → 逐台：backup_one 存回滚点 → transport.send_config 下发
+          → 拉当前配置与回滚点 diff + 逐行校验下发行是否生效
+  → 结果落库 + 审计；失败/误改可一键回滚（回滚点全文下发+校验）
+大模型 draft_config 只生成草案文本，永远不进执行路径。
+```
+
+### 定时计划与告警
+
+调度线程每 30 秒查到期计划（执行前先推进 next_run_at 防重复），
+凭证密钥取自管理员登录后驻留内存的副本；无人登录则跳过并记录原因。
+巡检异常/探活离线/光功率超阈/合规高危统一进 alerts.raise_alert
+（dedup_key 去重），再按级别门槛与静默时段发邮件/Webhook。
+
+## 只读红线如何落地
+
+三层防线，改代码时不要削弱任何一层：
+
+1. **工具层**：Agent 只有只读工具，没有任何写设备配置的工具；
+   巡检/备份命令全部来自 `templates.py` 的只读模板。
+2. **命令白名单**（`agent.validate_readonly_command`）：模型自由生成的命令
+   必须同时满足——首词在 `display/show/ping/tracert/traceroute` 内、
+   不含变更关键词（system-view、configure、undo、reset、save、delete 等）、
+   不含管道/重定向/命令拼接符号（`; & | > < \`` 等）。不满足直接拦截，
+   不下发设备，并把拦截记入审计日志。
+3. **凭证与权限**：设备密码、云端 API Key 以主密码派生密钥 Fernet 加密存储，
+   明文只在服务端内存会话中短暂存在；服务只监听 127.0.0.1；
+   建议设备侧再开只读账号，形成第四层。
+
+每次命令执行与拦截、登录、巡检、备份、设置变更都写 `audit_logs`。
+
+## LLM 双协议适配
+
+`app/llm.py` 对上层暴露统一接口，内部两种协议：
+
+- **OpenAI 兼容**（Ollama / OpenAI / 自定义）：`POST {base_url}/chat/completions`，
+  `tools` + `tool_calls` function calling。Ollama 走其 `/v1` 兼容端点，
+  与云端共用代码路径。
+- **Anthropic**：`POST {base_url}/v1/messages`，`x-api-key` 头，
+  `tool_use` / `tool_result` 内容块与内部统一格式互转。
+
+提供方配置解析顺序：设置页保存值 > 环境变量 `NETOPS_LLM_*` > 内置默认值。
+模型不支持工具调用时，Agent 降级为普通对话并在回答中明确说明，
+不会编造设备数据。错误（超时/鉴权/模型不存在）统一转中文提示。
+
+## 如何扩展
+
+### 新增厂商（以中兴为例）
+
+1. `app/devices/templates.py` 的 `VENDORS` 加一项：`label`、netmiko
+   `netmiko_type`（查 netmiko 支持列表）、各采集项只读命令
+   （version/cpu/memory/interfaces/routes/log/lldp/environment/config 九项）。
+2. `app/devices/parsers.py` 按该厂商回显格式补解析分支
+   （先拿真实回显样本，脱敏后写成测试用例）。
+3. 前端台账表单的厂商下拉加选项（`app/static/index.html`）。
+4. `tests/test_core.py` 加解析用例，跑通全部测试再提交。
+
+### 新增只读工具
+
+在 `app/agent.py` 里：写工具实现函数 → 注册进 `TOOLS_IMPL` →
+在 `TOOLS_SCHEMA` 加 schema（名称、描述、参数）。
+工具内若要下发设备命令，必须先过 `validate_readonly_command` 并写审计。
+
+### 调巡检规则/阈值
+
+阈值默认值在设置中管理（设置页可改）；新增判定规则改
+`app/inspection.py` 的规则判定部分，并补测试。
+
+## 测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+覆盖（91 个用例，4 个文件）：回显解析器、白名单、加密、巡检规则与模板、
+调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
+6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
+Anthropic 协议转换与 tool_use 解析。改解析器、白名单、协议适配、
+下发/合规/剧本判定逻辑时必须同步补/改用例。
