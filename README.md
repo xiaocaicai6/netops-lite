@@ -36,7 +36,7 @@
 
 ## 快速开始（三步）
 
-前置：Python 3.11+（骁龙 X 请选择 **ARM64** 版，安装时勾选 "Add python.exe to PATH"）。
+前置：Python 3.12+（骁龙 X 请选择 **ARM64** 版，安装时勾选 "Add python.exe to PATH"）。
 
 ```bash
 git clone <本仓库地址> netops-lite
@@ -118,7 +118,7 @@ API Key 加密存储，页面只显示掩码（尾号 4 位）。
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 后端 | Python 3.11+ / FastAPI / uvicorn | 单进程，默认只监听本机；进程内调度器+探活线程 |
+| 后端 | Python 3.12+ / FastAPI / uvicorn | 单进程，默认只监听本机；进程内调度器+探活线程 |
 | 存储 | SQLite（标准库 sqlite3）+ 本地文件 | 数据库与配置备份都在 `data/`，老库平滑迁移 |
 | 设备采集 | netmiko | 华为/华三/锐捷/思科驱动，线程池并发；流量为 CLI 计数器差值 |
 | 凭证加密 | cryptography（Fernet + PBKDF2） | 主密码派生密钥，多管理员密钥包装 |

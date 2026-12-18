@@ -21,7 +21,7 @@
 | 项目 | 要求 | 说明 |
 |---|---|---|
 | 操作系统 | Windows 11 ARM64（骁龙 X）/ Windows 10-11 x64 / Linux | 以 Windows 为主，Linux 见第 6 节 |
-| Python | 3.11 或更高 | 骁龙 X 必须选 **ARM64** 版，见下 |
+| Python | 3.12 或更高（推荐 3.12/3.13） | 骁龙 X 必须选 **ARM64** 版，见下 |
 | 内存 | 8GB 起步 | 平台本身占用 1GB 以内；本地跑大模型另算（见 5.1） |
 | 磁盘 | 1GB 起步 | 不含大模型文件；配置备份随设备数增长 |
 | 网络 | 首次装依赖需联网 | 之后巡检只需能 SSH 到设备；本地模型模式可全离线 |
@@ -39,7 +39,7 @@ pypdf、python-multipart，均有 Windows ARM64 官方 wheel（或纯 Python 包
 ### 2.1 安装 Python
 
 1. 打开 https://www.python.org/downloads/windows/
-2. 下载 Python 3.11+ 安装包：
+2. 下载 Python 3.12+ 安装包（骁龙 X 不要装 3.11：netmiko 依赖的 pyyaml 没有 Windows ARM64 的 3.11 wheel，依赖会装不上）：
    - **骁龙 X（ARM64）**：选文件名带 `arm64` 的安装包（如 `python-3.12.x-arm64.exe`）。
      装错 x64 版也能跑（走模拟），但慢且个别依赖 wheel 可能装不上，务必选对。
    - 普通 Intel/AMD 电脑：选 x64 版。
@@ -50,7 +50,7 @@ pypdf、python-multipart，均有 Windows ARM64 官方 wheel（或纯 Python 包
    python --version
    ```
 
-   能显示 `Python 3.11.x` 或更高即成功。若提示找不到命令，说明 PATH 没勾上，
+   能显示 `Python 3.12.x` 或更高即成功。若提示找不到命令，说明 PATH 没勾上，
    重新运行安装包选 Modify 补勾，或卸载重装。
 
 ### 2.2 拉取代码
@@ -295,7 +295,7 @@ QQ/163 邮箱需用授权码而非登录密码）；Webhook（企业微信/钉�
 - 先看报错尾部：网络超时多为代理/防火墙问题，换网络或给 pip 配镜像后重跑
   `start.bat`（它会重试安装）；公司网络需代理时先确认 pip 能出网。
 - 提示找不到某个包的 wheel / 要编译：多半是 Python 装错架构
-  （骁龙 X 装了 x64 版）或版本太新/太旧。换 Python 3.11/3.12 的 ARM64 版重装，
+  （骁龙 X 装了 x64 版）或版本太新/太旧。换 Python 3.12/3.13 的 ARM64 版重装（3.11 在 ARM64 上装不上 pyyaml），
   并删掉项目里的 `.venv` 目录后重新双击 `start.bat`。
 - 本项目依赖（fastapi、uvicorn、netmiko、cryptography、httpx）
   均有 Windows ARM64 wheel，正常不应触发本地编译。

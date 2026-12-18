@@ -6,7 +6,7 @@ echo  单机版网络智能运维助手 - 一键启动
 echo ============================================
 where python >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 未检测到 Python，请先安装 Python 3.11 或更高版本（ARM64 版）：
+  echo [错误] 未检测到 Python，请先安装 Python 3.12 或更高版本（ARM64 版）：
   echo        https://www.python.org/downloads/windows/
   echo        安装时请勾选 "Add python.exe to PATH"
   pause
