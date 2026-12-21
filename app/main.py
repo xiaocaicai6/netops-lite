@@ -58,6 +58,12 @@ def _startup():
         platform_log.cleanup()
     except Exception:  # noqa: BLE001 - 清理失败不阻断启动
         pass
+    try:
+        from . import metrics, topology
+        metrics.cleanup_old_samples()
+        topology.purge_stale_links()
+    except Exception:  # noqa: BLE001 - 清理失败不阻断启动
+        pass
     # 内置种子：默认巡检模板 + 合规基线规则（模块延迟导入，失败不阻断启动）
     try:
         inspection.seed_default_template()
@@ -362,10 +368,24 @@ class DeviceBody(BaseModel):
     stop_bits: int = 1
     enable_password: str = ""         # enable/super 密码，明文入、加密存、永不回显
     console_new_password: str = ""    # 首次登录强制改密的新密码，加密存、永不回显
+    # SNMP 采集通道（v1.8）：凭证明文入、加密存、永不回显，编辑留空不改
+    snmp_version: str = ""            # '' 未启用 | v2c | v3
+    snmp_port: int = 161
+    snmp_community: str = ""
+    snmp_v3_username: str = ""
+    snmp_v3_auth_protocol: str = "sha"   # md5 | sha
+    snmp_v3_auth_key: str = ""
+    snmp_v3_priv_protocol: str = "aes"   # des | aes
+    snmp_v3_priv_key: str = ""
+    snmp_clear_credentials: bool = False  # 清除已保存的 SNMP 凭证
 
 
-def _validate_device_body(body: DeviceBody) -> dict:
-    """校验并归一化设备字段；不合法抛 HTTPException(400) 中文说明。"""
+def _validate_device_body(body: DeviceBody, existing: dict | None = None) -> dict:
+    """校验并归一化设备字段；不合法抛 HTTPException(400) 中文说明。
+
+    SNMP 凭证编辑留空不覆盖：更新时以 existing 已存凭证判定完整性；
+    snmp_clear_credentials=True 时视为已存凭证不存在。
+    """
     if body.vendor not in VENDORS:
         raise HTTPException(400, f"不支持的厂商：{body.vendor}")
     if not body.name.strip():
@@ -401,10 +421,53 @@ def _validate_device_body(body: DeviceBody) -> dict:
         raise HTTPException(400, "停止位必须是 1 或 2")
     if not 1 <= int(body.port or 22) <= 65535:
         raise HTTPException(400, "SSH 端口应在 1-65535 之间")
+    # ---- SNMP 采集通道校验 ----
+    snmp_version = (body.snmp_version or "").strip().lower()
+    snmp_version = {"2c": "v2c", "snmpv2c": "v2c", "3": "v3",
+                    "snmpv3": "v3"}.get(snmp_version, snmp_version)
+    if snmp_version not in ("", "v2c", "v3"):
+        raise HTTPException(400, "SNMP 版本只能是未启用、v2c 或 v3")
+    try:
+        snmp_port = 161 if body.snmp_port is None else int(body.snmp_port)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"SNMP 端口不合法：{body.snmp_port}") from None
+    if not 1 <= snmp_port <= 65535:
+        raise HTTPException(400, "SNMP 端口应在 1-65535 之间（默认 161）")
+    auth_protocol = (body.snmp_v3_auth_protocol or "sha").strip().lower()
+    priv_protocol = (body.snmp_v3_priv_protocol or "aes").strip().lower()
+    if auth_protocol not in ("md5", "sha"):
+        raise HTTPException(400, "SNMPv3 认证协议只能是 md5 或 sha")
+    if priv_protocol not in ("des", "aes"):
+        raise HTTPException(400, "SNMPv3 加密协议只能是 des 或 aes")
+    stored = {} if (body.snmp_clear_credentials or not existing) else existing
+    if snmp_version:
+        if not ip:
+            raise HTTPException(
+                400, "启用 SNMP 采集需填写管理 IP（SNMP 走 UDP 161 到管理地址；"
+                     "Console 设备开局后补填管理 IP 再启用）")
+        if snmp_version == "v2c" and not body.snmp_community \
+                and not stored.get("snmp_community_enc"):
+            raise HTTPException(400, "SNMP v2c 必须填写 community（只读团体名）")
+        if snmp_version == "v3":
+            if not (body.snmp_v3_username or "").strip() \
+                    and not stored.get("snmp_v3_username"):
+                raise HTTPException(400, "SNMP v3 必须填写用户名")
+            for label, provided, column in (
+                    ("认证口令", body.snmp_v3_auth_key, "snmp_v3_auth_key_enc"),
+                    ("加密口令", body.snmp_v3_priv_key, "snmp_v3_priv_key_enc")):
+                if provided and len(provided) < 8:
+                    raise HTTPException(
+                        400, f"SNMPv3 {label}至少 8 位（USM 要求）")
+                if not provided and not stored.get(column):
+                    raise HTTPException(400, f"SNMP v3 必须填写{label}（至少 8 位）")
     return {"connection_type": connection_type, "ip": ip,
             "serial_port": serial_port, "baudrate": baudrate,
             "data_bits": body.data_bits, "parity": parity,
-            "stop_bits": body.stop_bits}
+            "stop_bits": body.stop_bits,
+            "snmp_version": snmp_version, "snmp_port": snmp_port,
+            "snmp_v3_username": (body.snmp_v3_username or "").strip(),
+            "snmp_v3_auth_protocol": auth_protocol,
+            "snmp_v3_priv_protocol": priv_protocol}
 
 
 def _public_device(d: dict) -> dict:
@@ -422,7 +485,29 @@ def _public_device(d: dict) -> dict:
         "has_password": bool(d.get("password_enc")),
         "has_enable_password": bool(d.get("enable_password_enc")),
         "has_console_new_password": bool(d.get("console_new_password_enc")),
+        # SNMP：只回配置状态与凭证是否已保存，绝不回凭证/密文
+        "snmp_version": d.get("snmp_version") or "",
+        "snmp_port": d.get("snmp_port") or 161,
+        "snmp_v3_username": d.get("snmp_v3_username") or "",
+        "snmp_v3_auth_protocol": d.get("snmp_v3_auth_protocol") or "sha",
+        "snmp_v3_priv_protocol": d.get("snmp_v3_priv_protocol") or "aes",
+        "has_snmp_community": bool(d.get("snmp_community_enc")),
+        "has_snmp_v3_auth_key": bool(d.get("snmp_v3_auth_key_enc")),
+        "has_snmp_v3_priv_key": bool(d.get("snmp_v3_priv_key_enc")),
+        "snmp_configured": (d.get("snmp_version") or "") in ("v2c", "v3"),
     })
+    # Console 设备附串口占用状态（设备列表展示 + 强制释放按钮）
+    if public["connection_type"] == "console" \
+            or d.get("mock_key") == "mock_console_huawei":
+        try:
+            occupancy = console_service.port_occupancy(d)
+            public["serial_occupancy"] = {
+                "occupied": occupancy["occupied"],
+                "occupant": occupancy["occupant"]}
+        except Exception:  # noqa: BLE001 - 占用查询失败不拖垮设备列表
+            public["serial_occupancy"] = {"occupied": False, "occupant": None}
+    else:
+        public["serial_occupancy"] = None
     return public
 
 
@@ -441,18 +526,29 @@ def create_device(body: DeviceBody, request: Request):
         "INSERT INTO devices(name, vendor, model, ip, port, username, password_enc,"
         " group_name, tags, is_mock, remark, created_at, connection_type,"
         " serial_port, baudrate, data_bits, parity, stop_bits, enable_password_enc,"
-        " console_new_password_enc)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " console_new_password_enc, snmp_version, snmp_port, snmp_community_enc,"
+        " snmp_v3_username, snmp_v3_auth_protocol, snmp_v3_auth_key_enc,"
+        " snmp_v3_priv_protocol, snmp_v3_priv_key_enc)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?, ?, ?, ?, ?)",
         (body.name.strip(), body.vendor, body.model, fields["ip"], body.port,
          body.username, crypto.encrypt_text(sess["fernet_key"], body.password),
          body.group_name or "默认分组", body.tags, body.remark, db.now_iso(),
          fields["connection_type"], fields["serial_port"], fields["baudrate"],
          fields["data_bits"], fields["parity"], fields["stop_bits"],
          crypto.encrypt_text(sess["fernet_key"], body.enable_password),
-         crypto.encrypt_text(sess["fernet_key"], body.console_new_password)))
+         crypto.encrypt_text(sess["fernet_key"], body.console_new_password),
+         fields["snmp_version"], fields["snmp_port"],
+         crypto.encrypt_text(sess["fernet_key"], body.snmp_community),
+         fields["snmp_v3_username"], fields["snmp_v3_auth_protocol"],
+         crypto.encrypt_text(sess["fernet_key"], body.snmp_v3_auth_key),
+         fields["snmp_v3_priv_protocol"],
+         crypto.encrypt_text(sess["fernet_key"], body.snmp_v3_priv_key)))
     target = fields["ip"] or fields["serial_port"]
     db.audit(sess["username"], "添加设备",
-             f"{body.name}（{fields['connection_type']} {target}）")
+             f"{body.name}（{fields['connection_type']} {target}"
+             + (f"，SNMP {fields['snmp_version']}" if fields["snmp_version"]
+                else "") + "）")
     return {"ok": True, "id": device_id}
 
 
@@ -462,7 +558,7 @@ def update_device(device_id: int, body: DeviceBody, request: Request):
     device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
     if not device:
         raise HTTPException(404, "设备不存在")
-    fields = _validate_device_body(body)
+    fields = _validate_device_body(body, existing=device)
     password_enc = device["password_enc"]
     if body.password:
         password_enc = crypto.encrypt_text(sess["fernet_key"], body.password)
@@ -474,19 +570,47 @@ def update_device(device_id: int, body: DeviceBody, request: Request):
     if body.console_new_password:
         console_new_password_enc = crypto.encrypt_text(
             sess["fernet_key"], body.console_new_password)
+    # SNMP 凭证：留空不覆盖；勾选清除则清空（版本设为未启用可停用采集）
+    snmp_community_enc = device.get("snmp_community_enc") or ""
+    snmp_auth_key_enc = device.get("snmp_v3_auth_key_enc") or ""
+    snmp_priv_key_enc = device.get("snmp_v3_priv_key_enc") or ""
+    snmp_v3_username = fields["snmp_v3_username"] \
+        or device.get("snmp_v3_username") or ""
+    if body.snmp_clear_credentials:
+        snmp_community_enc = snmp_auth_key_enc = snmp_priv_key_enc = ""
+        snmp_v3_username = fields["snmp_v3_username"]
+    if body.snmp_community:
+        snmp_community_enc = crypto.encrypt_text(
+            sess["fernet_key"], body.snmp_community)
+    if body.snmp_v3_auth_key:
+        snmp_auth_key_enc = crypto.encrypt_text(
+            sess["fernet_key"], body.snmp_v3_auth_key)
+    if body.snmp_v3_priv_key:
+        snmp_priv_key_enc = crypto.encrypt_text(
+            sess["fernet_key"], body.snmp_v3_priv_key)
     db.execute(
         "UPDATE devices SET name=?, vendor=?, model=?, ip=?, port=?, username=?,"
         " password_enc=?, group_name=?, tags=?, remark=?, connection_type=?,"
         " serial_port=?, baudrate=?, data_bits=?, parity=?, stop_bits=?,"
-        " enable_password_enc=?, console_new_password_enc=? WHERE id=?",
+        " enable_password_enc=?, console_new_password_enc=?, snmp_version=?,"
+        " snmp_port=?, snmp_community_enc=?, snmp_v3_username=?,"
+        " snmp_v3_auth_protocol=?, snmp_v3_auth_key_enc=?,"
+        " snmp_v3_priv_protocol=?, snmp_v3_priv_key_enc=? WHERE id=?",
         (body.name.strip(), body.vendor, body.model, fields["ip"], body.port,
          body.username, password_enc, body.group_name or "默认分组", body.tags,
          body.remark, fields["connection_type"], fields["serial_port"],
          fields["baudrate"], fields["data_bits"], fields["parity"],
-         fields["stop_bits"], enable_password_enc, console_new_password_enc, device_id))
+         fields["stop_bits"], enable_password_enc, console_new_password_enc,
+         fields["snmp_version"], fields["snmp_port"], snmp_community_enc,
+         snmp_v3_username, fields["snmp_v3_auth_protocol"], snmp_auth_key_enc,
+         fields["snmp_v3_priv_protocol"], snmp_priv_key_enc, device_id))
     target = fields["ip"] or fields["serial_port"]
     db.audit(sess["username"], "修改设备",
-             f"{body.name}（{fields['connection_type']} {target}）")
+             f"{body.name}（{fields['connection_type']} {target}"
+             + (f"，SNMP {fields['snmp_version']}" if fields["snmp_version"]
+                else "")
+             + ("，已清除 SNMP 凭证" if body.snmp_clear_credentials else "")
+             + "）")
     return {"ok": True}
 
 
@@ -945,6 +1069,59 @@ def delete_override(override_id: int, request: Request):
     return {"ok": True}
 
 
+@app.post("/api/topology/refresh")
+def refresh_topology(request: Request):
+    """手动刷新拓扑（SNMP LLDP 优先、CLI 回退）；定时刷新见调度线程。"""
+    sess = require_admin(request)
+    from . import topology
+    return topology.refresh_topology(sess["fernet_key"], sess["username"])
+
+
+class ClaimBody(BaseModel):
+    neighbor_name: str = ""
+    neighbor_mgmt_ip: str = ""
+    device_id: int
+
+
+@app.get("/api/topology/claims")
+def list_topology_claims(request: Request):
+    current_session(request)
+    from . import topology
+    return topology.list_claims()
+
+
+@app.post("/api/topology/claims")
+def create_topology_claim(body: ClaimBody, request: Request):
+    sess = require_admin(request)
+    from . import topology
+    try:
+        return topology.claim_neighbor(
+            body.neighbor_name, body.neighbor_mgmt_ip, body.device_id,
+            username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/topology/claims/{claim_id}")
+def delete_topology_claim(claim_id: int, request: Request):
+    sess = require_admin(request)
+    from . import topology
+    try:
+        return topology.unclaim_neighbor(claim_id, username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.get("/api/devices/{device_id}/trends")
+def device_trends(device_id: int, request: Request, days: int = 7):
+    """工作台设备详情迷你趋势：近 days 天 CPU/内存/光功率时序。"""
+    current_session(request)
+    if not db.query_one("SELECT id FROM devices WHERE id=?", (device_id,)):
+        raise HTTPException(404, f"设备不存在：#{device_id}")
+    from . import metrics
+    return metrics.device_trends(device_id, days=max(1, min(days, 30)))
+
+
 # ------------------------------------------------------------------ 配置管理
 
 @app.post("/api/devices/{device_id}/backup")
@@ -1181,10 +1358,54 @@ def deploy_draft(body: DraftBody, request: Request):
 
 @app.get("/api/alerts")
 def list_alerts(request: Request, status: str | None = None,
-                level: str | None = None, limit: int = 200):
+                level: str | None = None, limit: int = 200,
+                grouped: int = 0):
+    """告警列表；grouped=1 时返回同设备 5 分钟窗口收敛分组
+    （主事件 + 折叠子事件，v1.9.1）。默认平铺结构不变。"""
     current_session(request)
     from . import alerts
+    if grouped:
+        return alerts.list_alert_groups(status=status, level=level,
+                                        limit=min(limit, 500))
     return alerts.list_alerts(status=status, level=level, limit=min(limit, 500))
+
+
+@app.get("/api/alerts/trends")
+def alerts_trends(request: Request):
+    """告警历史趋势：每类周/月计数、逐日序列、重复高发点名。"""
+    current_session(request)
+    from . import alerts
+    return alerts.alert_trends()
+
+
+@app.post("/api/alerts/{alert_id}/recover")
+def alert_recover(alert_id: int, request: Request):
+    """人工标记告警已处理（不发 [已恢复] 消息）。"""
+    sess = require_admin(request)
+    from . import alerts
+    if not alerts.recover_alert(alert_id, sess["username"]):
+        raise HTTPException(404, "告警不存在或已恢复")
+    return {"ok": True}
+
+
+@app.get("/api/config-drift/events")
+def config_drift_events(request: Request, device_id: int | None = None,
+                        limit: int = 50):
+    """配置漂移事件列表（含 diff 摘要），可按设备过滤。"""
+    current_session(request)
+    from . import config_drift
+    return config_drift.list_events(device_id=device_id,
+                                    limit=min(limit, 200))
+
+
+@app.get("/api/config-drift/events/{event_id}")
+def config_drift_event(event_id: int, request: Request):
+    current_session(request)
+    from . import config_drift
+    event = config_drift.get_event(event_id)
+    if not event:
+        raise HTTPException(404, f"漂移事件不存在：#{event_id}")
+    return event
 
 
 @app.get("/api/alerts/unread-count")
@@ -1279,6 +1500,49 @@ def run_playbook(key: str, body: PlaybookRunBody, request: Request):
         raise HTTPException(400, str(e)) from e
 
 
+class CustomPlaybookBody(BaseModel):
+    name: str = ""
+    description: str = ""
+    vendor: str = ""                 # ''=通用 | huawei|h3c|ruijie|cisco
+    steps: list = []                 # [{title, command}]，kind 服务端分类
+
+
+@app.post("/api/playbooks/custom")
+def create_custom_playbook(body: CustomPlaybookBody, request: Request):
+    """手工新建自定义剧本：只读步直达、变更步标提案、灾难级拒绝。"""
+    sess = require_admin(request)
+    from . import playbooks
+    try:
+        return playbooks.create_custom_playbook(
+            body.name, body.description, body.vendor, body.steps,
+            username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.put("/api/playbooks/custom/{playbook_id}")
+def update_custom_playbook(playbook_id: int, body: CustomPlaybookBody,
+                           request: Request):
+    sess = require_admin(request)
+    from . import playbooks
+    try:
+        return playbooks.update_custom_playbook(
+            playbook_id, body.model_dump(), username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/playbooks/custom/{playbook_id}")
+def delete_custom_playbook(playbook_id: int, request: Request):
+    sess = require_admin(request)
+    from . import playbooks
+    try:
+        return playbooks.delete_custom_playbook(
+            playbook_id, username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 # ------------------------------------------------------------------ 知识库
 
 @app.get("/api/kb/docs")
@@ -1324,6 +1588,146 @@ def kb_search(body: KBSearchBody, request: Request):
     from . import kb
     return {"results": kb.search(body.query, top_k=body.top_k,
                                  fernet_key=sess.get("fernet_key"))}
+
+
+# ---- 结构化知识条目（4.2 沉淀闭环）：巡检草稿 / 对话笔记 / 手工条目 ----
+
+class KBEntryBody(BaseModel):
+    title: str = ""
+    source: str = "manual"           # inspection_draft|chat_note|manual
+    status: str = ""                 # draft|published|ignored（空=默认）
+    category: str = ""               # 告警/异常类型
+    device_id: int | None = None
+    device_name: str = ""
+    device_type: str = ""
+    phenomenon: str = ""
+    feature: str = ""                # 故障特征
+    impact: str = ""                 # 影响范围
+    resolution: str = ""             # 处置步骤
+    verification: str = ""           # 验证方法
+    evidence: str = ""
+    question: str = ""
+    answer: str = ""
+
+
+def _entry_payload(body: KBEntryBody, keep_empty_status=True) -> dict:
+    payload = body.model_dump()
+    if keep_empty_status and not payload.get("status"):
+        payload.pop("status", None)
+    return payload
+
+
+@app.get("/api/kb/entries")
+def kb_entries(request: Request, status: str | None = None,
+               source: str | None = None):
+    current_session(request)
+    from . import knowledge
+    try:
+        return {"entries": knowledge.list_entries(status=status,
+                                                  source=source)}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/kb/entries")
+def kb_entry_create(body: KBEntryBody, request: Request):
+    """对话一键沉淀/手工新建条目（保存即入库，字段可后补编辑）。"""
+    sess = require_admin(request)
+    from . import knowledge
+    try:
+        return knowledge.create_entry(_entry_payload(body),
+                                      username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/kb/entries/{entry_id}")
+def kb_entry_detail(entry_id: int, request: Request):
+    current_session(request)
+    from . import knowledge
+    try:
+        return knowledge.get_entry(entry_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.put("/api/kb/entries/{entry_id}")
+def kb_entry_update(entry_id: int, body: KBEntryBody, request: Request):
+    sess = require_admin(request)
+    from . import knowledge
+    # PUT 为整表编辑：空字符串是用户清空字段，不做增量合并
+    payload = _entry_payload(body)
+    payload.pop("source", None)
+    try:
+        return knowledge.update_entry(entry_id, payload,
+                                      username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/kb/entries/{entry_id}/publish")
+def kb_entry_publish(entry_id: int, body: KBEntryBody, request: Request):
+    """草稿补处置方法一键入库（可同时提交编辑字段）。"""
+    sess = require_admin(request)
+    from . import knowledge
+    payload = {k: v for k, v in _entry_payload(body).items()
+               if k not in ("source", "status") and v not in ("", None)}
+    try:
+        return knowledge.publish_entry(entry_id, payload,
+                                       username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/kb/entries/{entry_id}/ignore")
+def kb_entry_ignore(entry_id: int, request: Request):
+    sess = require_admin(request)
+    from . import knowledge
+    try:
+        return knowledge.ignore_entry(entry_id, username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/kb/entries/{entry_id}")
+def kb_entry_delete(entry_id: int, request: Request):
+    sess = require_admin(request)
+    from . import knowledge
+    try:
+        return knowledge.delete_entry(entry_id, username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/api/kb/entries/{entry_id}/playbook-preview")
+def kb_entry_playbook_preview(entry_id: int, request: Request):
+    """条目升级剧本预览：提取命令候选供勾选（只读默认勾、变更标提案）。"""
+    current_session(request)
+    from . import knowledge
+    try:
+        return knowledge.playbook_preview(entry_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+class EntryToPlaybookBody(BaseModel):
+    name: str = ""
+    description: str = ""
+    vendor: str = ""
+    commands: list[str] = []         # 用户勾选的命令
+    confirm: bool = False            # 必须显式确认，不自动发布
+
+
+@app.post("/api/kb/entries/{entry_id}/to-playbook")
+def kb_entry_to_playbook(entry_id: int, body: EntryToPlaybookBody,
+                         request: Request):
+    sess = require_admin(request)
+    from . import knowledge
+    try:
+        return knowledge.create_playbook_from_entry(
+            entry_id, body.model_dump(), username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 # ------------------------------------------------------------------ 报表中心
@@ -1388,6 +1792,7 @@ class ChatBody(BaseModel):
     history: list[dict] = []
     images: list[ChatImageBody] = []   # 截图粘贴，最多 4 张 png/jpg/webp
     device_id: int | None = None       # 工作台当前设备（整段配置默认下发目标）
+    context: dict | None = None        # 剧本结果上下文（带入对话分析，服务端校验脱敏限长）
 
 
 @app.post("/api/chat")
@@ -1397,7 +1802,8 @@ def chat(body: ChatBody, request: Request):
            "role": sess.get("role"), "device_id": body.device_id}
     try:
         return agent.run_agent(ctx, body.history, body.message,
-                               images=[i.model_dump() for i in body.images])
+                               images=[i.model_dump() for i in body.images],
+                               context=body.context)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
@@ -1415,6 +1821,8 @@ class ApprovalSubmitBody(BaseModel):
     verification_commands: list[str] = []  # 执行后只读校验命令
     source: str = "manual"          # agent | manual
     context: str = ""               # Agent 理由 / 手动备注
+    window_start: str = ""          # 变更窗口起 HH:MM（本机本地时间，可跨零点）
+    window_end: str = ""            # 变更窗口止 HH:MM；两者同空=不限窗口
 
 
 class ApprovalRejectBody(BaseModel):
@@ -1437,6 +1845,7 @@ def _submit_command(body: ApprovalSubmitBody, request: Request):
         target_context=body.target_context,
         verification_commands=body.verification_commands,
         source=body.source, context=body.context,
+        window_start=body.window_start, window_end=body.window_end,
         username=sess["username"], role=sess.get("role") or "readonly",
         fernet_key=sess.get("fernet_key"))
 
@@ -1501,6 +1910,31 @@ def rollback_proposal(approval_id: int, request: Request):
         fernet_key=sess.get("fernet_key"))
 
 
+@app.post("/api/approvals/{approval_id}/dry-run")
+def dry_run_approval(approval_id: int, request: Request):
+    """批准前预演：同厂商 Mock 逐行跑，不改状态、不碰真机。"""
+    sess = require_admin(request)
+    return _approval_call(approvals.dry_run, approval_id,
+                          username=sess["username"])
+
+
+class ApprovalWindowBody(BaseModel):
+    window_start: str = ""
+    window_end: str = ""
+    clear: bool = False       # True=清除窗口（恢复普通过期口径）
+
+
+@app.post("/api/approvals/{approval_id}/change-window")
+def set_approval_window(approval_id: int, body: ApprovalWindowBody,
+                        request: Request):
+    """审批卡上设置/改期/清除变更窗口（仅 pending、仅管理员）。"""
+    sess = require_admin(request)
+    return _approval_call(
+        approvals.set_change_window, approval_id,
+        window_start=body.window_start, window_end=body.window_end,
+        username=sess["username"], clear=body.clear)
+
+
 @app.get("/api/workbench/device-status/{device_id}")
 def workbench_device_status(device_id: int, request: Request):
     current_session(request)
@@ -1513,39 +1947,59 @@ def llm_status(request: Request):
     config = llm.get_llm_config(sess.get("fernet_key") or _DUMMY_KEY)
     available, reason = llm.check_available(config)
     return {"available": available, "reason": reason, "provider": config["provider"],
-            "base_url": config["base_url"], "model": config["model"]}
+            "base_url": config["base_url"], "model": config["model"],
+            "channel_id": config.get("channel_id"),
+            "channel_name": config.get("channel_name") or ""}
 
 
 class LLMTestBody(BaseModel):
-    provider: str
+    provider: str = ""
     base_url: str = ""
     model: str = ""
     api_key: str = ""
+    channel_id: int | None = None
+    temperature: float | None = None
+    timeout_sec: float | None = None
 
 
 @app.post("/api/llm/test")
 def llm_test(body: LLMTestBody, request: Request):
     sess = require_admin(request)
-    if body.provider not in llm.PROVIDERS:
-        raise HTTPException(400, f"不支持的提供方：{body.provider}")
-    saved = llm.get_llm_config(sess["fernet_key"], body.provider)
-    config = {
-        "provider": body.provider,
-        "protocol": llm.PROVIDERS[body.provider]["protocol"],
-        "base_url": (body.base_url or saved["base_url"]).rstrip("/"),
-        "model": body.model or saved["model"],
-        "api_key": body.api_key or saved["api_key"],
-    }
+    if body.channel_id is not None:
+        config = _channel_override_config(
+            sess, body.channel_id, body.provider, body.base_url,
+            body.model, body.api_key, temperature=body.temperature,
+            timeout_sec=body.timeout_sec)
+    else:
+        if body.provider not in llm.PROVIDERS:
+            raise HTTPException(400, f"不支持的提供方：{body.provider}")
+        saved = llm.get_llm_config(sess["fernet_key"], body.provider)
+        config = {
+            "channel_id": saved.get("channel_id"),
+            "channel_name": saved.get("channel_name") or "",
+            "provider": body.provider,
+            "protocol": llm.PROVIDERS[body.provider]["protocol"],
+            "base_url": (body.base_url or saved["base_url"]).rstrip("/"),
+            "model": body.model or saved["model"],
+            "api_key": body.api_key or saved["api_key"],
+            "temperature": (saved["temperature"]
+                            if body.temperature is None else body.temperature),
+            "timeout_sec": (saved["timeout_sec"]
+                            if body.timeout_sec is None else body.timeout_sec),
+        }
     result = llm.test_connection(config)
     db.audit(sess["username"], "LLM测试连接",
-             f"{body.provider} {config['model']}：{'成功' if result['ok'] else '失败'}")
+             f"通道「{config.get('channel_name') or '-'}」"
+             f"{config['provider']} {config['model']}："
+             f"{'成功' if result['ok'] else '失败'}")
     return result
 
 
 class LLMModelsBody(BaseModel):
-    provider: str
+    provider: str = ""
     base_url: str = ""
     api_key: str = ""
+    channel_id: int | None = None
 
 
 @app.post("/api/llm/models")
@@ -1556,10 +2010,14 @@ def llm_models(body: LLMModelsBody, request: Request):
     失败返回 ok=false + 中文原因，前端仍可手动填写模型名。
     """
     sess = require_admin(request)
+    if body.channel_id is not None:
+        return llm_channel_models(body.channel_id, body, request)
     if body.provider not in llm.PROVIDERS:
         raise HTTPException(400, f"不支持的提供方：{body.provider}")
     saved = llm.get_llm_config(sess["fernet_key"], body.provider)
     config = {
+        "channel_id": saved.get("channel_id"),
+        "channel_name": saved.get("channel_name") or "",
         "provider": body.provider,
         "protocol": llm.PROVIDERS[body.provider]["protocol"],
         # BaseURL 以页面当前填写为准（自定义提供方清空时明确报错，不偷用旧地址）；
@@ -1646,6 +2104,219 @@ def ollama_pull_cancel(job_id: str, request: Request):
     return {"ok": True, "job": job, "message": "已请求取消下载。"}
 
 
+
+
+# ------------------------------------------------------------------ 大模型多通道
+# 通道档案 CRUD/复制/切换：写操作管理员专用（只读 403 且不见 Key 掩码）；
+# 切换即时生效于后续对话并写平台日志（llm.activate_channel 内落审计+日志，
+# 只记通道名/提供方/模型）。删除当前通道自动回退剩余第一个并在 message 明示。
+
+class LLMChannelBody(BaseModel):
+    name: str = ""
+    provider: str = "ollama"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""            # 留空=不修改已保存 Key（编辑时）
+    clear_api_key: bool = False
+    temperature: float | None = None
+    timeout_sec: float | None = None
+    make_current: bool = False   # 仅新增时有效
+
+
+def _channel_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except llm.LLMError as e:
+        raise HTTPException(e.status or 400, str(e)) from e
+
+
+@app.get("/api/llm/channels")
+def llm_channels(request: Request):
+    sess = current_session(request)
+    return llm.list_channels(sess.get("fernet_key") or _DUMMY_KEY,
+                             role=sess.get("role") or "readonly")
+
+
+@app.post("/api/llm/channels")
+def llm_channel_create(body: LLMChannelBody, request: Request):
+    sess = require_admin(request)
+    channel = _channel_call(
+        llm.create_channel, sess["fernet_key"], body.name, body.provider,
+        base_url=body.base_url, model=body.model,
+        api_key=body.api_key or None, temperature=body.temperature,
+        timeout_sec=body.timeout_sec, make_current=body.make_current)
+    db.audit(sess["username"], "新增大模型通道",
+             f"「{channel['name']}」（{channel['provider_label']} · "
+             f"{channel['model'] or '未填模型'}）"
+             + ("，并设为当前通道" if channel["is_current"] else ""))
+    return {"ok": True, "channel": channel,
+            "message": f"已保存通道「{channel['name']}」。"
+                       + ("已设为当前通道，后续对话立即生效。"
+                          if channel["is_current"] else
+                          "可在通道列表点「设为当前」切换使用。")}
+
+
+@app.put("/api/llm/channels/{channel_id}")
+def llm_channel_update(channel_id: int, body: LLMChannelBody,
+                       request: Request):
+    sess = require_admin(request)
+    channel = _channel_call(
+        llm.update_channel, sess["fernet_key"], channel_id, body.name,
+        body.provider, base_url=body.base_url, model=body.model,
+        api_key=body.api_key or None, clear_api_key=body.clear_api_key,
+        temperature=body.temperature, timeout_sec=body.timeout_sec)
+    db.audit(sess["username"], "修改大模型通道",
+             f"「{channel['name']}」（{channel['provider_label']} · "
+             f"{channel['model'] or '未填模型'}）"
+             + ("，已更新 API Key" if body.api_key else "")
+             + ("，已清除 API Key" if body.clear_api_key else ""))
+    return {"ok": True, "channel": channel,
+            "message": f"通道「{channel['name']}」已保存"
+                       + ("，当前通道立即生效。" if channel["is_current"]
+                          else "。")}
+
+
+@app.delete("/api/llm/channels/{channel_id}")
+def llm_channel_delete(channel_id: int, request: Request):
+    sess = require_admin(request)
+    result = _channel_call(llm.delete_channel, sess["fernet_key"],
+                           channel_id)
+    db.audit(sess["username"], "删除大模型通道", result["message"])
+    if result["switched_to"]:
+        platform_log.record(
+            "llm", f"删除当前通道后自动回退：{result['message']}",
+            username=sess["username"],
+            detail={"channel_id": result["switched_to"]["id"],
+                    "channel_name": result["switched_to"]["name"],
+                    "provider": result["switched_to"]["provider"],
+                    "model": result["switched_to"]["model"]})
+    return result
+
+
+@app.post("/api/llm/channels/{channel_id}/duplicate")
+def llm_channel_duplicate(channel_id: int, request: Request):
+    sess = require_admin(request)
+    channel = _channel_call(llm.duplicate_channel, sess["fernet_key"],
+                            channel_id)
+    db.audit(sess["username"], "复制大模型通道",
+             f"新通道「{channel['name']}」（{channel['provider_label']} · "
+             f"{channel['model'] or '未填模型'}）")
+    return {"ok": True, "channel": channel,
+            "message": f"已复制为「{channel['name']}」，可编辑后设为当前。"}
+
+
+@app.post("/api/llm/channels/{channel_id}/activate")
+def llm_channel_activate(channel_id: int, request: Request):
+    sess = require_admin(request)
+    return _channel_call(llm.activate_channel, sess["fernet_key"],
+                         channel_id, username=sess["username"])
+
+
+def _channel_override_config(sess, channel_id, provider, base_url, model,
+                             api_key, temperature=None, timeout_sec=None,
+                             base_as_filled=False):
+    """按通道已保存配置 + 页面当前填写组装临时配置（测试/拉模型用）。
+
+    Key 留空用该通道已保存 Key；但页面改了提供方时绝不把原提供方的
+    Key 发给新提供方（留空即无 Key）。base_as_filled=True 时 BaseURL
+    以页面填写为准（模型列表旧口径：清空明确报错、不偷用旧地址）。"""
+    saved = _channel_call(llm.get_llm_config, sess["fernet_key"],
+                          channel_id=channel_id)
+    provider = provider or saved["provider"]
+    if provider not in llm.PROVIDERS:
+        raise HTTPException(400, f"不支持的提供方：{provider}")
+    same_provider = provider == saved["provider"]
+    return {
+        "channel_id": saved["channel_id"],
+        "channel_name": saved["channel_name"],
+        "provider": provider,
+        "protocol": llm.PROVIDERS[provider]["protocol"],
+        "base_url": ((base_url or "").strip() if base_as_filled
+                     else (base_url or saved["base_url"]).strip()).rstrip("/"),
+        "model": model or (saved["model"] if same_provider else ""),
+        "api_key": api_key or (saved["api_key"] if same_provider else ""),
+        "temperature": (saved["temperature"] if temperature is None
+                        else temperature),
+        "timeout_sec": (saved["timeout_sec"] if timeout_sec is None
+                        else timeout_sec),
+    }
+
+
+@app.post("/api/llm/channels/{channel_id}/test")
+def llm_channel_test(channel_id: int, body: LLMTestBody, request: Request):
+    sess = require_admin(request)
+    config = _channel_override_config(
+        sess, channel_id, body.provider, body.base_url, body.model,
+        body.api_key, temperature=body.temperature,
+        timeout_sec=body.timeout_sec)
+    result = llm.test_connection(config)  # 内含健康状态落库
+    db.audit(sess["username"], "LLM测试连接",
+             f"通道「{config['channel_name']}」{config['provider']} "
+             f"{config['model']}：{'成功' if result['ok'] else '失败'}")
+    result["channel_id"] = channel_id
+    return result
+
+
+@app.post("/api/llm/channels/{channel_id}/models")
+def llm_channel_models(channel_id: int, body: LLMModelsBody,
+                       request: Request):
+    sess = require_admin(request)
+    config = _channel_override_config(
+        sess, channel_id, body.provider, body.base_url, "",
+        body.api_key, base_as_filled=True)
+    try:
+        models = llm.list_models(config)
+    except llm.LLMError as e:
+        db.audit(sess["username"], "获取LLM模型列表",
+                 f"通道「{config['channel_name']}」{config['provider']} "
+                 f"{config['base_url'] or '（默认地址）'}：失败（{e.category}）")
+        return {"ok": False, "models": [], "message": str(e),
+                "category": e.category, "status": e.status,
+                "channel_id": channel_id}
+    db.audit(sess["username"], "获取LLM模型列表",
+             f"通道「{config['channel_name']}」{config['provider']} "
+             f"{config['base_url'] or '（默认地址）'}：成功 {len(models)} 个")
+    message = f"已获取 {len(models)} 个模型，搜索或点选后自动填入模型名。"
+    if not models:
+        message = ("接口返回为空：当前还没有可用模型。"
+                   + ("可在下方下载 Ollama 模型，或手动填写模型名。"
+                      if config["provider"] == "ollama"
+                      else "请确认账号权限，或直接手动填写模型名。"))
+    return {"ok": True, "models": models, "message": message,
+            "channel_id": channel_id}
+
+
+class LLMChannelPullBody(BaseModel):
+    base_url: str = ""   # 页面当前填写；留空用通道已保存地址
+    model: str = ""
+
+
+@app.post("/api/llm/channels/{channel_id}/ollama/pull")
+def llm_channel_ollama_pull(channel_id: int, body: LLMChannelPullBody,
+                            request: Request):
+    """按所选 Ollama 通道的 BaseURL 下载模型（非 Ollama 通道明确拒绝）。"""
+    sess = require_admin(request)
+    saved = _channel_call(llm.get_llm_config, sess["fernet_key"],
+                          channel_id=channel_id)
+    if saved["provider"] != "ollama":
+        raise HTTPException(
+            400, f"通道「{saved['channel_name']}」是 "
+                 f"{llm.PROVIDERS[saved['provider']]['label']}，"
+                 "只有 Ollama 通道可下载本地模型。")
+    try:
+        job = llm.start_ollama_pull(body.base_url or saved["base_url"],
+                                    body.model,
+                                    username=sess["username"])
+    except llm.LLMError as e:
+        status = 409 if e.category == "busy" else 400
+        return JSONResponse(
+            {"ok": False, "message": str(e), "category": e.category},
+            status_code=status)
+    return {"ok": True, "job": job, "channel_id": channel_id,
+            "message": "该模型已在下载中，继续显示当前进度。"
+                       if job.get("already_running") else "下载已开始。"}
+
+
 # ------------------------------------------------------------------ 设置
 
 class SettingsBody(BaseModel):
@@ -1683,6 +2354,14 @@ class SettingsBody(BaseModel):
     approval_expire_minutes: int | None = None
     log_retention_days: int | None = None
     log_max_rows: int | None = None
+    snmp_timeout_sec: float | None = None
+    snmp_retries: int | None = None
+    snmp_total_timeout_sec: float | None = None
+    topology_refresh_min: int | None = None
+    # v2.0 数据快照（5.1）
+    snapshot_enabled: bool | None = None
+    snapshot_daily_time: str | None = None
+    snapshot_keep_daily: int | None = None
 
 
 def _console_idle_setting(settings: dict) -> int:
@@ -1700,7 +2379,8 @@ def get_settings(request: Request):
                   ("cpu_warn", "cpu_crit", "mem_warn", "mem_crit", "err_warn", "err_crit")}
     return {
         "thresholds": thresholds,
-        "llm": llm.settings_for_ui(sess.get("fernet_key") or _DUMMY_KEY),
+        "llm": llm.settings_for_ui(sess.get("fernet_key") or _DUMMY_KEY,
+                                       role=sess.get("role") or "readonly"),
         "alerts": {
             "notify_enabled": s.get("alert_notify_enabled") == "1",
             "min_level": s.get("alert_notify_min_level", "crit"),
@@ -1731,6 +2411,18 @@ def get_settings(request: Request):
                 float(s.get("approval_expire_minutes") or 30)),
             "log_retention_days": int(float(s.get("log_retention_days") or 90)),
             "log_max_rows": int(float(s.get("log_max_rows") or 50000)),
+            "snmp_timeout_sec": float(s.get("snmp_timeout_sec") or 2),
+            "snmp_retries": int(float(s.get("snmp_retries") or 1)),
+            "snmp_total_timeout_sec": float(
+                s.get("snmp_total_timeout_sec") or 15),
+            "topology_refresh_min": int(
+                float(s.get("topology_refresh_min") or 30)),
+            "snapshot_enabled": s.get("snapshot_enabled", "1") == "1",
+            "snapshot_daily_time": s.get("snapshot_daily_time") or "03:30",
+            "snapshot_keep_daily": int(
+                float(s.get("snapshot_keep_daily") or 7)),
+            "snapshot_last_at": s.get("snapshot_last_at") or "",
+            "snapshot_last_error": s.get("snapshot_last_error") or "",
         },
     }
 
@@ -1744,6 +2436,22 @@ def update_settings(body: SettingsBody, request: Request):
     model = data.pop("llm_model", None)
     api_key = data.pop("llm_api_key", None)
     smtp_password = data.pop("alert_smtp_password", None)
+    if "topology_refresh_min" in data:
+        data["topology_refresh_min"] = max(
+            0, min(int(data["topology_refresh_min"]), 1440))
+    if "snapshot_keep_daily" in data:
+        data["snapshot_keep_daily"] = max(
+            1, min(int(data["snapshot_keep_daily"]), 60))
+    if "snapshot_daily_time" in data:
+        from . import change_window as _cw
+        try:
+            parsed = _cw.parse_hhmm(data["snapshot_daily_time"])
+        except ValueError as e:
+            raise HTTPException(400, f"每日快照时刻不正确：{e}") from e
+        if parsed is None:
+            raise HTTPException(400, "每日快照时刻不能为空（应为 HH:MM，"
+                                     "如 03:30；关闭快照请用开关）")
+        data["snapshot_daily_time"] = f"{parsed[0]:02d}:{parsed[1]:02d}"
     for key, value in data.items():
         if isinstance(value, bool):
             value = "1" if value else "0"
@@ -1936,9 +2644,15 @@ def system_backup(request: Request):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(db.DATA_DIR.rglob("*")):
-            if path.is_file() and path.suffix not in ("-wal", "-shm") \
-                    and not path.name.endswith(("-wal", "-shm")):
-                zf.write(path, path.relative_to(db.DATA_DIR))
+            rel = path.relative_to(db.DATA_DIR)
+            # 快照目录与恢复留档不进整站备份（防膨胀与递归嵌套；
+            # 快照可单独在设置页下载）
+            if rel.parts and (rel.parts[0] == "snapshots"
+                              or rel.parts[0].startswith(
+                                  "configs-before-restore-")):
+                continue
+            if path.is_file() and not path.name.endswith(("-wal", "-shm")):
+                zf.write(path, rel)
     db.audit(sess["username"], "整站数据备份", f"{buf.tell()} 字节")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return Response(
@@ -1996,6 +2710,90 @@ async def system_restore(request: Request, file: UploadFile = File(...),
 
 
 
+# ------------------------------------------------------------------ 健康自检与数据快照
+# /api/health 分级口径：未登录只回基础存活 {status, version}（探活
+# 脚本/NSSM 可判活，不泄磁盘/串口/通道详情）；登录后回完整分项。
+# 总体 error 时 HTTP 503（便于外部监控判定），warn 仍 200。
+
+@app.get("/api/health")
+def health_check(request: Request):
+    from . import health
+    sess = SESSIONS.get(request.cookies.get("netops_session", ""))
+    if not sess or sess["expires"] < time.time():
+        basic = health.basic_status()
+        return JSONResponse(basic, status_code=200
+                            if basic["status"] == "ok" else 503)
+    report = health.health_report()
+    return JSONResponse(report, status_code=503
+                        if report["status"] == "error" else 200)
+
+
+def _snapshot_call(fn, *args, **kwargs):
+    from . import snapshots
+    try:
+        return fn(*args, **kwargs)
+    except snapshots.SnapshotError as e:
+        raise HTTPException(e.status, e.detail) from e
+
+
+@app.get("/api/system/snapshots")
+def list_system_snapshots(request: Request):
+    current_session(request)
+    from . import snapshots
+    settings = db.get_settings()
+    return {
+        "items": snapshots.list_snapshots(),
+        "enabled": settings.get("snapshot_enabled", "1") == "1",
+        "daily_time": settings.get("snapshot_daily_time") or "03:30",
+        "keep_daily": int(float(settings.get("snapshot_keep_daily") or 7)),
+        "last_at": settings.get("snapshot_last_at") or "",
+        "last_error": settings.get("snapshot_last_error") or "",
+    }
+
+
+@app.post("/api/system/snapshots")
+def create_system_snapshot(request: Request):
+    """手动立即快照（管理员）。"""
+    sess = require_admin(request)
+    from . import snapshots
+    return _snapshot_call(snapshots.create_snapshot, reason="manual",
+                          username=sess["username"])
+
+
+@app.get("/api/system/snapshots/{snapshot_id}/download")
+def download_system_snapshot(snapshot_id: str, request: Request):
+    require_admin(request)
+    from . import snapshots
+    data = _snapshot_call(snapshots.snapshot_zip_bytes, snapshot_id)
+    return Response(
+        content=data, media_type="application/zip",
+        headers={"Content-Disposition":
+                 f"attachment; filename=netops-snapshot-{snapshot_id}.zip"})
+
+
+class SnapshotRestoreBody(BaseModel):
+    confirm_text: str = ""
+
+
+@app.post("/api/system/snapshots/{snapshot_id}/restore")
+def restore_system_snapshot(snapshot_id: str, body: SnapshotRestoreBody,
+                            request: Request):
+    """一键恢复快照（高危）：强确认 + 恢复前自动快照 + 会话失效。
+
+    取舍：单机自用选页面一键恢复（带强确认与恢复前自动再快照兜底），
+    不要求停服手工拷贝；恢复瞬间请勿同时操作巡检/审批。
+    """
+    sess = require_admin(request)
+    if body.confirm_text.strip() != "确认恢复":
+        raise HTTPException(400, "二次确认未通过：请输入「确认恢复」后再执行")
+    from . import snapshots
+    result = _snapshot_call(snapshots.restore_snapshot, snapshot_id,
+                            username=sess["username"])
+    SESSIONS.clear()
+    ADMIN_KEY["key"] = None
+    return result
+
+
 # ------------------------------------------------------------------ Console（串口）
 # 权限：全部管理员；仅会话/捕获列表与详情只读可看。终端/捕获/向导/恢复/
 # 识别/波特率探测仅管理员（后端 403 兜底）。
@@ -2040,6 +2838,14 @@ def console_baud_detect(body: BaudDetectBody, request: Request):
 def console_status(request: Request, device_id: int):
     require_admin(request)
     return _console_call(console_service.console_status, device_id)
+
+
+@app.post("/api/console/force-release")
+def console_force_release(body: ConsoleDeviceBody, request: Request):
+    """管理员一键强制释放串口（真停终端/捕获/串口会话，审计+日志）。"""
+    sess = require_admin(request)
+    return _console_call(console_service.force_release_port, body.device_id,
+                         sess["username"])
 
 
 @app.post("/api/console/captures/start")

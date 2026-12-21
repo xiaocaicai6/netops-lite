@@ -255,7 +255,7 @@ class TestReports(unittest.TestCase):
         self.assertIsNotNone(report)
         content = report["content_md"]
         for section in ("# 网络运维周报", "## 概览", "巡检次数", "巡检异常",
-                        "## 设备在线情况", "## 告警", "## 配置变更",
+                        "## 设备在线情况", "## 告警", "## 变更统计",
                         "## 合规得分趋势", "## 配置备份", "## 建议"):
             self.assertIn(section, content)
         self.assertIn(result["period_start"], content)
@@ -297,7 +297,9 @@ class TestMonitor(unittest.TestCase):
             list(DEVICE_IDS.values()), FERNET_KEY, "tester", interval_sec=0)
         self.assertTrue(result["samples"])
         self.assertIn("CLI", result["note"])
-        self.assertIn("非 SNMP", result["note"])
+        # v1.8 双通道：演示设备走 CLI，note 与 channels 标注通道
+        self.assertIn("SNMP 0 台 / CLI", result["note"])
+        self.assertTrue(all(c["via"] == "cli" for c in result["channels"]))
         self.assertIn("演示", result["note"])
         self.assertLessEqual(len(result["top"]), 10)
         totals = [s["in_bps"] + s["out_bps"] for s in result["top"]]

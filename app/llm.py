@@ -11,8 +11,9 @@
 {"content": str, "tool_calls": [{"id", "function": {"name", "arguments"(JSON字符串)}}]}
 Agent 工具循环对两种协议无感知。
 
-配置存 SQLite（每种提供方独立保存，切换不丢失），API Key 加密存储；
-环境变量 NETOPS_LLM_* 作为初始默认值，UI 设置优先。
+配置存 SQLite 多通道档案（llm_channels，可保存多个通道、一个为当前），
+API Key 加密存储；环境变量 NETOPS_LLM_* 作为当前通道初始默认值，UI 优先。
+旧单通道 settings 配置首次访问自动迁移为「默认通道」。
 """
 import base64
 import binascii
@@ -43,7 +44,7 @@ PROVIDERS = {
 
 GUIDANCE = (
     "尚未检测到可用的大模型，对话助手暂时无法回答（巡检、报告、拓扑、配置备份等功能不受影响）。\n\n"
-    "请到「设置」页配置大模型，四种方式任选：\n"
+    "请到「系统设置 → 大模型通道」配置（可保存多个通道并快速切换），四种方式任选：\n"
     "1. Ollama 本地（推荐，数据不出本机）：安装 Ollama（https://ollama.com/download），"
     "在设置页选 Ollama，可直接下载模型（如 qwen3:14b，32GB 内存可考虑 qwen3:32b 量化版）"
     "或获取本地模型列表后点选，再测试连接。\n"
@@ -71,27 +72,179 @@ def _env(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
-def get_llm_config(fernet_key: bytes, provider: str | None = None) -> dict:
-    """读取某提供方配置（默认当前选中的）。UI 设置优先，环境变量兜底。"""
-    s = db.get_settings()
-    provider = provider or s.get("llm_provider") or _env("NETOPS_LLM_PROVIDER") or "ollama"
-    if provider not in PROVIDERS:
-        provider = "ollama"
+# ---------------------------------------------------------------- 多通道档案
+# v1.8.1：可保存多个大模型通道（名称/提供方/BaseURL/Key/模型/温度/超时），
+# 恰好一个为「当前通道」，所有 LLM 用途（Agent、配置草案、Console 分析、
+# 知识库向量化）统一走当前通道。旧单通道 settings 配置首次访问时自动迁移：
+# 当前提供方 -> 「默认通道」并设为当前；其余提供方若曾保存过非空配置，
+# 一并迁为「<提供方>（原配置）」通道，避免已存 Key 丢失。Key 密文原样搬移，
+# 无需解密。切换只影响后续请求：进行中的请求已在发起时取定配置快照。
+
+_CHANNEL_LOCK = threading.RLock()  # 通道操作内嵌 ensure_channels，需可重入
+DEFAULT_TEMPERATURE = 0.2
+DEFAULT_TIMEOUT_SEC = 300.0
+
+
+def _channel_rows() -> list[dict]:
+    try:
+        return db.query(
+            "SELECT * FROM llm_channels ORDER BY sort_order, id")
+    except Exception:  # noqa: BLE001 - 老库/未初始化时先建表再读
+        db.init_db()
+        return db.query(
+            "SELECT * FROM llm_channels ORDER BY sort_order, id")
+
+
+def _insert_channel(name, provider, base_url, model, api_key_enc,
+                    temperature=DEFAULT_TEMPERATURE,
+                    timeout_sec=DEFAULT_TIMEOUT_SEC, is_current=0) -> int:
+    now = db.now_iso()
+    sort_order = (db.query_one(
+        "SELECT COALESCE(MAX(sort_order), 0) AS m FROM llm_channels") or {}
+    ).get("m", 0) + 1
+    return db.execute(
+        "INSERT INTO llm_channels(name, provider, base_url, model,"
+        " api_key_enc, temperature, timeout_sec, is_current, sort_order,"
+        " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (name, provider, base_url or "", model or "", api_key_enc or "",
+         temperature, timeout_sec, 1 if is_current else 0, sort_order,
+         now, now))
+
+
+def ensure_channels() -> list[dict]:
+    """保证至少有一个通道且恰好一个当前通道；首次调用完成旧配置迁移。"""
+    with _CHANNEL_LOCK:
+        rows = _channel_rows()
+        if not rows:
+            s = db.get_settings()
+            provider = s.get("llm_provider") or _env(
+                "NETOPS_LLM_PROVIDER") or "ollama"
+            if provider not in PROVIDERS:
+                provider = "ollama"
+            _insert_channel(
+                "默认通道", provider,
+                (s.get(f"llm_{provider}_base_url") or "").strip(),
+                (s.get(f"llm_{provider}_model") or "").strip(),
+                s.get(f"llm_{provider}_api_key_enc") or "",
+                is_current=1)
+            for other, meta in PROVIDERS.items():
+                if other == provider:
+                    continue
+                base = (s.get(f"llm_{other}_base_url") or "").strip()
+                model = (s.get(f"llm_{other}_model") or "").strip()
+                key_enc = s.get(f"llm_{other}_api_key_enc") or ""
+                if base or model or key_enc:
+                    _insert_channel(f"{meta['label']}（原配置）", other,
+                                    base, model, key_enc)
+            rows = _channel_rows()
+        currents = [r for r in rows if r.get("is_current")]
+        if len(currents) != 1:
+            keep = currents[0]["id"] if currents else rows[0]["id"]
+            db.execute("UPDATE llm_channels SET is_current="
+                       "CASE WHEN id=? THEN 1 ELSE 0 END", (keep,))
+            rows = _channel_rows()
+        return rows
+
+
+def _sync_legacy_settings(row: dict) -> None:
+    """当前通道同步回旧 settings 键：降级旧版/旧入口读到的仍是当前配置。"""
+    provider = row["provider"]
+    db.set_setting("llm_provider", provider)
+    db.set_setting(f"llm_{provider}_base_url", row.get("base_url") or "")
+    db.set_setting(f"llm_{provider}_model", row.get("model") or "")
+    db.set_setting(f"llm_{provider}_api_key_enc",
+                   row.get("api_key_enc") or "")
+
+
+def _row_by_id(rows: list[dict], channel_id) -> dict | None:
+    for row in rows:
+        if str(row["id"]) == str(channel_id):
+            return row
+    return None
+
+
+def _decrypt_safe(fernet_key, token: str) -> str:
+    """无密钥（只读且管理员未登录）时返回空串而非抛错，调用方给配置引导。"""
+    if not fernet_key or not token:
+        return ""
+    try:
+        return decrypt_text(fernet_key, token)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _config_from_row(fernet_key: bytes, row: dict) -> dict:
+    provider = row["provider"] if row["provider"] in PROVIDERS else "ollama"
     meta = PROVIDERS[provider]
-    base_url = (s.get(f"llm_{provider}_base_url") or "").strip()
-    model = (s.get(f"llm_{provider}_model") or "").strip()
-    api_key = decrypt_text(fernet_key, s.get(f"llm_{provider}_api_key_enc", ""))
-    if provider == (s.get("llm_provider") or "ollama"):
-        # 环境变量仅作为当前提供方的初始默认值
+    base_url = (row.get("base_url") or "").strip()
+    model = (row.get("model") or "").strip()
+    api_key = _decrypt_safe(fernet_key, row.get("api_key_enc") or "")
+    if row.get("is_current"):
+        # 环境变量仅作为当前通道的初始默认值（与旧单通道口径一致）
         base_url = base_url or _env("NETOPS_LLM_BASE_URL")
         model = model or _env("NETOPS_LLM_MODEL")
         api_key = api_key or _env("NETOPS_LLM_API_KEY")
+    try:
+        temperature = float(row.get("temperature")
+                            if row.get("temperature") is not None
+                            else DEFAULT_TEMPERATURE)
+    except (TypeError, ValueError):
+        temperature = DEFAULT_TEMPERATURE
+    try:
+        timeout_sec = float(row.get("timeout_sec")
+                            or DEFAULT_TIMEOUT_SEC)
+    except (TypeError, ValueError):
+        timeout_sec = DEFAULT_TIMEOUT_SEC
     return {
+        "channel_id": row["id"],
+        "channel_name": row.get("name") or "",
         "provider": provider,
         "protocol": meta["protocol"],
         "base_url": (base_url or meta["default_base_url"]).rstrip("/"),
         "model": model or meta["default_model"],
         "api_key": api_key,
+        "temperature": temperature,
+        "timeout_sec": timeout_sec,
+    }
+
+
+def get_llm_config(fernet_key: bytes, provider: str | None = None,
+                   channel_id: int | None = None) -> dict:
+    """读取 LLM 配置：默认当前通道；channel_id 指定通道；provider 为旧入口
+    兼容（优先当前通道同提供方，其次第一个该提供方通道，无则回退旧
+    settings/默认值）。每次调用现读现取，切换对后续请求即时生效。"""
+    rows = ensure_channels()
+    if channel_id is not None:
+        row = _row_by_id(rows, channel_id)
+        if row is None:
+            raise LLMError(f"大模型通道不存在（id={channel_id}），"
+                           "可能已被删除，请刷新后重试。",
+                           category="channel_not_found", status=404)
+        return _config_from_row(fernet_key, row)
+    current = next(r for r in rows if r.get("is_current"))
+    if not provider:
+        return _config_from_row(fernet_key, current)
+    if provider not in PROVIDERS:
+        provider = "ollama"
+    if current["provider"] == provider:
+        return _config_from_row(fernet_key, current)
+    for row in rows:
+        if row["provider"] == provider:
+            return _config_from_row(fernet_key, row)
+    # 无该提供方通道：旧 settings/默认值兜底（旧模型列表入口等）
+    s = db.get_settings()
+    meta = PROVIDERS[provider]
+    return {
+        "channel_id": None, "channel_name": "",
+        "provider": provider, "protocol": meta["protocol"],
+        "base_url": ((s.get(f"llm_{provider}_base_url") or "").strip()
+                     or meta["default_base_url"]).rstrip("/"),
+        "model": (s.get(f"llm_{provider}_model") or "").strip()
+                 or meta["default_model"],
+        "api_key": _decrypt_safe(
+            fernet_key, s.get(f"llm_{provider}_api_key_enc", "")),
+        "temperature": DEFAULT_TEMPERATURE,
+        "timeout_sec": DEFAULT_TIMEOUT_SEC,
     }
 
 
@@ -101,9 +254,278 @@ def mask_key(api_key: str) -> str:
     return "••••" + api_key[-4:] if len(api_key) > 4 else "••••"
 
 
-def settings_for_ui(fernet_key: bytes) -> dict:
-    """设置页回显：含每种提供方字段，API Key 只回掩码，绝不回明文。"""
-    s = db.get_settings()
+def channel_public(fernet_key: bytes, row: dict,
+                   include_masked_key: bool = True) -> dict:
+    """通道对外视图：Key 只回掩码（只读角色连掩码也不回），绝不回明文。"""
+    cfg = _config_from_row(fernet_key, row)
+    last_ok = row.get("last_test_ok")
+    return {
+        "id": row["id"],
+        "name": row.get("name") or "",
+        "provider": cfg["provider"],
+        "provider_label": PROVIDERS[cfg["provider"]]["label"],
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "api_key_masked": mask_key(cfg["api_key"])
+                          if include_masked_key else "",
+        "api_key_set": bool(cfg["api_key"]),
+        "key_required": PROVIDERS[cfg["provider"]]["key_required"],
+        "temperature": cfg["temperature"],
+        "timeout_sec": cfg["timeout_sec"],
+        "is_current": bool(row.get("is_current")),
+        "last_test_ok": None if last_ok is None else bool(last_ok),
+        "last_test_at": row.get("last_test_at") or "",
+        "last_test_message": row.get("last_test_message") or "",
+    }
+
+
+def list_channels(fernet_key: bytes, role: str = "admin") -> dict:
+    rows = ensure_channels()
+    channels = [channel_public(fernet_key, r,
+                               include_masked_key=(role == "admin"))
+                for r in rows]
+    current = next(c for c in channels if c["is_current"])
+    return {"channels": channels, "current_channel_id": current["id"],
+            "current_channel": current}
+
+
+def channel_summaries() -> list[dict]:
+    """无 Key 的通道摘要（对话失败时给前端一键切换入口用）。"""
+    return [{"id": r["id"], "name": r.get("name") or "",
+             "provider": r["provider"],
+             "provider_label": PROVIDERS.get(
+                 r["provider"], {}).get("label", r["provider"]),
+             "model": (r.get("model") or "").strip()
+                      or PROVIDERS.get(r["provider"], {}).get(
+                          "default_model", ""),
+             "is_current": bool(r.get("is_current"))}
+            for r in ensure_channels()]
+
+
+def _validate_channel(name, provider, base_url, temperature,
+                      timeout_sec, exclude_id=None) -> tuple:
+    name = (name or "").strip()
+    if not name:
+        raise LLMError("请填写通道名称，如「本地 Ollama」「公司云端」。",
+                       category="invalid_channel")
+    if len(name) > 60:
+        raise LLMError("通道名称太长（上限 60 字）。",
+                       category="invalid_channel")
+    if provider not in PROVIDERS:
+        raise LLMError(f"不支持的提供方：{provider}",
+                       category="unsupported_provider")
+    base = (base_url or "").strip().rstrip("/")
+    if base:
+        base = _validate_base_url(base, provider)
+    try:
+        temperature = float(DEFAULT_TEMPERATURE if temperature is None
+                            else temperature)
+    except (TypeError, ValueError):
+        raise LLMError("温度须为 0–2 的数字。", category="invalid_channel")
+    if not 0 <= temperature <= 2:
+        raise LLMError("温度须在 0–2 之间（运维问答建议 0.2 左右）。",
+                       category="invalid_channel")
+    try:
+        timeout_sec = float(DEFAULT_TIMEOUT_SEC if timeout_sec is None
+                            else timeout_sec)
+    except (TypeError, ValueError):
+        raise LLMError("超时须为数字（秒）。", category="invalid_channel")
+    if not 5 <= timeout_sec <= 1800:
+        raise LLMError("超时须在 5–1800 秒之间（本地大模型首次加载慢，"
+                       "建议 300 秒）。", category="invalid_channel")
+    for row in ensure_channels():
+        if exclude_id is not None and row["id"] == exclude_id:
+            continue
+        if (row.get("name") or "").strip().lower() == name.lower():
+            raise LLMError(f"已有同名通道「{name}」，请换个名称。",
+                           category="invalid_channel")
+    return name, base, temperature, timeout_sec
+
+
+def create_channel(fernet_key: bytes, name: str, provider: str,
+                   base_url: str = "", model: str = "",
+                   api_key: str | None = None,
+                   temperature=None, timeout_sec=None,
+                   make_current: bool = False) -> dict:
+    from .crypto import encrypt_text
+
+    name, base, temperature, timeout_sec = _validate_channel(
+        name, provider, base_url, temperature, timeout_sec)
+    with _CHANNEL_LOCK:
+        channel_id = _insert_channel(
+            name, provider, base, (model or "").strip(),
+            encrypt_text(fernet_key, api_key) if api_key else "")
+        db.execute(
+            "UPDATE llm_channels SET temperature=?, timeout_sec=?"
+            " WHERE id=?", (temperature, timeout_sec, channel_id))
+        if make_current:
+            db.execute("UPDATE llm_channels SET is_current="
+                       "CASE WHEN id=? THEN 1 ELSE 0 END", (channel_id,))
+        row = _row_by_id(_channel_rows(), channel_id)
+        if row.get("is_current"):
+            _sync_legacy_settings(row)
+    return channel_public(fernet_key, row)
+
+
+def update_channel(fernet_key: bytes, channel_id: int, name: str,
+                   provider: str, base_url: str = "", model: str = "",
+                   api_key: str | None = None, clear_api_key: bool = False,
+                   temperature=None, timeout_sec=None) -> dict:
+    """编辑通道；api_key 留空不覆盖已保存 Key，clear_api_key 显式清除。"""
+    from .crypto import encrypt_text
+
+    name, base, temperature, timeout_sec = _validate_channel(
+        name, provider, base_url, temperature, timeout_sec,
+        exclude_id=channel_id)
+    with _CHANNEL_LOCK:
+        row = _row_by_id(ensure_channels(), channel_id)
+        if row is None:
+            raise LLMError(f"大模型通道不存在（id={channel_id}），"
+                           "可能已被删除，请刷新后重试。",
+                           category="channel_not_found", status=404)
+        key_enc = row.get("api_key_enc") or ""
+        if clear_api_key:
+            key_enc = ""
+        elif api_key:
+            key_enc = encrypt_text(fernet_key, api_key)
+        db.execute(
+            "UPDATE llm_channels SET name=?, provider=?, base_url=?,"
+            " model=?, api_key_enc=?, temperature=?, timeout_sec=?,"
+            " updated_at=? WHERE id=?",
+            (name, provider, base, (model or "").strip(), key_enc,
+             temperature, timeout_sec, db.now_iso(), channel_id))
+        row = _row_by_id(_channel_rows(), channel_id)
+        if row.get("is_current"):
+            _sync_legacy_settings(row)
+    return channel_public(fernet_key, row)
+
+
+def duplicate_channel(fernet_key: bytes, channel_id: int) -> dict:
+    """复制通道（含加密 Key 密文），新通道非当前、健康状态重置。"""
+    with _CHANNEL_LOCK:
+        rows = ensure_channels()
+        row = _row_by_id(rows, channel_id)
+        if row is None:
+            raise LLMError(f"大模型通道不存在（id={channel_id}），"
+                           "可能已被删除，请刷新后重试。",
+                           category="channel_not_found", status=404)
+        names = {(r.get("name") or "").lower() for r in rows}
+        base_name = f"{row.get('name') or '通道'} 副本"
+        name, n = base_name, 2
+        while name.lower() in names:
+            name = f"{base_name} {n}"
+            n += 1
+        new_id = _insert_channel(
+            name, row["provider"], row.get("base_url") or "",
+            row.get("model") or "", row.get("api_key_enc") or "",
+            temperature=row.get("temperature")
+            if row.get("temperature") is not None else DEFAULT_TEMPERATURE,
+            timeout_sec=row.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)
+        new_row = _row_by_id(_channel_rows(), new_id)
+    return channel_public(fernet_key, new_row)
+
+
+def delete_channel(fernet_key: bytes, channel_id: int) -> dict:
+    """删除通道：至少保留一个；删当前通道自动回退到剩余第一个并明确提示。"""
+    with _CHANNEL_LOCK:
+        rows = ensure_channels()
+        row = _row_by_id(rows, channel_id)
+        if row is None:
+            raise LLMError(f"大模型通道不存在（id={channel_id}），"
+                           "可能已被删除，请刷新后重试。",
+                           category="channel_not_found", status=404)
+        if len(rows) <= 1:
+            raise LLMError("至少保留一个大模型通道，不能删除最后一个。"
+                           "如需更换配置，请直接编辑该通道，或先新增"
+                           "通道再删除它。", category="last_channel")
+        was_current = bool(row.get("is_current"))
+        db.execute("DELETE FROM llm_channels WHERE id=?", (channel_id,))
+        remaining = _channel_rows()
+        switched_to = None
+        if was_current:
+            fallback = remaining[0]
+            db.execute("UPDATE llm_channels SET is_current="
+                       "CASE WHEN id=? THEN 1 ELSE 0 END", (fallback["id"],))
+            remaining = _channel_rows()
+            fallback = _row_by_id(remaining, fallback["id"])
+            _sync_legacy_settings(fallback)
+            switched_to = channel_public(fernet_key, fallback)
+        current = next(r for r in remaining if r.get("is_current"))
+        message = f"已删除通道「{row.get('name')}」。"
+        if switched_to:
+            message += (f"它原是当前通道，已自动切换到「{switched_to['name']}」"
+                        f"（{switched_to['provider_label']} · "
+                        f"{switched_to['model'] or '未填模型'}），"
+                        "后续对话将走该通道。")
+        return {"ok": True, "deleted_id": channel_id,
+                "deleted_name": row.get("name") or "",
+                "was_current": was_current,
+                "switched_to": switched_to,
+                "current_channel_id": current["id"],
+                "message": message}
+
+
+def activate_channel(fernet_key: bytes, channel_id: int,
+                     username: str = "") -> dict:
+    """设为当前通道：即时生效于后续请求，不打断进行中请求；写平台日志
+    （只记通道名/提供方/模型，绝不记 Key）。"""
+    with _CHANNEL_LOCK:
+        rows = ensure_channels()
+        row = _row_by_id(rows, channel_id)
+        if row is None:
+            raise LLMError(f"大模型通道不存在（id={channel_id}），"
+                           "可能已被删除，请刷新后重试。",
+                           category="channel_not_found", status=404)
+        previous = next(r for r in rows if r.get("is_current"))
+        db.execute("UPDATE llm_channels SET is_current="
+                   "CASE WHEN id=? THEN 1 ELSE 0 END", (channel_id,))
+        row = _row_by_id(_channel_rows(), channel_id)
+        _sync_legacy_settings(row)
+    public = channel_public(fernet_key, row)
+    if previous["id"] != channel_id:
+        detail = (f"由「{previous.get('name')}」切换到「{public['name']}」"
+                  f"（{public['provider_label']} · "
+                  f"{public['model'] or '未填模型'}）")
+        db.audit(username, "切换大模型通道", detail)
+        try:
+            from . import platform_log
+            platform_log.record(
+                "llm", f"切换大模型通道：{detail}", username=username,
+                detail={"channel_id": public["id"],
+                        "channel_name": public["name"],
+                        "provider": public["provider"],
+                        "model": public["model"],
+                        "previous_channel_id": previous["id"],
+                        "previous_channel_name": previous.get("name") or ""})
+        except Exception:  # noqa: BLE001 - 日志失败不阻断切换
+            pass
+    return {"ok": True, "channel": public,
+            "current_channel_id": public["id"],
+            "message": f"已切换到通道「{public['name']}」"
+                       f"（{public['provider_label']} · "
+                       f"{public['model'] or '未填模型'}），"
+                       "后续对话立即生效。"}
+
+
+def record_channel_health(channel_id, ok: bool, message: str = "") -> None:
+    """落库最近一次测试连接结果（健康标识），消息截断且不含 Key。"""
+    if channel_id is None:
+        return
+    try:
+        ensure_channels()
+        db.execute(
+            "UPDATE llm_channels SET last_test_ok=?, last_test_at=?,"
+            " last_test_message=? WHERE id=?",
+            (1 if ok else 0, db.now_iso(), str(message or "")[:300],
+             channel_id))
+    except Exception:  # noqa: BLE001 - 健康记录失败不阻断测试本身
+        pass
+
+
+def settings_for_ui(fernet_key: bytes, role: str = "admin") -> dict:
+    """设置页回显：通道列表 + 当前通道；providers 为旧形状兼容。
+    API Key 只回掩码，只读角色连掩码也不回，绝不回明文。"""
+    data = list_channels(fernet_key, role=role)
     providers = {}
     for name, meta in PROVIDERS.items():
         cfg = get_llm_config(fernet_key, name)
@@ -111,26 +533,39 @@ def settings_for_ui(fernet_key: bytes) -> dict:
             "label": meta["label"],
             "base_url": cfg["base_url"],
             "model": cfg["model"],
-            "api_key_masked": mask_key(cfg["api_key"]),
+            "api_key_masked": mask_key(cfg["api_key"])
+                              if role == "admin" else "",
             "api_key_set": bool(cfg["api_key"]),
             "key_required": meta["key_required"],
         }
-    return {"provider": s.get("llm_provider") or "ollama", "providers": providers}
+    current = data["current_channel"]
+    return {"provider": current["provider"], "providers": providers,
+            "channels": data["channels"],
+            "current_channel_id": data["current_channel_id"],
+            "current_channel": current}
 
 
 def save_llm_settings(fernet_key: bytes, provider: str, base_url: str,
                       model: str, api_key: str | None) -> None:
-    """保存并立即生效（每次对话都重新读配置，无需重启）。
+    """旧单通道保存入口兼容：写入当前通道并立即生效。
     api_key 为 None/空字符串表示不修改已保存的 Key。"""
     from .crypto import encrypt_text
 
     if provider not in PROVIDERS:
         raise LLMError(f"不支持的提供方：{provider}")
-    db.set_setting("llm_provider", provider)
-    db.set_setting(f"llm_{provider}_base_url", (base_url or "").strip())
-    db.set_setting(f"llm_{provider}_model", (model or "").strip())
-    if api_key:
-        db.set_setting(f"llm_{provider}_api_key_enc", encrypt_text(fernet_key, api_key))
+    with _CHANNEL_LOCK:
+        rows = ensure_channels()
+        current = next(r for r in rows if r.get("is_current"))
+        key_enc = current.get("api_key_enc") or ""
+        if api_key:
+            key_enc = encrypt_text(fernet_key, api_key)
+        db.execute(
+            "UPDATE llm_channels SET provider=?, base_url=?, model=?,"
+            " api_key_enc=?, updated_at=? WHERE id=?",
+            (provider, (base_url or "").strip(), (model or "").strip(),
+             key_enc, db.now_iso(), current["id"]))
+        row = _row_by_id(_channel_rows(), current["id"])
+        _sync_legacy_settings(row)
 
 
 # ---------------------------------------------------------------- 错误翻译
@@ -268,6 +703,10 @@ def _normalize_model_config(config: dict) -> dict:
         "base_url": _validate_base_url(config.get("base_url") or "", provider),
         "model": config.get("model") or "",
         "api_key": config.get("api_key") or "",
+        "channel_id": config.get("channel_id"),
+        "channel_name": config.get("channel_name") or "",
+        "temperature": config.get("temperature", DEFAULT_TEMPERATURE),
+        "timeout_sec": config.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
     }
 
 
@@ -745,22 +1184,33 @@ class _PullCancelled(Exception):
 
 def test_connection(config: dict) -> dict:
     """真实发一个最小请求验证 BaseURL/Key/模型，返回 {ok, message}。"""
-    if not config["base_url"]:
-        return {"ok": False, "message": "请先填写 BaseURL"}
-    if not config["model"]:
-        return {"ok": False, "message": "请先填写模型名"}
-    if PROVIDERS[config["provider"]]["key_required"] and not config["api_key"]:
-        return {"ok": False, "message": "请先填写 API Key"}
+    for missing, message in (
+            (not config["base_url"], "请先填写 BaseURL"),
+            (not config["model"], "请先填写模型名"),
+            (PROVIDERS[config["provider"]]["key_required"]
+             and not config["api_key"], "请先填写 API Key")):
+        if missing:
+            record_channel_health(config.get("channel_id"), False, message)
+            return {"ok": False, "message": message}
+    # 测试超时取通道配置但封顶 120 秒，避免页面长时间挂起
+    try:
+        timeout = min(float(config.get("timeout_sec") or 60), 120)
+    except (TypeError, ValueError):
+        timeout = 60
     try:
         message = chat_completion(
-            config, [{"role": "user", "content": "ping"}], tools=None, max_tokens=8, timeout=60
+            config, [{"role": "user", "content": "ping"}], tools=None,
+            max_tokens=8, timeout=timeout
         )
     except LLMError as e:
+        record_channel_health(config.get("channel_id"), False, str(e))
         return {"ok": False, "message": str(e)}
     reply = (message.get("content") or "").strip()[:80]
-    return {"ok": True,
-            "message": f"连接成功：{PROVIDERS[config['provider']]['label']} · 模型 {config['model']} 可用"
-                       + (f"，模型回复「{reply}」" if reply else "")}
+    result = {"ok": True,
+              "message": f"连接成功：{PROVIDERS[config['provider']]['label']} · 模型 {config['model']} 可用"
+                         + (f"，模型回复「{reply}」" if reply else "")}
+    record_channel_health(config.get("channel_id"), True, result["message"])
+    return result
 
 
 # ---- 对话图片（截图粘贴）校验与视觉能力判定 ----
@@ -857,16 +1307,26 @@ def validate_chat_images(images) -> list[dict]:
 
 
 def chat_completion(config: dict, messages: list[dict], tools: list[dict] | None = None,
-                    max_tokens: int = 2048, timeout: float = 300) -> dict:
-    """统一对话接口，返回规范化 {content, tool_calls}。失败抛 LLMError（中文）。"""
+                    max_tokens: int = 2048, timeout: float | None = None) -> dict:
+    """统一对话接口，返回规范化 {content, tool_calls}。失败抛 LLMError（中文）。
+    timeout 未指定时取通道配置 timeout_sec（默认 300 秒）。"""
+    if timeout is None:
+        try:
+            timeout = float(config.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)
+        except (TypeError, ValueError):
+            timeout = DEFAULT_TIMEOUT_SEC
     if config["protocol"] == "anthropic":
         return _chat_anthropic(config, messages, tools, max_tokens, timeout)
     return _chat_openai(config, messages, tools, max_tokens, timeout)
 
 
 def _chat_openai(config, messages, tools, max_tokens, timeout) -> dict:
+    try:
+        temperature = float(config.get("temperature", DEFAULT_TEMPERATURE))
+    except (TypeError, ValueError):
+        temperature = DEFAULT_TEMPERATURE
     payload = {"model": config["model"], "messages": messages,
-               "temperature": 0.2, "max_tokens": max_tokens}
+               "temperature": temperature, "max_tokens": max_tokens}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -890,7 +1350,8 @@ def _chat_openai(config, messages, tools, max_tokens, timeout) -> dict:
 # ---- Anthropic Messages 协议转换（纯函数，便于单元测试） ----
 
 def to_anthropic_request(messages: list[dict], tools: list[dict] | None,
-                         model: str, max_tokens: int) -> dict:
+                         model: str, max_tokens: int,
+                         temperature: float | None = None) -> dict:
     system_parts, converted = [], []
     for msg in messages:
         role, content = msg.get("role"), msg.get("content") or ""
@@ -941,6 +1402,8 @@ def to_anthropic_request(messages: list[dict], tools: list[dict] | None,
             else:
                 converted.append({"role": "user", "content": [block]})
     payload = {"model": model, "max_tokens": max_tokens, "messages": converted}
+    if temperature is not None:
+        payload["temperature"] = temperature
     if system_parts:
         payload["system"] = "\n".join(system_parts)
     if tools:
@@ -970,7 +1433,12 @@ def parse_anthropic_response(data: dict) -> dict:
 
 
 def _chat_anthropic(config, messages, tools, max_tokens, timeout) -> dict:
-    payload = to_anthropic_request(messages, tools, config["model"], max_tokens)
+    try:
+        temperature = float(config.get("temperature", DEFAULT_TEMPERATURE))
+    except (TypeError, ValueError):
+        temperature = DEFAULT_TEMPERATURE
+    payload = to_anthropic_request(messages, tools, config["model"],
+                                   max_tokens, temperature=temperature)
     try:
         resp = _http("POST", f"{_anthropic_base(config)}/v1/messages",
                           headers=_headers_anthropic(config), json=payload, timeout=timeout)

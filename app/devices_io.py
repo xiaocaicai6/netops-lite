@@ -2,8 +2,9 @@
 
 import_csv：中文/英文厂商名、容错缺列、同 IP 去重、错误清单逐行返回；
 可加 connection_type/serial_port/baudrate 列导入 Console 设备（兼容旧 CSV）。
-probe_health：mock 设备恒在线；SSH 真设备 TCP 连管理端口；Console 真设备
-不打开串口登录，按串口枚举存在性判断 online/offline。更新
+probe_health：mock 设备恒在线；配了 SNMP 且有管理 IP 的真设备优先
+SNMP sysUpTime 探活，失败回退原通道；SSH 真设备 TCP 连管理端口；
+Console 真设备不打开串口登录，按串口枚举存在性判断 online/offline。更新
 status/last_check/last_seen，离线/恢复时延迟导入 alerts 触发/恢复告警。
 """
 import csv
@@ -12,7 +13,7 @@ import ipaddress
 import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import db
+from . import db, snmp
 from .crypto import encrypt_text
 from .devices.templates import VENDORS
 
@@ -226,57 +227,78 @@ def _is_console(device: dict) -> bool:
             or device.get("mock_key") == "mock_console_huawei")
 
 
-def _probe_one(device: dict, serial_ports: set[str] | None = None) -> bool:
-    """单台探活：mock 恒在线；Console 真设备不打开串口登录，按串口枚举
-    存在性判断；SSH 真设备 TCP 连管理端口（超时 2 秒）。"""
+def _probe_one(device: dict, serial_ports: set[str] | None = None,
+               fernet_key=None) -> tuple[bool, str, str]:
+    """单台探活，返回 (是否在线, 通道 via, SNMP 失败原因)。
+
+    mock 恒在线；配了 SNMP 且有管理 IP 的真设备先探 sysUpTime
+    （总时长上限 5 秒），成功 via=snmp，失败回退原通道并带原因；
+    Console 真设备不打开串口登录，按串口枚举存在性判断（via=serial）；
+    SSH 真设备 TCP 连管理端口（超时 2 秒，via=tcp）。
+    """
     if device.get("is_mock"):
-        return True
+        return True, "mock", ""
+    snmp_error = ""
+    if snmp.snmp_configured(device) and str(device.get("ip") or "").strip():
+        try:
+            snmp.probe(device, fernet_key)
+            return True, "snmp", ""
+        except Exception as e:  # noqa: BLE001 - 回退 TCP/串口探活
+            snmp_error = str(e)
     if _is_console(device):
         serial_port = str(device.get("serial_port") or "").strip()
         if not serial_port:
-            return False
+            return False, "serial", snmp_error
         ports = serial_ports if serial_ports is not None \
             else _enumerated_serial_ports()
         if ports is None:
-            return False
-        return serial_port in ports or serial_port.upper() in ports
+            return False, "serial", snmp_error
+        return (serial_port in ports or serial_port.upper() in ports), \
+            "serial", snmp_error
     try:
         with socket.create_connection(
                 (device["ip"], int(device.get("port") or 22)), timeout=2):
-            return True
+            return True, "tcp", snmp_error
     except (OSError, ValueError):
-        return False
+        return False, "tcp", snmp_error
 
 
 def probe_health(fernet_key: bytes | None = None) -> dict:
     """探活全部设备，返回 {checked, online, offline, changed}。
 
-    更新 devices.status/last_check，在线时更新 last_seen。
-    状态 online/unknown -> offline 时调 alerts.raise_alert（延迟导入，
-    模块缺失/失败不影响探活）；offline -> online 时调
-    alerts.recover_alerts(device_id, category='连通性')。
-    fernet_key 仅用于告警邮件解密，探活本身不需要。
+    新增 channels（{device_id: via}）与 via_counts 通道统计，changed
+    每项新增 via；原字段不变。更新 devices.status/last_check，在线时
+    更新 last_seen。状态 online/unknown -> offline 时调
+    alerts.raise_alert（延迟导入，模块缺失/失败不影响探活）；
+    offline -> online 时调 alerts.recover_alerts(device_id,
+    category='连通性')。fernet_key 用于解密 SNMP 凭证与告警邮件；
+    未解锁（None）时 SNMP 探活自动回退 TCP/串口。
     """
     devices = db.query("SELECT * FROM devices ORDER BY group_name, name")
     # Console 真设备共用一次串口枚举结果，避免逐台重复枚举
     serial_ports = None
     if any(_is_console(d) and not d.get("is_mock") for d in devices):
         serial_ports = _enumerated_serial_ports()
-    results: dict[int, bool] = {}
+    results: dict[int, tuple[bool, str, str]] = {}
     if devices:
         with ThreadPoolExecutor(max_workers=min(32, len(devices))) as pool:
-            futures = {pool.submit(_probe_one, d, serial_ports): d for d in devices}
+            futures = {pool.submit(_probe_one, d, serial_ports, fernet_key): d
+                       for d in devices}
             for fut in as_completed(futures):
                 device = futures[fut]
                 try:
-                    results[device["id"]] = bool(fut.result())
+                    results[device["id"]] = fut.result()
                 except Exception:  # noqa: BLE001
-                    results[device["id"]] = False
+                    results[device["id"]] = (False, "tcp", "")
     now = db.now_iso()
     online = offline = 0
     changed = []
+    channels: dict[int, str] = {}
+    via_counts: dict[str, int] = {}
     for device in devices:
-        is_online = results.get(device["id"], False)
+        is_online, via, snmp_error = results.get(device["id"], (False, "tcp", ""))
+        channels[device["id"]] = via
+        via_counts[via] = via_counts.get(via, 0) + 1
         new_status = "online" if is_online else "offline"
         old_status = device.get("status") or "unknown"
         if is_online:
@@ -292,14 +314,17 @@ def probe_health(fernet_key: bytes | None = None) -> dict:
         if old_status != new_status:
             changed.append({"device_id": device["id"],
                             "device_name": device["name"],
-                            "from": old_status, "to": new_status})
-            _notify_transition(device, old_status, new_status, fernet_key)
+                            "from": old_status, "to": new_status,
+                            "via": via})
+            _notify_transition(device, old_status, new_status, fernet_key,
+                               snmp_error=snmp_error)
     return {"checked": len(devices), "online": online,
-            "offline": offline, "changed": changed}
+            "offline": offline, "changed": changed,
+            "channels": channels, "via_counts": via_counts}
 
 
 def _notify_transition(device: dict, old_status: str, new_status: str,
-                       fernet_key) -> None:
+                       fernet_key, snmp_error: str = "") -> None:
     """状态流转告警/恢复（延迟导入 alerts，失败不中断探活）。"""
     try:
         from . import alerts
@@ -314,7 +339,9 @@ def _notify_transition(device: dict, old_status: str, new_status: str,
                           "请检查线缆与设备管理器中的 COM 口")
             else:
                 detail = (f"探活失败：无法连接 {device['ip']}:"
-                          f"{int(device.get('port') or 22)}，请检查设备与网络")
+                          f"{int(device.get('port') or 22)}，请检查设备与网络"
+                          + (f"；SNMP 探活亦失败：{snmp_error}"
+                             if snmp_error else ""))
             kwargs = dict(
                 level="crit", category="连通性",
                 title=f"设备离线：{device['name']}",
@@ -326,6 +353,11 @@ def _notify_transition(device: dict, old_status: str, new_status: str,
             except TypeError:
                 alerts.raise_alert(**kwargs)
         elif old_status == "offline" and new_status == "online":
-            alerts.recover_alerts(device["id"], category="连通性")
+            # v1.9.1：恢复通知同渠道发送（需 fernet 解密 SMTP 密码）
+            try:
+                alerts.recover_alerts(device["id"], category="连通性",
+                                      fernet_key=fernet_key)
+            except TypeError:
+                alerts.recover_alerts(device["id"], category="连通性")
     except Exception:  # noqa: BLE001
         pass

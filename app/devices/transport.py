@@ -11,8 +11,8 @@ import time
 from abc import ABC, abstractmethod
 from copy import deepcopy
 
-from ..command_policy import (split_pipe_segments, validate_readonly_command,
-                              view_from_prompt)
+from ..command_policy import (command_timeout, split_pipe_segments,
+                              validate_readonly_command, view_from_prompt)
 from . import hostkeys
 from .command_errors import classify_device_error
 from .mock_data import MOCK_BY_KEY, TRAFFIC_PROFILES
@@ -167,16 +167,8 @@ class SSHTransport(Transport):
 
     def _run_command_once(self, command: str) -> str:
         conn = self._connect()
-        if re.search(r"(?i)(current-configuration|running-config|"
-                     r"startup-config)", command or ""):
-            read_timeout = 180
-        elif re.search(r"(?i)^(ping|tracert|traceroute)\b", command or ""):
-            read_timeout = 120
-        elif re.search(r"(?i)(logbuffer|logging|interface|routing-table|"
-                       r"mac-address|arp)\b", command or ""):
-            read_timeout = 90
-        else:
-            read_timeout = 60
+        # v1.8 统一超时分级（command_policy.command_timeout，SSH/Console 共用）
+        read_timeout = command_timeout(command)
         try:
             output = conn.send_command(command, read_timeout=read_timeout)
             if _SSH_COMMAND_ERROR_RE.search(output or ""):
@@ -190,8 +182,11 @@ class SSHTransport(Transport):
 
     def send_config(self, lines: list[str]) -> str:
         conn = self._connect()
+        # 整段下发超时取各行分级最大值，且不低于原 120 秒
+        read_timeout = max([120.0] + [command_timeout(line)
+                                       for line in (lines or [])])
         try:
-            return conn.send_config_set(lines, read_timeout=120)
+            return conn.send_config_set(lines, read_timeout=read_timeout)
         except Exception as e:  # noqa: BLE001
             raise TransportError(f"配置下发失败：{e}") from e
 
@@ -268,12 +263,15 @@ class SSHTransport(Transport):
             item["status"] = "running"
             item["actual_view_before"] = actual_view
             try:
-                # send_command_timing + read_until_prompt 能跟随配置子视图提示符变化。
+                # send_command_timing + read_until_prompt 能跟随配置子视图提示符变化；
+                # 逐行按统一超时分级等待（完整配置 180s、日志 90s、ping 按计数等）
+                line_timeout = command_timeout(command)
                 output = conn.send_command_timing(command, read_timeout=2)
-                output = (output or "") + conn.read_until_prompt(read_timeout=120)
+                output = (output or "") + conn.read_until_prompt(
+                    read_timeout=line_timeout)
                 if re.search(r"(?i)(continue\?|\[y/n\]|\[yes/no\])", output or ""):
                     conn.write_channel("y\r\n")
-                    output += conn.read_until_prompt(read_timeout=120)
+                    output += conn.read_until_prompt(read_timeout=line_timeout)
             except Exception as exc:  # noqa: BLE001
                 item["output"] = str(exc)[-2000:]
                 return fail(pos, item, f"SSH 序列执行失败：{exc}", {

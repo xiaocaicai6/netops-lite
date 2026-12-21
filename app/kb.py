@@ -1,9 +1,17 @@
 """知识库：文档导入切块 + 检索（Ollama 向量优先，BM25 降级）。
 
+v1.9.2 起检索合并结构化知识条目（巡检草稿入库/对话笔记，见
+app/knowledge.py）：已入库条目与手册片段统一排序，结构化条目
+加权优先（自己的处置经验比手册更贴现场）；结果带 source_type
+（manual=手册 / knowledge_entry=结构化条目）与来源标签，Agent
+引用时明示来源。老手册条目无结构化字段，平滑兼容。
+
 导入支持 pdf（pypdf 提取文本）/ txt / md，按约 800 字切块、重叠 100 字。
-向量化：调用 Ollama /api/embeddings（模型取 settings.kb_embedding_model，
-地址取 llm.get_llm_config(fernet_key, 'ollama') 的 base_url）；Ollama 不可用
-或模型未下载时自动降级为 BM25 关键词检索，embed_status 标记为 'bm25'，
+向量化：统一走当前大模型通道（v1.8.1 多通道口径，与 Agent/草案一致）；
+当前通道为 Ollama 时调用其 /api/embeddings（模型取
+settings.kb_embedding_model，地址取当前通道 base_url）；当前通道为云端
+提供方、Ollama 不可用或模型未下载时自动降级为 BM25 关键词检索，
+embed_status 标记为 'bm25'，
 不阻塞导入。检索时有向量且查询向量化成功走余弦相似度；未向量化的文档
 用 BM25 补充召回；向量化失败时整体降级 BM25，保证知识库始终可查。
 错误处理约定：不支持的类型/空文件/提取不到文本/文档不存在抛 ValueError（中文）。
@@ -109,17 +117,20 @@ def _is_local_url(url: str) -> bool:
 
 
 def _ollama_base(fernet_key) -> str:
-    """Ollama 地址：从 llm 配置取（provider 固定 ollama），去掉 /v1 后缀。"""
-    base = ""
-    if fernet_key:
-        try:
-            base = llm.get_llm_config(fernet_key, "ollama").get("base_url", "")
-        except Exception:  # noqa: BLE001 - 配置异常时走默认地址
-            base = ""
-    if not base:
-        base = (db.get_settings().get("llm_ollama_base_url") or "").strip() \
-            or llm.PROVIDERS["ollama"]["default_base_url"]
-    base = base.rstrip("/")
+    """向量化地址：统一走当前大模型通道。
+
+    当前通道是 Ollama 才有 /api/embeddings，返回其 base_url（去 /v1 后缀）；
+    当前通道为云端提供方时返回空串，调用方降级 BM25——不偷用其他通道，
+    保证数据去向与当前通道一致、切换行为可预期。无 fernet_key（只读/
+    后台无密钥）时仍可读通道的 provider/base_url（不涉及 Key 解密）。
+    """
+    try:
+        config = llm.get_llm_config(fernet_key or b"")
+    except Exception:  # noqa: BLE001 - 配置异常时降级 BM25
+        return ""
+    if config.get("provider") != "ollama":
+        return ""
+    base = (config.get("base_url") or "").strip().rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3]
     return base
@@ -144,6 +155,8 @@ def _try_embed_all(chunks: list[str], fernet_key) -> list[list[float]] | None:
     if not model:
         return None
     base = _ollama_base(fernet_key)
+    if not base:
+        return None  # 当前通道非 Ollama：降级 BM25（见 _ollama_base 说明）
     try:
         # 第一块用较短超时快速探活，避免 Ollama 未启动时长时间等待
         embeddings = [_embed(chunks[0], base, model, timeout=15)]
@@ -257,7 +270,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
-def search(query: str, top_k: int = 5, fernet_key=None) -> list[dict]:
+def _search_docs(query: str, top_k: int = 5, fernet_key=None) -> list[dict]:
     """检索知识库，返回 [{doc_name, chunk_idx, content, score}]（按相关度降序）。
 
     有向量且查询向量化成功时走余弦相似度，未向量化文档用 BM25 补充召回
@@ -311,4 +324,39 @@ def _result(chunk: dict, score: float) -> dict:
         "chunk_idx": chunk["idx"],
         "content": chunk["content"],
         "score": round(float(score), 4),
+        "source_type": "manual",
+        "source": "manual",
+        "source_label": "手册",
+        "entry_id": None,
     }
+
+
+# 结构化条目相对手册片段的加权：自己的处置经验优先于手册泛述
+_ENTRY_BOOST = 1.25
+
+
+def search(query: str, top_k: int = 5, fernet_key=None) -> list[dict]:
+    """统一检索：手册片段 + 已入库结构化条目合并排序（条目优先）。
+
+    无结构化条目命中时与旧行为完全一致（分数/排序不变）；有命中时
+    手册 BM25 分归一到 0~1（向量余弦本就是 0~1）后与条目归一分
+    比较，条目分乘 _ENTRY_BOOST。草稿/已忽略条目不参与。
+    """
+    top_k = max(1, min(int(top_k or 5), 50))
+    docs = _search_docs(query, top_k=top_k, fernet_key=fernet_key)
+    try:
+        from . import knowledge
+        entries = knowledge.search_entries(query, top_k=top_k)
+    except Exception:  # noqa: BLE001 - 条目检索失败不影响手册检索
+        entries = []
+    if not entries:
+        return docs
+    merged = []
+    for hit in docs:
+        score = hit.get("score") or 0
+        normalized = score / (score + 3) if score > 1 else score
+        merged.append((normalized, 0, hit))
+    for hit in entries:
+        merged.append(((hit.get("score") or 0) * _ENTRY_BOOST, 1, hit))
+    merged.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [hit for _score, _pri, hit in merged[:top_k]]

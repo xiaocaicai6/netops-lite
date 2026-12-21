@@ -128,26 +128,49 @@ def lldp_enable_command(vendor: str) -> str:
     return LLDP_ENABLE_COMMANDS.get((vendor or "").lower(), "lldp enable")
 
 
+_MGMT_IP_RE = re.compile(
+    r"(?i)(?:management\s*address|mgmt\s*(?:ip|address)?|"
+    r"neighbor\s*(?:management\s*)?(?:ip|address)|管理地址|管理IP)"
+    r"\s*[:：]?\s*(\d{1,3}(?:\.\d{1,3}){3})")
+
+
 def parse_lldp(text: str) -> list[dict]:
-    """解析 LLDP 邻居：[{local_interface, neighbor, neighbor_interface}]。
+    """解析 LLDP 邻居：[{local_interface, neighbor, neighbor_interface,
+    neighbor_mgmt_ip}]（管理地址采不到时为空串，v1.9 拓扑匹配用）。
 
     支持两种形态：
-    1) 块格式：Local Interface: X / Neighbor Device: Y / Neighbor Interface: Z
-    2) 表格格式：<本端接口>  <邻居名>  <邻居接口> ...（华为 brief 表）
+    1) 块格式：Local Interface: X / Neighbor Device: Y /
+       Neighbor Interface: Z [/ Management Address: 10.0.0.1]
+       （管理地址行可在块内任意位置，按块切分后逐块提取）
+    2) 表格格式：<本端接口>  <邻居名>  <邻居接口> ...（华为 brief 表，
+       无管理地址列，neighbor_mgmt_ip 为空）
     """
     neighbors = []
     if not text:
         return neighbors
-    blocks = re.findall(
-        r"Local\s*(?:Interface|Port)\s*[:：]\s*(\S+).*?"
-        r"Neighbor\s*(?:Device|Name|System Name)?\s*[:：]\s*(\S+).*?"
-        r"Neighbor\s*(?:Interface|Port)\s*[:：]\s*(\S+)",
-        text, re.IGNORECASE | re.DOTALL,
-    )
-    for local, neigh, neigh_if in blocks:
-        neighbors.append(
-            {"local_interface": local, "neighbor": neigh, "neighbor_interface": neigh_if}
-        )
+    # 按 Local Interface/Port 切块，逐块提取邻居名/接口/管理地址，
+    # 避免管理地址行出现在邻居接口行之前时正则跨块串扰
+    chunks = re.split(r"(?i)(?=Local\s*(?:Interface|Port)\s*[:：])", text)
+    for chunk in chunks:
+        local_m = re.search(r"Local\s*(?:Interface|Port)\s*[:：]\s*(\S+)",
+                            chunk, re.IGNORECASE)
+        if not local_m:
+            continue
+        neigh_m = re.search(
+            r"Neighbor\s*(?:Device|Name|System Name)?\s*[:：]\s*(\S+)",
+            chunk, re.IGNORECASE)
+        iface_m = re.search(
+            r"Neighbor\s*(?:Interface|Port)\s*[:：]\s*(\S+)",
+            chunk, re.IGNORECASE)
+        if not neigh_m or not iface_m:
+            continue
+        mgmt_m = _MGMT_IP_RE.search(chunk)
+        neighbors.append({
+            "local_interface": local_m.group(1),
+            "neighbor": neigh_m.group(1),
+            "neighbor_interface": iface_m.group(1),
+            "neighbor_mgmt_ip": mgmt_m.group(1) if mgmt_m else "",
+        })
     if neighbors:
         return neighbors
     for line in text.splitlines():
@@ -160,6 +183,7 @@ def parse_lldp(text: str) -> list[dict]:
                         "local_interface": parts[0],
                         "neighbor": parts[1],
                         "neighbor_interface": parts[2],
+                        "neighbor_mgmt_ip": "",
                     }
                 )
     return neighbors

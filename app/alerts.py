@@ -10,10 +10,27 @@
   无 key 时跳过邮件并写审计日志）+ Webhook（wecom 企业微信 markdown /
   generic 通用 JSON / dingtalk 钉钉 text / feishu 飞书 text 四种格式）。
 - 通知失败绝不抛异常，只写 audit，避免拖垮巡检/合规等主流程。
+
+v1.9.1 收敛与恢复闭环（升级方案 2.3）：
+- 事件关联：同设备 5 分钟窗口（以窗口内首条事件为锚，不滑动延长）
+  多事件合并呈现，主事件取最严重（同级取最早），子事件折叠；
+  list_alerts 逐行带 group 字段，group_alerts 给出分组结构。
+- 通知收敛：窗口内已有同设备已通知且级别不低于新事件的告警时，
+  新事件只入库呈现、不重复轰炸渠道（notify_suppressed 记录原因）；
+  新事件更严重时突破收敛照常通知（升级不能被吞）。
+- 恢复通知：告警恢复时同渠道发 [已恢复] 消息（含持续时长），
+  仅当产生时确有渠道发送成功（notified=1）才发，避免孤儿恢复
+  消息；恢复时不再复核静默/最低级别（已通知事件的闭环），但
+  尊重通知总开关。同批多条恢复合并为一条消息逐条列时长。
+- 恢复判定：探活 offline->online（既有）、巡检 ok 且对应采集项
+  已评估无异常、光功率采集恢复正常、合规规则转通过；未评估的
+  类别绝不误报恢复。
+- 历史趋势：alert_trends 给每类告警周/月计数与重复高发点名，
+  供告警中心小趋势与后续报表（4.3）接入。
 """
 import ipaddress
 import smtplib
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from email.message import EmailMessage
 from urllib.parse import urlparse
 
@@ -22,8 +39,12 @@ import httpx
 from . import db
 from .crypto import decrypt_text
 
-LEVELS = {"warn": 1, "crit": 2}
-LEVEL_LABELS = {"warn": "警告", "crit": "严重"}
+# info 为信息级事件（v1.9 拓扑变化）：进告警中心可见，但通知最低
+# 级别只有 warn/crit 两档，信息级默认不发邮件/Webhook 防刷屏
+LEVELS = {"info": 0, "warn": 1, "crit": 2}
+LEVEL_LABELS = {"info": "信息", "warn": "警告", "crit": "严重"}
+# 同设备事件关联/通知收敛窗口（分钟）
+CONVERGE_WINDOW_MINUTES = 5
 
 
 # ------------------------------------------------------------------ 静默时段
@@ -209,12 +230,16 @@ def _send_email(settings: dict, fernet_key, subject: str, body: str) -> None:
 
 
 def _notify(level: str, category: str, title: str, detail: str,
-            device_name: str, source: str, fernet_key=None) -> list[dict]:
+            device_name: str, source: str, fernet_key=None,
+            subject: str = "", text: str = "") -> list[dict]:
     """按设置向已配置渠道发送通知，逐渠道捕获失败并写审计。
-    返回 [{channel, ok, message}]；未配置的渠道不出现在结果中。"""
+    返回 [{channel, ok, message}]；未配置的渠道不出现在结果中。
+    subject/text 可覆盖（恢复通知用），渠道与格式与告警通知一致。"""
     settings = db.get_settings()
-    text = _alert_text(level, category, title, detail, device_name, source)
-    subject = f"【NetOps告警·{LEVEL_LABELS.get(level, level)}】{title}"
+    if not text:
+        text = _alert_text(level, category, title, detail, device_name, source)
+    if not subject:
+        subject = f"【NetOps告警·{LEVEL_LABELS.get(level, level)}】{title}"
     results = []
 
     if (settings.get("alert_smtp_host") or "").strip() and \
@@ -240,27 +265,79 @@ def _notify(level: str, category: str, title: str, detail: str,
     return results
 
 
-def _should_notify(level: str) -> bool:
+def _notify_suppress_reason(level: str) -> str:
+    """不通知原因（空串=应通知）：disabled/below_min_level/silence。"""
     settings = db.get_settings()
     if (settings.get("alert_notify_enabled") or "0").strip() != "1":
-        return False
+        return "disabled"
     min_level = (settings.get("alert_notify_min_level") or "crit").strip().lower()
     if LEVELS.get(level, 1) < LEVELS.get(min_level, 2):
-        return False
+        return "below_min_level"
     if in_silence():
-        return False
-    return True
+        return "silence"
+    return ""
+
+
+def _should_notify(level: str) -> bool:
+    return not _notify_suppress_reason(level)
+
+
+def _parse_ts(text):
+    try:
+        return datetime.strptime(str(text or ""), "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+
+
+def format_duration(seconds) -> str:
+    """持续时长人读格式：45 秒 / 12 分钟 / 3 小时 5 分钟 / 2 天 3 小时。"""
+    try:
+        total = max(0, int(seconds))
+    except (TypeError, ValueError):
+        return "未知"
+    if total < 60:
+        return f"{total} 秒"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分钟" + (f" {sec} 秒" if sec else "")
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} 小时" + (f" {minutes} 分钟" if minutes else "")
+    days, hours = divmod(hours, 24)
+    return f"{days} 天" + (f" {hours} 小时" if hours else "")
+
+
+def _converge_suppress(device_id, level: str, now: datetime) -> str:
+    """通知收敛判定：窗口内同设备已有已通知且级别不低于本条的
+    未恢复告警时返回抑制原因；更严重的新事件不抑制。"""
+    if not device_id:
+        return ""
+    floor = (now - timedelta(minutes=CONVERGE_WINDOW_MINUTES)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    rows = db.query(
+        "SELECT id, level FROM alerts WHERE device_id=? AND notified=1"
+        " AND status IN ('unread','acked') AND created_at>=?"
+        " ORDER BY id DESC", (device_id, floor))
+    for row in rows:
+        if LEVELS.get(row["level"], 1) >= LEVELS.get(level, 1):
+            return f"converged:{row['id']}"
+    return ""
 
 
 # ------------------------------------------------------------------ 告警增删查
 
 def raise_alert(level, category, title, detail="", device_id=None, device_name="",
-                source="system", dedup_key="", fernet_key=None) -> int:
+                source="system", dedup_key="", fernet_key=None,
+                ref_type="", ref_id=None) -> int:
     """产生一条告警并返回 alert_id。
 
     去重：dedup_key 非空且已有同 key 的 unread/acked 告警时，只更新其
     ts/detail 并返回原 id（不新建、不重复通知）。新建后按通知设置发送
-    邮件/Webhook，通知失败不抛异常、只写审计。"""
+    邮件/Webhook，通知失败不抛异常、只写审计。v1.9.1：同设备 5 分钟
+    窗口内已有同级或更严重的已通知告警时收敛抑制（只入库不轰炸
+    渠道）；确有渠道发送成功才置 notified=1（恢复通知的依据）。
+    ref_type/ref_id 关联详情对象（如 config_drift 漂移事件）。
+    """
     level = (level or "warn").strip().lower()
     if level not in LEVELS:
         level = "warn"
@@ -272,20 +349,78 @@ def raise_alert(level, category, title, detail="", device_id=None, device_name="
             db.execute("UPDATE alerts SET ts=?, detail=? WHERE id=?",
                        (db.now_iso(), detail or "", existing["id"]))
             return existing["id"]
+    now_text = db.now_iso()
     alert_id = db.execute(
         "INSERT INTO alerts(ts, level, category, device_id, device_name, title,"
-        " detail, status, source, dedup_key) VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?)",
-        (db.now_iso(), level, category or "", device_id, device_name or "",
-         title, detail or "", source or "system", dedup_key or ""))
-    if _should_notify(level):
-        _notify(level, category or "", title, detail or "", device_name or "",
-                source or "system", fernet_key=fernet_key)
+        " detail, status, source, dedup_key, created_at, ref_type, ref_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?)",
+        (now_text, level, category or "", device_id, device_name or "",
+         title, detail or "", source or "system", dedup_key or "", now_text,
+         ref_type or "", ref_id))
+    reason = _notify_suppress_reason(level)
+    if not reason:
+        reason = _converge_suppress(device_id, level, datetime.now())
+        # 收敛查询会命中刚插入的本条（notified 尚为 0，不会误判）
+    if reason:
+        db.execute("UPDATE alerts SET notify_suppressed=? WHERE id=?",
+                   (reason, alert_id))
+    else:
+        results = _notify(level, category or "", title, detail or "",
+                          device_name or "", source or "system",
+                          fernet_key=fernet_key)
+        if any(r["ok"] for r in results):
+            db.execute("UPDATE alerts SET notified=1 WHERE id=?", (alert_id,))
+        elif results:
+            db.execute(
+                "UPDATE alerts SET notify_suppressed='send_failed' WHERE id=?",
+                (alert_id,))
+        else:
+            db.execute(
+                "UPDATE alerts SET notify_suppressed='no_channel' WHERE id=?",
+                (alert_id,))
     return alert_id
+
+
+# 巡检异常类别 -> 对应采集项（恢复判定用：只有本轮确实评估过的
+# 类别才允许恢复，未采集/未结构化的类别不误报恢复）
+_INSPECTION_CATEGORY_ITEMS = {
+    "CPU": "cpu", "内存": "memory", "接口错包": "interfaces",
+    "接口状态": "interfaces", "光功率": "optical", "光功率劣化": "optical",
+    "LLDP": "lldp", "路由": "routes", "日志": "log",
+    "温度": "environment", "电源": "environment", "风扇": "environment",
+    "基线": "cpu",
+}
+
+
+def _recover_from_inspection(row, anomalies, fernet_key) -> int:
+    """巡检 ok 时的恢复判定：连通性恢复 + 已评估且本轮无异常的
+    类别恢复。返回恢复条数。"""
+    device_id = row["device_id"]
+    recovered = recover_alerts(device_id, category="连通性",
+                               fernet_key=fernet_key)
+    data = db.loads(row["data_json"], {}) if row.get("data_json") else {}
+    parse_status = data.get("parse_status") or {}
+    present = {a.get("category") for a in anomalies}
+    # 本轮评估过的类别：采集项 structured（SNMP 覆盖亦标 structured）
+    evaluated = set()
+    for category, item in _INSPECTION_CATEGORY_ITEMS.items():
+        if parse_status.get(item) == "structured":
+            evaluated.add(category)
+    if data.get("cpu_percent") is not None or \
+            data.get("memory_percent") is not None:
+        evaluated.add("基线")
+    for category in sorted(evaluated - present):
+        recovered += recover_alerts(
+            device_id, category=category, source="inspection",
+            fernet_key=fernet_key)
+    return recovered
 
 
 def raise_from_inspection(inspection_id, fernet_key=None) -> int:
     """按一轮巡检的异常逐条产生告警，返回处理条数（新建+去重更新）。
-    设备不可达单独产生 crit 连通性告警。巡检不存在返回 0。"""
+    设备不可达单独产生 crit 连通性告警。巡检不存在返回 0。
+    v1.9.1：设备巡检 ok 时做恢复判定（连通性 + 已评估无异常类别），
+    恢复走 recover_alerts（含 [已恢复] 通知）。"""
     rows = db.query(
         "SELECT * FROM inspection_results WHERE inspection_id=? ORDER BY device_name",
         (inspection_id,))
@@ -311,25 +446,114 @@ def raise_from_inspection(inspection_id, fernet_key=None) -> int:
                 anomaly.get("level", "warn"), category,
                 f"{device_name}：{category}异常", message,
                 device_id=device_id, device_name=device_name, source="inspection",
-                dedup_key=f"insp:{device_id}:{category}:{message[:40]}",
+                # 基线等异常自带稳定 dedup_key（消息含数值会变），优先用它
+                dedup_key=anomaly.get("dedup_key")
+                or f"insp:{device_id}:{category}:{message[:40]}",
                 fernet_key=fernet_key)
             count += 1
+        if row["status"] == "ok":
+            try:
+                _recover_from_inspection(row, anomalies, fernet_key)
+            except Exception:  # noqa: BLE001 - 恢复判定失败不影响告警产生
+                pass
     return count
 
 
-def recover_alerts(device_id, category=None) -> int:
-    """把某设备未恢复的告警标记为已恢复（可按类别过滤），返回条数。"""
+def _send_recovery_notifications(rows, recovered_at: str, fernet_key) -> None:
+    """同渠道发 [已恢复] 消息：仅 notified=1 的告警；同批同设备多条
+    合并为一条逐条列持续时长。尊重通知总开关，不复核静默/级别。"""
+    targets = [r for r in rows if r.get("notified")]
+    if not targets:
+        return
+    settings = db.get_settings()
+    if (settings.get("alert_notify_enabled") or "0").strip() != "1":
+        return
+    recovered_dt = _parse_ts(recovered_at) or datetime.now()
+    by_device: dict = {}
+    for row in targets:
+        by_device.setdefault(row.get("device_id"), []).append(row)
+    for device_rows in by_device.values():
+        lines = []
+        for row in device_rows:
+            started = _parse_ts(row.get("created_at") or row.get("ts"))
+            duration = format_duration(
+                (recovered_dt - started).total_seconds()) if started else "未知"
+            lines.append(
+                f"[已恢复] {row['title']}（{LEVEL_LABELS.get(row['level'], row['level'])}"
+                f"，持续 {duration}，产生于 {row.get('created_at') or row.get('ts')}）")
+        device_name = device_rows[0].get("device_name") or ""
+        if len(device_rows) == 1:
+            row = device_rows[0]
+            title = f"[已恢复] {row['title']}"
+            detail = lines[0]
+            category, level, source = row["category"], row["level"], row["source"]
+        else:
+            title = f"[已恢复] {device_name} {len(device_rows)} 条告警已恢复"
+            detail = "\n".join(lines)
+            category = "恢复汇总"
+            level = max(device_rows,
+                        key=lambda r: LEVELS.get(r["level"], 1))["level"]
+            source = "system"
+        text = "\n".join([
+            f"【NetOps 告警 · 已恢复】{title}",
+            f"时间：{recovered_at}",
+            f"设备：{device_name}" if device_name else "",
+            detail,
+        ]).strip()
+        _notify(level, category, title, detail, device_name, source,
+                fernet_key=fernet_key,
+                subject=f"【NetOps告警·已恢复】{title}", text=text)
+
+
+def recover_alerts(device_id, category=None, fernet_key=None, source=None,
+                   dedup_key=None, notify: bool = True) -> int:
+    """把某设备未恢复的告警标记为已恢复（可按类别/来源/dedup_key
+    过滤），返回条数。v1.9.1：恢复后同渠道发 [已恢复] 通知
+    （仅产生时已通知的告警，含持续时长）；notify=False 为人工
+    标记处理，不发恢复消息。"""
     where = "device_id=? AND status IN ('unread','acked')"
     params = [device_id]
     if category:
         where += " AND category=?"
         params.append(category)
-    count = db.query_one(f"SELECT COUNT(*) AS c FROM alerts WHERE {where}", params)["c"]
-    if count:
-        db.execute(
-            f"UPDATE alerts SET status='recovered', recovered_at=? WHERE {where}",
-            [db.now_iso()] + params)
-    return count
+    if source:
+        where += " AND source=?"
+        params.append(source)
+    if dedup_key:
+        where += " AND dedup_key=?"
+        params.append(dedup_key)
+    rows = db.query(f"SELECT * FROM alerts WHERE {where}", params)
+    if not rows:
+        return 0
+    recovered_at = db.now_iso()
+    db.execute(
+        f"UPDATE alerts SET status='recovered', recovered_at=? WHERE {where}",
+        [recovered_at] + params)
+    if notify:
+        try:
+            _send_recovery_notifications(rows, recovered_at, fernet_key)
+        except Exception:  # noqa: BLE001 - 恢复通知失败不影响恢复本身
+            pass
+    return len(rows)
+
+
+def recover_alert(alert_id, username="", notify: bool = False) -> bool:
+    """人工标记单条告警已处理/恢复（告警中心操作）。默认不发
+    [已恢复] 消息（人工确认不等于判定恢复）。"""
+    row = db.query_one("SELECT * FROM alerts WHERE id=?", (alert_id,))
+    if not row or row["status"] not in ("unread", "acked"):
+        return False
+    recovered_at = db.now_iso()
+    db.execute(
+        "UPDATE alerts SET status='recovered', recovered_at=? WHERE id=?",
+        (recovered_at, alert_id))
+    db.audit(username, "标记告警已处理", f"告警 #{alert_id}：{row['title']}")
+    if notify:
+        try:
+            _send_recovery_notifications([row], recovered_at, None)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
 
 
 def ack_alert(alert_id, username) -> bool:
@@ -353,7 +577,57 @@ def ack_all(username) -> int:
     return count
 
 
+def group_alerts(rows: list[dict]) -> list[dict]:
+    """同设备 5 分钟窗口事件关联分组（锚定窗口：以组内首条时间为
+    起点，超窗另起一组，不滑动延长）。主事件取最严重（同级取
+    最早），其余为子事件。无 device_id 的告警各自成组。
+    返回按组内最新事件倒序的组列表，每组含 main/children/count/
+    max_level/started_at/ended_at。"""
+    ordered = sorted(rows, key=lambda r: (r.get("created_at") or r.get("ts")
+                                          or "", r["id"]))
+    groups: list[dict] = []
+    open_group: dict = {}  # device_id -> 当前未超窗的组
+    for row in ordered:
+        device_id = row.get("device_id")
+        ts = _parse_ts(row.get("created_at") or row.get("ts"))
+        group = open_group.get(device_id) if device_id else None
+        if group is not None and ts is not None and group["_anchor"] is not None \
+                and (ts - group["_anchor"]).total_seconds() \
+                > CONVERGE_WINDOW_MINUTES * 60:
+            group = None
+        if group is None:
+            group = {"device_id": device_id,
+                     "device_name": row.get("device_name") or "",
+                     "events": [], "_anchor": ts}
+            groups.append(group)
+            if device_id:
+                open_group[device_id] = group
+        group["events"].append(row)
+    result = []
+    for group in groups:
+        events = group["events"]
+        main = max(events, key=lambda r: (LEVELS.get(r["level"], 1),
+                                          -(r["id"])))
+        children = [r for r in events if r["id"] != main["id"]]
+        result.append({
+            "group_key": f"{group['device_id'] or 0}:{main['id']}",
+            "device_id": group["device_id"],
+            "device_name": group["device_name"],
+            "main": main,
+            "children": children,
+            "count": len(events),
+            "max_level": main["level"],
+            "started_at": events[0].get("created_at") or events[0].get("ts"),
+            "ended_at": events[-1].get("created_at") or events[-1].get("ts"),
+        })
+    result.sort(key=lambda g: (g["ended_at"] or "", g["main"]["id"]),
+                reverse=True)
+    return result
+
+
 def list_alerts(status=None, level=None, limit=200) -> list[dict]:
+    """告警列表（倒序），逐行附 group_key/group_count/is_group_main/
+    group_main_id 收敛呈现字段；原有字段不变。"""
     sql = "SELECT * FROM alerts WHERE 1=1"
     params = []
     if status:
@@ -364,7 +638,99 @@ def list_alerts(status=None, level=None, limit=200) -> list[dict]:
         params.append(level)
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(int(limit))
-    return db.query(sql, params)
+    rows = db.query(sql, params)
+    for group in group_alerts(rows):
+        for event in [group["main"]] + group["children"]:
+            event["group_key"] = group["group_key"]
+            event["group_count"] = group["count"]
+            event["is_group_main"] = event["id"] == group["main"]["id"]
+            event["group_main_id"] = group["main"]["id"]
+    return rows
+
+
+def list_alert_groups(status=None, level=None, limit=200) -> list[dict]:
+    """分组呈现：主事件 + 折叠子事件（告警中心 UI 用）。"""
+    return group_alerts(list_alerts(status=status, level=level, limit=limit))
+
+
+def alert_trends(now: datetime | None = None) -> dict:
+    """告警历史趋势数据层：每类告警周（近 7 天）/月（近 30 天）计数、
+    近 30 天逐日总数、重复高发点名。报表 4.3 后续直接消费本结构。
+
+    重复高发口径：类别近 7 天 >=5 条或近 30 天 >=10 条点名；
+    同设备同类别近 7 天 >=3 条单独点名到设备。
+    """
+    now = now or datetime.now()
+    week_start = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    month_start = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+
+    def by_category(since):
+        rows = db.query(
+            "SELECT category, level, COUNT(*) AS n FROM alerts"
+            " WHERE COALESCE(NULLIF(created_at,''), ts)>=?"
+            " GROUP BY category, level", (since,))
+        out: dict = {}
+        for row in rows:
+            entry = out.setdefault(row["category"] or "未分类",
+                                   {"category": row["category"] or "未分类",
+                                    "total": 0, "info": 0, "warn": 0,
+                                    "crit": 0})
+            entry["total"] += row["n"]
+            if row["level"] in entry:
+                entry[row["level"]] += row["n"]
+        return sorted(out.values(), key=lambda e: -e["total"])
+
+    week = by_category(week_start)
+    month = by_category(month_start)
+    daily_rows = db.query(
+        "SELECT substr(COALESCE(NULLIF(created_at,''), ts), 1, 10) AS day,"
+        " COUNT(*) AS n FROM alerts"
+        " WHERE COALESCE(NULLIF(created_at,''), ts)>=?"
+        " GROUP BY day ORDER BY day", (month_start,))
+    daily = {row["day"]: row["n"] for row in daily_rows}
+    daily_series = []
+    for offset in range(29, -1, -1):
+        day = (now - timedelta(days=offset)).strftime("%Y-%m-%d")
+        daily_series.append({"date": day, "count": daily.get(day, 0)})
+
+    month_map = {e["category"]: e["total"] for e in month}
+    offenders = []
+    for entry in week:
+        month_total = month_map.get(entry["category"], 0)
+        if entry["total"] >= 5 or month_total >= 10:
+            offenders.append({
+                "kind": "category", "category": entry["category"],
+                "device_id": None, "device_name": "",
+                "week_count": entry["total"], "month_count": month_total,
+                "note": f"「{entry['category']}」近 7 天 {entry['total']} 条、"
+                        f"近 30 天 {month_total} 条，重复高发，"
+                        "建议排查根因或调整阈值/静默策略"})
+    device_rows = db.query(
+        "SELECT device_id, device_name, category, COUNT(*) AS n FROM alerts"
+        " WHERE device_id IS NOT NULL"
+        " AND COALESCE(NULLIF(created_at,''), ts)>=?"
+        " GROUP BY device_id, device_name, category HAVING n>=3"
+        " ORDER BY n DESC", (week_start,))
+    for row in device_rows:
+        offenders.append({
+            "kind": "device_category", "category": row["category"],
+            "device_id": row["device_id"],
+            "device_name": row["device_name"] or "",
+            "week_count": row["n"],
+            "month_count": month_map.get(row["category"], 0),
+            "note": f"{row['device_name']}「{row['category']}」近 7 天 "
+                    f"{row['n']} 条，同设备重复高发"})
+    return {
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "week": {"start": week_start, "days": 7,
+                 "total": sum(e["total"] for e in week),
+                 "by_category": week},
+        "month": {"start": month_start, "days": 30,
+                  "total": sum(e["total"] for e in month),
+                  "by_category": month},
+        "daily_series": daily_series,
+        "repeat_offenders": offenders,
+    }
 
 
 def unread_count() -> int:

@@ -198,6 +198,14 @@ def execute_job(job_id, fernet_key, username) -> dict:
             before_text = _backup_text(pre_backup_id)
             output = _send_config(device, fernet_key, lines)
             after_text = _pull_config(device, fernet_key)
+            # v1.9.1：下发后立即以变更后配置更新漂移基线（校验失败
+            # 也已实际变更，同样更新，避免下次备份误报漂移）
+            try:
+                from . import config_drift
+                config_drift.record_platform_config(
+                    device, after_text, source="deploy", username=username)
+            except Exception:  # noqa: BLE001 - 基线更新失败有近期下发记录兜底
+                pass
             verify_diff, missing = _verify_diff(
                 before_text, after_text, lines,
                 f"设备 {device['name']} 下发校验（回滚点备份 #{pre_backup_id}）")
@@ -269,6 +277,14 @@ def rollback_job(job_id, fernet_key, username, device_id=None) -> dict:
                      and not ln.strip().startswith("!")]
             output = _send_config(device, fernet_key, lines)
             after_text = _pull_config(device, fernet_key)
+            # v1.9.1：下发后立即以变更后配置更新漂移基线（校验失败
+            # 也已实际变更，同样更新，避免下次备份误报漂移）
+            try:
+                from . import config_drift
+                config_drift.record_platform_config(
+                    device, after_text, source="deploy", username=username)
+            except Exception:  # noqa: BLE001 - 基线更新失败有近期下发记录兜底
+                pass
             verify_diff, missing = _verify_diff(
                 backup_text, after_text, lines,
                 f"设备 {device['name']} 回滚校验（回滚点备份 #{result['pre_backup_id']}）")

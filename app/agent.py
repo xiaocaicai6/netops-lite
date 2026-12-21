@@ -14,9 +14,11 @@ import difflib
 import json
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
-from . import db, inspection, llm, platform_log
+from . import db, followups, inspection, knowledge, llm, platform_log
+from .platform_log import redact_text
 from .command_policy import (
     classify_command_detail,
     config_intent,
@@ -67,21 +69,96 @@ def tool_list_devices(ctx, args) -> str:
     return json.dumps(rows, ensure_ascii=False)
 
 
+STALE_INSPECTION_HOURS = 24
+
+
+def _inspection_age_hours(inspected_at: str):
+    try:
+        then = datetime.strptime(inspected_at, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    return round((datetime.now() - then).total_seconds() / 3600, 1)
+
+
+def latest_inspection_result(device_id) -> dict | None:
+    """某设备最近一次巡检结构化结果（带时间戳/via/时效）。
+
+    引用巡检数据（4.1）取舍：当前设备的「最近状态」类问题在
+    run_agent 做上下文注入（确定性、零工具往返、保证带时间戳）；
+    其他设备/跨设备异常搜索走 get_device_status/search_inspection
+    工具。两路共用本函数与时效口径（>24h 标 stale 并建议重巡），
+    都不重新采集。
+    """
+    row = db.query_one(
+        "SELECT r.*, i.started_at AS insp_started_at,"
+        " i.finished_at AS insp_finished_at"
+        " FROM inspection_results r JOIN inspections i"
+        " ON i.id=r.inspection_id"
+        " WHERE r.device_id=? AND i.status='done'"
+        " ORDER BY i.id DESC LIMIT 1", (device_id,))
+    if not row:
+        return None
+    data = db.loads(row["data_json"], {})
+    anomalies = db.loads(row["anomalies_json"], [])
+    inspected_at = row.get("insp_finished_at") or row.get("insp_started_at") or ""
+    age = _inspection_age_hours(inspected_at)
+    stale = age is not None and age > STALE_INSPECTION_HOURS
+    ifaces = data.get("interfaces") or []
+    optical = data.get("optical") or []
+    worst_rx = min((o.get("rx_dbm") for o in optical
+                    if o.get("rx_dbm") is not None), default=None)
+    return {
+        "inspection_id": row["inspection_id"],
+        "device_id": row["device_id"], "device_name": row["device_name"],
+        "status": row["status"], "inspected_at": inspected_at,
+        "age_hours": age, "stale": stale,
+        "via": data.get("via") or {}, "channel": data.get("channel") or "cli",
+        "summary": {
+            "cpu_percent": data.get("cpu_percent"),
+            "memory_percent": data.get("memory_percent"),
+            "interfaces_total": len(ifaces),
+            "interfaces_down": sum(1 for i in ifaces
+                                   if i.get("status") != "up"),
+            "lldp_status": data.get("lldp_status"),
+            "worst_optical_rx_dbm": worst_rx,
+            "anomaly_count": len(anomalies),
+        },
+        "data": data, "anomalies": anomalies,
+        "knowledge_refs": [
+            {"entry_id": e["id"], "title": e.get("title"),
+             "source_label": e.get("source_label"),
+             "resolution": (e.get("resolution") or "")[:600]}
+            for e in knowledge.match_published(anomalies)],
+        "guidance": (
+            f"这是 {inspected_at} 的巡检数据（通道 "
+            f"{data.get('channel') or 'cli'}），距今约 {age} 小时，"
+            "已超过 24 小时：回答必须明示数据时间并建议重新巡检，"
+            "不要把旧数据说成当前状态，也不要为此重新采集。"
+            if stale else
+            f"引用 {inspected_at} 巡检结构化数据回答（通道 "
+            f"{data.get('channel') or 'cli'}），带时间戳说明，"
+            "不要重新采集；用户明确要求实时数据时才用只读命令。"),
+    }
+
+
 def tool_get_device_status(ctx, args) -> str:
     device = _device_or_error(args.get("device_id"))
     if not device:
         return "错误：设备不存在，请先用 list_devices 确认 device_id"
-    latest = db.query_one(
-        "SELECT r.* FROM inspection_results r JOIN inspections i ON i.id=r.inspection_id "
-        "WHERE r.device_id=? AND i.status='done' ORDER BY i.id DESC LIMIT 1",
-        (device["id"],),
-    )
+    latest = latest_inspection_result(device["id"])
     if not latest:
         return f"设备 {device['name']} 尚无巡检数据，请提示用户先执行一键巡检，或用 run_readonly_command 实时查询。"
     return json.dumps({
-        "device": device["name"], "status": latest["status"],
-        "data": db.loads(latest["data_json"], {}),
-        "anomalies": db.loads(latest["anomalies_json"], []),
+        "device": device["name"], "device_id": device["id"],
+        "status": latest["status"], "data": latest["data"],
+        "anomalies": latest["anomalies"],
+        "inspection_id": latest["inspection_id"],
+        "inspected_at": latest["inspected_at"],
+        "age_hours": latest["age_hours"], "stale": latest["stale"],
+        "via": latest["via"], "channel": latest["channel"],
+        "summary": latest["summary"],
+        "knowledge_refs": latest["knowledge_refs"],
+        "guidance": latest["guidance"],
     }, ensure_ascii=False)
 
 
@@ -290,6 +367,12 @@ def tool_search_inspection(ctx, args) -> str:
     latest = db.query_one("SELECT id FROM inspections WHERE status='done' ORDER BY id DESC")
     if not latest:
         return "尚无巡检记录，请提示用户先执行一键巡检。"
+    insp = db.query_one(
+        "SELECT started_at, finished_at FROM inspections WHERE id=?",
+        (latest["id"],)) or {}
+    inspected_at = insp.get("finished_at") or insp.get("started_at") or ""
+    age = _inspection_age_hours(inspected_at)
+    stale = age is not None and age > STALE_INSPECTION_HOURS
     rows = db.query(
         "SELECT device_name, anomalies_json, data_json FROM inspection_results WHERE inspection_id=?",
         (latest["id"],),
@@ -297,9 +380,26 @@ def tool_search_inspection(ctx, args) -> str:
     hits = []
     for r in rows:
         anomalies = db.loads(r["anomalies_json"], [])
+        data = db.loads(r["data_json"], {})
+        refs = {e.get("signature"): e
+                for e in knowledge.match_published(anomalies)}
         for a in anomalies:
             if not keyword or keyword.lower() in (a["category"] + a["message"]).lower():
-                hits.append({"device": r["device_name"], **a})
+                sig = knowledge.signature_for(a.get("category") or "",
+                                              a.get("message") or "")
+                ref = refs.get(sig)
+                hits.append({
+                    "device": r["device_name"], **a,
+                    "inspection_id": latest["id"],
+                    "inspected_at": inspected_at, "age_hours": age,
+                    "stale": stale, "channel": data.get("channel") or "cli",
+                    "via": data.get("via") or {},
+                    "knowledge_ref": (
+                        {"entry_id": ref["id"], "title": ref.get("title"),
+                         "source_label": ref.get("source_label"),
+                         "resolution": (ref.get("resolution") or "")[:600]}
+                        if ref else None),
+                })
     if not hits:
         return f"最近一次巡检（#{latest['id']}）中未找到与「{keyword}」相关的异常。"
     return json.dumps(hits, ensure_ascii=False)
@@ -345,7 +445,9 @@ def tool_propose_command(ctx, args) -> str:
             fernet_key=ctx.get("fernet_key"), command_sequence=sequence,
             target_interface=str(args.get("target_interface", "") or ""),
             target_context=str(args.get("target_context", "") or ""),
-            verification_commands=args.get("verification_commands") or [])
+            verification_commands=args.get("verification_commands") or [],
+            window_start=str(args.get("change_window_start", "") or ""),
+            window_end=str(args.get("change_window_end", "") or ""))
     except approvals.ApprovalError as e:
         return json.dumps({
             "ok": False, "kind": "forbidden" if e.status == 403 else "error",
@@ -359,6 +461,10 @@ def tool_propose_command(ctx, args) -> str:
             item.get("command", "") for item in result.get("command_sequence") or [])
         message = (f"已提交审批，等待管理员批准（审批单 #{result['approval_id']}）。"
                    f"完整序列：{seq_text}。批准前不会执行，绝不能声称已执行。")
+        win = result.get("change_window") or {}
+        if win.get("has_window"):
+            message += (f"{win['label']}；窗外批准将被拒绝，"
+                        "挂单保留可改期。")
     elif kind == "executed":
         message = "该命令为只读命令，已直接执行（未建审批单）。"
     elif kind == "needs_input":
@@ -391,6 +497,7 @@ def tool_propose_command(ctx, args) -> str:
         "skipped_lines": result.get("skipped_lines") or [],
         "suggested_sequence": result.get("suggested_sequence") or [],
         "missing_field": result.get("missing_field") or "",
+        "change_window": result.get("change_window") or {},
         "message": message,
         "output": (result.get("output") or "")[:1200],
         "approval": result.get("approval"),
@@ -413,7 +520,7 @@ TOOLS_SCHEMA = [
         "name": "list_devices", "description": "列出全部设备台账（id、名称、厂商、型号、IP、分组、连接方式 connection_type、串口 serial_port；Console 设备 IP 可能为空）",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "get_device_status", "description": "获取某台设备最近一次巡检的结构化状态与异常",
+        "name": "get_device_status", "description": "引用某台设备最近一次巡检的结构化状态与异常（带 inspected_at 时间戳、via/channel 采集通道、stale 时效标记与同特征已入库知识引用；不重新采集，stale=true 时须明示数据时间并建议重巡）",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer", "description": "设备 id"}},
             "required": ["device_id"]}}},
@@ -435,12 +542,12 @@ TOOLS_SCHEMA = [
         "name": "get_topology", "description": "获取由 LLDP 发现的网络拓扑（节点与链路）",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "search_inspection", "description": "在最近一次巡检异常中按关键词搜索（空关键词返回全部异常）",
+        "name": "search_inspection", "description": "在最近一次巡检异常中按关键词搜索（空关键词返回全部异常；每条带 inspected_at/channel/stale 与同特征知识引用，不重新采集）",
         "parameters": {"type": "object", "properties": {
             "keyword": {"type": "string"}}}}},
     {"type": "function", "function": {
         "name": "search_kb",
-        "description": "检索本地知识库（用户导入的厂商手册/运维文档），回答时须标注来源文档名",
+        "description": "检索本地知识库（厂商手册 + 已入库结构化经验：巡检草稿/对话笔记，结构化条目优先），回答时须标注来源（手册名或条目标题+来源类型）",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "检索关键词或问题"}},
             "required": ["query"]}}},
@@ -469,7 +576,11 @@ TOOLS_SCHEMA = [
             "verification_commands": {"type": "array", "items": {"type": "string"},
                 "description": "批准执行后自动运行的只读校验命令，如 display ip interface brief"},
             "reason": {"type": "string",
-                       "description": "提案理由、预期影响与风险，供管理员审批参考"}},
+                       "description": "提案理由、预期影响与风险，供管理员审批参考"},
+            "change_window_start": {"type": "string",
+                "description": "可选变更窗口起 HH:MM（本机本地时间，每日重复，可跨零点如 22:00）；用户说夜里/凌晨再改、挂窗口时填写，须与 change_window_end 同填"},
+            "change_window_end": {"type": "string",
+                "description": "可选变更窗口止 HH:MM，如 06:00；窗外批准将被拒绝，挂单保留可改期"}},
             "required": ["device_id", "reason"]}}},
 ]
 
@@ -484,7 +595,10 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 7. LLDP 未开启时必须明确说「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居。
 8. 知识库片段相关时标注（来源：文档名），无关时忽略。用简体中文，简洁、具体、有数字。
 9. 意图理解：用户给整段配置=要下发到当前设备，立即用 propose_command 的 config_text 提交审批（解析存疑行会在审批卡标出），不要先长篇分析、不要拒绝、不要说「不能执行」；用户给回显/日志=要分析；用户给问题=要排查。意图不确定时只问一句话确认，不直接拦截。
-10. 拦截可见：工具返回 blocked/needs_input 时，必须在回答中明确说明拦了什么、为什么、怎么改或如何走审批；can_approve=true 时应改走审批提案而不是拒绝用户。绝不静默吞掉、假装执行或含糊带过。"""
+10. 拦截可见：工具返回 blocked/needs_input 时，必须在回答中明确说明拦了什么、为什么、怎么改或如何走审批；can_approve=true 时应改走审批提案而不是拒绝用户。绝不静默吞掉、假装执行或含糊带过。
+11. 后续命令建议：回答末尾可附一个 ```followup_commands 代码块，内含 JSON 数组（最多 2 条），每条 {"label": "按钮文案", "command": "单条命令"} 或 {"label": "...", "command_sequence": ["system-view", "...", "quit"]}（变更序列）。只读建议用户点击直接执行，变更建议点击建审批单。命令必须与设备厂商适配（华为/华三用 display，锐捷/思科用 show），不要给灾难级命令；服务端会校验，不合规的会被丢弃。正文不要复述这个代码块。
+12. 变更窗口：用户说夜里/凌晨再改、先挂着到窗口时，propose_command 带 change_window_start/end（如 00:00/06:00，本机本地时间可跨零点）；窗外批准会被服务端拒绝并保留挂单，不要声称已安排自动执行（到点只提醒，仍需管理员批准）。
+13. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -685,18 +799,105 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
 
 
 def _agent_result(reply, tool_trace, llm_available, citations,
-                  images_sent=False, image_notice="") -> dict:
+                  images_sent=False, image_notice="", channel=None,
+                  llm_error=None, channels=None, followup_commands=None,
+                  context_used=None) -> dict:
     """统一返回结构：旧字段 reply/tool_trace/llm_available/citations 不变，
     新增 tool_calls（与 tool_trace 同内容）供前端渲染紧凑活动流；
-    images_sent/image_notice 说明本轮图片是否真的发给了模型。"""
+    images_sent/image_notice 说明本轮图片是否真的发给了模型；
+    channel 为本轮实际使用的通道，llm_error/channels 供失败时前端渲染
+    「一键切换其他通道重试」入口（不自动切换，见 run_agent 说明）。"""
     return {"reply": reply, "tool_trace": tool_trace,
             "tool_calls": tool_trace, "llm_available": llm_available,
             "citations": citations, "images_sent": images_sent,
-            "image_notice": image_notice}
+            "image_notice": image_notice, "channel": channel,
+            "llm_error": llm_error, "channels": channels or [],
+            "followup_commands": followup_commands or [],
+            "context_used": context_used}
+
+
+def sanitize_playbook_context(context) -> dict | None:
+    """校验前端带入的剧本上下文：只认 kind='playbook'，脱敏、限长。
+
+    前端可篡改该字段，因此服务端重建 text（不信任前端 text 原文），
+    步数 ≤8、每步摘录 ≤600 字、总长 ≤4000 字，敏感值掩码。
+    """
+    if not isinstance(context, dict) or context.get("kind") != "playbook":
+        return None
+    steps = []
+    lines = [f"剧本「{str(context.get('name') or '')[:80]}」@ "
+             f"{str(context.get('device_name') or '')[:80]} 已跑完。",
+             f"结论：{redact_text(str(context.get('conclusion') or ''))[:600]}"]
+    for raw in (context.get("steps") or [])[:8]:
+        if not isinstance(raw, dict):
+            continue
+        step = {"title": str(raw.get("title") or "")[:80],
+                "command": str(raw.get("command") or "")[:200],
+                "kind": raw.get("kind") if raw.get("kind") in
+                        ("readonly", "proposal") else "readonly",
+                "verdict": str(raw.get("verdict") or "info")[:20],
+                "finding": redact_text(str(raw.get("finding") or ""))[:400],
+                "output_excerpt": redact_text(
+                    str(raw.get("output_excerpt") or ""))[:600]}
+        steps.append(step)
+        lines.append(f"- [{step['verdict']}] {step['title']}"
+                     f"（{step['command']}）：{step['finding']}")
+        if step["output_excerpt"]:
+            lines.append(f"  回显摘录：{step['output_excerpt'][:300]}")
+    advice = [redact_text(str(a))[:200]
+              for a in (context.get("advice") or [])[:5]]
+    if advice:
+        lines.append("剧本处置建议：" + "；".join(advice))
+    device_id = context.get("device_id")
+    try:
+        device_id = int(device_id) if device_id else None
+    except (TypeError, ValueError):
+        device_id = None
+    return {"kind": "playbook", "key": str(context.get("key") or "")[:60],
+            "name": str(context.get("name") or "")[:80],
+            "device_id": device_id,
+            "device_name": str(context.get("device_name") or "")[:80],
+            "conclusion": redact_text(str(context.get("conclusion") or ""))[:600],
+            "advice": advice, "steps": steps,
+            "text": redact_text("\n".join(lines))[:4000]}
+
+
+_INSPECTION_INTENT_RE = re.compile(
+    r"(最近|上次|上一次).{0,6}(状态|巡检|怎么样|情况)"
+    r"|巡检(结果|报告|异常)|最近一次巡检")
+
+
+def _inspection_context(device_id) -> tuple[str, dict | None]:
+    """当前设备最近巡检上下文注入（确定性引用，不重新采集）。"""
+    if not device_id:
+        return "", None
+    latest = latest_inspection_result(device_id)
+    if not latest:
+        return "", None
+    summary = latest["summary"]
+    lines = [
+        f"【最近巡检数据】{latest['device_name']} 巡检于 "
+        f"{latest['inspected_at']}（距今约 {latest['age_hours']} 小时，"
+        f"通道 {latest['channel']}，via={json.dumps(latest['via'], ensure_ascii=False)}，"
+        f"{'已过期>24h，须明示并建议重巡' if latest['stale'] else '时效内'}）。",
+        f"CPU {summary['cpu_percent']}%，内存 {summary['memory_percent']}%，"
+        f"接口 {summary['interfaces_total']} 个（down "
+        f"{summary['interfaces_down']}），LLDP {summary['lldp_status']}，"
+        f"最差收光 {summary['worst_optical_rx_dbm']} dBm，"
+        f"异常 {summary['anomaly_count']} 条。",
+    ]
+    for anomaly in latest["anomalies"][:8]:
+        lines.append(f"- [{anomaly.get('level')}] {anomaly.get('category')}："
+                     f"{anomaly.get('message')}")
+    for ref in latest["knowledge_refs"][:3]:
+        lines.append(f"【历史处置经验·{ref['source_label']}《{ref['title']}》】"
+                     f"{ref['resolution']}")
+    return "\n".join(lines)[:2500], latest
 
 
 def run_agent(ctx: dict, history: list[dict], user_message: str,
-              images: list[dict] | None = None) -> dict:
+              images: list[dict] | None = None,
+              context: dict | None = None) -> dict:
     """执行一轮对话。返回 {reply, tool_trace, tool_calls, llm_available,
     citations, images_sent, image_notice}。无 LLM 时给引导不崩溃。
 
@@ -705,7 +906,37 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     审计只记元数据，不保存原图。
     """
     validated_images = llm.validate_chat_images(images or [])
+    # 本轮配置在发起时取定快照：中途切换通道只影响后续对话，
+    # 不打断/不改道进行中的请求。
     config = llm.get_llm_config(ctx["fernet_key"])
+    channel_info = {"id": config.get("channel_id"),
+                    "name": config.get("channel_name") or "",
+                    "provider": config.get("provider"),
+                    "model": config.get("model")}
+
+    def failure(message):
+        """通道调用失败：明确原因 + 给一键切换入口，绝不静默自动切换
+        （避免费用与数据去向在用户不知情时改变）。"""
+        try:
+            channels = llm.channel_summaries()
+        except Exception:  # noqa: BLE001
+            channels = []
+        others = [c for c in channels if not c["is_current"]]
+        hint = ("可点击下方按钮切换到其他通道后重试（不会自动切换，"
+                "避免费用与数据去向不明）。" if others else
+                "当前只有一个通道，可到「系统设置 → 大模型通道」"
+                "新增备用通道后切换重试。")
+        reply = (f"模型调用失败（通道「{channel_info['name'] or '默认通道'}」"
+                 f" · {channel_info['provider']} · {channel_info['model']}）："
+                 f"{message}\n\n{hint}")
+        return _agent_result(
+            image_notice + reply, tool_trace, False, citations,
+            images_sent=False, image_notice=image_notice,
+            channel=channel_info,
+            llm_error={"message": str(message),
+                       "channel_id": channel_info["id"],
+                       "channel_name": channel_info["name"]},
+            channels=channels)
     vision = bool(validated_images) and llm.supports_vision(config)
     image_notice = ""
     if validated_images and not vision:
@@ -768,9 +999,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             [], True, [], images_sent=False, image_notice=image_notice)
     available, reason = llm.check_available(config)
     if not available:
-        return _agent_result(
-            image_notice + f"{llm.GUIDANCE}\n\n（检测详情：{reason}）",
-            [], False, [], images_sent=False, image_notice=image_notice)
+        # 未就绪也给切换入口：备用通道可能可用；附配置引导供单通道用户
+        tool_trace = []
+        citations = []
+        result = failure(reason)
+        result["reply"] += f"\n\n{llm.GUIDANCE}"
+        return result
     citations = []
     kb_context = ""
     try:
@@ -780,9 +1014,13 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         hits = [h for h in hits if h.get("score", 0) > 0]
         if hits:
             citations = [{"doc_name": h["doc_name"], "chunk_idx": h["chunk_idx"],
-                          "score": h["score"]} for h in hits]
+                          "score": h["score"],
+                          "source_type": h.get("source_type") or "manual",
+                          "source_label": h.get("source_label") or "手册",
+                          "entry_id": h.get("entry_id")} for h in hits]
             kb_context = "\n\n【知识库参考片段】\n" + "\n---\n".join(
-                f"（来源：{h['doc_name']}）{h['content'][:800]}" for h in hits)
+                f"（来源：{h.get('source_label') or '手册'}《{h['doc_name']}》）"
+                f"{h['content'][:800]}" for h in hits)
     except Exception:  # noqa: BLE001 - 知识库不可用不影响对话
         citations = []
     device_hint = ""
@@ -792,8 +1030,48 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             device_hint = (f"\n当前设备：{current['name']}（id={current['id']}，"
                            f"厂商 {current.get('vendor')}）。用户说「当前设备」"
                            "或粘贴配置未指明设备时，默认指这台。")
+    # 剧本联动（4.1）：前端一键带入的剧本结果注入上下文并明示，
+    # Agent 接续分析不重查；服务端重建/脱敏/限长，不信任前端原文
+    playbook_context = sanitize_playbook_context(context)
+    context_used = None
+    extra_context = ""
+    signals = {"anomalies": [], "key_fields": {},
+               "executed_commands": [],
+               "device_id": ctx.get("device_id")}
+    if playbook_context:
+        extra_context += (
+            "\n\n【剧本结果上下文（用户带入）】\n"
+            + playbook_context["text"]
+            + "\n基于以上判定结论接续分析，不要重查剧本已跑过的命令；"
+              "回答开头明示这是基于剧本结果的分析。")
+        context_used = {"kind": "playbook", "key": playbook_context["key"],
+                        "name": playbook_context["name"],
+                        "device_id": playbook_context["device_id"],
+                        "device_name": playbook_context["device_name"]}
+        if playbook_context["device_id"]:
+            signals["device_id"] = playbook_context["device_id"]
+        for step in playbook_context["steps"]:
+            if step.get("command"):
+                signals["executed_commands"].append(step["command"])
+            if step.get("verdict") in ("warn", "crit"):
+                signals["anomalies"].append(
+                    {"category": "", "message": step.get("finding") or ""})
+    # 引用巡检数据（4.1）：「最近状态」类问题注入最近巡检结构化字段
+    if _INSPECTION_INTENT_RE.search(user_message or ""):
+        insp_text, latest = _inspection_context(ctx.get("device_id"))
+        if insp_text:
+            extra_context += "\n\n" + insp_text
+            signals["anomalies"].extend(latest["anomalies"])
+            if context_used is None:
+                context_used = {"kind": "inspection",
+                                "inspection_id": latest["inspection_id"],
+                                "inspected_at": latest["inspected_at"],
+                                "stale": latest["stale"],
+                                "channel": latest["channel"],
+                                "device_name": latest["device_name"]}
     messages = [{"role": "system",
-                 "content": SYSTEM_PROMPT + device_hint + kb_context}]
+                 "content": SYSTEM_PROMPT + device_hint + kb_context
+                 + extra_context}]
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             messages.append({"role": h["role"], "content": str(h["content"])[:2000]})
@@ -807,10 +1085,34 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         messages.append({"role": "user", "content": user_message})
     tool_trace = []
 
+    _model_candidates_box: list = []
+
+    def finalize_reply(content):
+        """先剥离模型 followup_commands 块再做回答后处理，
+        避免长代码块规则把建议 JSON 当回显倾倒删掉。"""
+        clean, candidates = followups.parse_model_followups(content or "")
+        _model_candidates_box[:] = candidates
+        return normalize_agent_reply(clean, tool_trace)
+
     def done(reply, avail):
-        return _agent_result(image_notice + reply, tool_trace, avail,
+        # 后续命令建议（4.1）：解析模型建议块并剥离正文，内置场景
+        # 规则补充，服务端统一校验（分类/厂商适配/去重限量）
+        clean_reply, model_candidates = followups.parse_model_followups(reply)
+        if not model_candidates:
+            model_candidates = list(_model_candidates_box)
+        try:
+            suggestions = followups.build_followups(
+                user_message, clean_reply, signals,
+                default_device_id=ctx.get("device_id"),
+                model_candidates=model_candidates)
+        except Exception:  # noqa: BLE001 - 建议生成失败不影响回答
+            suggestions = []
+        return _agent_result(image_notice + clean_reply, tool_trace, avail,
                              citations, images_sent=vision,
-                             image_notice=image_notice)
+                             image_notice=image_notice,
+                             channel=channel_info,
+                             followup_commands=suggestions,
+                             context_used=context_used)
 
     degraded = False
 
@@ -821,18 +1123,24 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         except Exception as exc:
             platform_log.record(
                 "llm",
-                f"模型调用失败（{config.get('provider')}/{config.get('model')}）：{exc}",
+                f"模型调用失败（通道「{config.get('channel_name')}」"
+                f"{config.get('provider')}/{config.get('model')}）：{exc}",
                 level="error", username=ctx.get("username", ""),
-                detail={"provider": config.get("provider"),
+                detail={"channel_id": config.get("channel_id"),
+                        "channel_name": config.get("channel_name"),
+                        "provider": config.get("provider"),
                         "model": config.get("model"), "error": str(exc)[:500],
                         "tools": bool(tools)},
                 duration_ms=int((time.monotonic() - started) * 1000))
             raise
         platform_log.record(
             "llm",
-            f"模型调用完成（{config.get('provider')}/{config.get('model')}）",
+            f"模型调用完成（通道「{config.get('channel_name')}」"
+            f"{config.get('provider')}/{config.get('model')}）",
             username=ctx.get("username", ""),
-            detail={"provider": config.get("provider"),
+            detail={"channel_id": config.get("channel_id"),
+                    "channel_name": config.get("channel_name"),
+                    "provider": config.get("provider"),
                     "model": config.get("model"), "tools": bool(tools),
                     "tool_calls": len(result.get("tool_calls") or [])},
             duration_ms=int((time.monotonic() - started) * 1000))
@@ -847,21 +1155,20 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             try:
                 message = call_llm(None)
             except llm.LLMError as e:
-                return done(f"模型调用失败：{e}\n\n{llm.GUIDANCE}", False)
+                return failure(e)
             notice = ("（提示：当前模型不支持工具调用，已切换为普通对话，"
                       "无法查询设备实时状态；如需查设备请换用支持工具调用的模型，"
                       "如 qwen3:14b、gpt-4o-mini、claude-sonnet-4-5 等。）\n\n")
             return done(
-                notice + normalize_agent_reply(
-                    message.get("content") or "（模型未返回内容）", tool_trace),
+                notice + finalize_reply(
+                    message.get("content") or "（模型未返回内容）"),
                 True)
         except llm.LLMError as e:
-            return done(f"模型调用失败：{e}\n\n{llm.GUIDANCE}", False)
+            return failure(e)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             return done(
-                normalize_agent_reply(message.get("content") or "（模型未返回内容）",
-                                      tool_trace),
+                finalize_reply(message.get("content") or "（模型未返回内容）"),
                 True)
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          "tool_calls": tool_calls})
@@ -875,6 +1182,25 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             impl = TOOLS_IMPL.get(name)
             result = impl(ctx, args) if impl else f"未知工具：{name}"
             tool_trace.append(_trace_entry(name, args, result))
+            # 收集后续建议信号：异常类别/关键字段/已执行命令/目标设备
+            try:
+                parsed_result = json.loads(result)
+            except (ValueError, TypeError):
+                parsed_result = None
+            if isinstance(parsed_result, dict):
+                if isinstance(parsed_result.get("anomalies"), list):
+                    signals["anomalies"].extend(parsed_result["anomalies"])
+                if isinstance(parsed_result.get("key_fields"), dict):
+                    signals["key_fields"].update(parsed_result["key_fields"])
+                if parsed_result.get("device_id"):
+                    signals["device_id"] = parsed_result["device_id"]
+            elif isinstance(parsed_result, list):
+                signals["anomalies"].extend(
+                    item for item in parsed_result if isinstance(item, dict))
+            if args.get("device_id"):
+                signals["device_id"] = args["device_id"]
+            if name == "run_readonly_command" and args.get("command"):
+                signals["executed_commands"].append(str(args["command"]))
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": _compact_tool_result_for_model(name, result)})
     return done("工具调用轮次过多，已停止。请缩小问题范围后重试。", True)

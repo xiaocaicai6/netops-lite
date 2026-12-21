@@ -476,3 +476,62 @@ TRAFFIC_PROFILES = {
 MOCK_BY_KEY = {d["mock_key"]: d for d in MOCK_DEVICES}
 # Console 演示设备只进索引、不进 MOCK_DEVICES（见文件头说明）
 MOCK_BY_KEY[MOCK_CONSOLE_DEVICE["mock_key"]] = MOCK_CONSOLE_DEVICE
+
+
+# 思科演示数据：不进 MOCK_DEVICES（不改变演示设备计数/拓扑），
+# 仅供 dry-run 预演的同厂商 Mock transport 与按需播种使用（v1.9.1）。
+MOCK_CISCO_DEVICE = {
+    "mock_key": "mock_cisco_sw",
+    "name": "接入交换机-思科（预演模拟）",
+    "vendor": "cisco",
+    "model": "C9300-48P",
+    "ip": "10.0.0.5",
+    "group_name": "演示环境",
+    "outputs": {
+        "version": """Cisco IOS XE Software, Version 17.09.04a
+C9300-48P uptime is 30 days, 5 hours, 12 minutes""",
+        "cpu": "CPU utilization for five seconds: 28%/1%; one minute: 25%; five minutes: 22%",
+        "memory": "Memory usage: 44%\nTotal: 4294967296 bytes, Used: 1889785610 bytes",
+        "interfaces": """Interface                   PHY   Protocol  InUti OutUti   inErrors  outErrors
+GigabitEthernet1/0/1        up    up        10%   12%            0          0
+GigabitEthernet1/0/2        up    up        6%    5%            0          0
+Vlan10                      up    up        -     -             0          0""",
+        "routes": """Total routes: 8
+Destination/Mask    Proto   NextHop         Interface
+0.0.0.0/0           Static  10.0.0.1        Vlan10""",
+        "log": "Dec 18 2026 08:00:01 CS-SW %SYS-5-CONFIG_I: Configured from console by admin",
+        "lldp": """Local Interface: GigabitEthernet1/0/1
+Neighbor Device: 核心交换机-华为
+Neighbor Interface: GE0/0/4""",
+        "environment": "Temperature: 36\nPower status: Normal\nFan status: Normal",
+        "optical": """Interface    RxPower(dBm)  TxPower(dBm)  Temperature(C)
+GigabitEthernet1/0/1  -9.20         -6.50         37""",
+        "dhcp": "DHCP server statistics:\n  Discover packets received: 512",
+        "stp": "Spanning tree enabled protocol rstp\nTopology changes: 2",
+        "arp": "IP ADDRESS      MAC ADDRESS     INTERFACE\n10.0.0.1        001a-2b3c-4d01  Vlan10\nTotal: 1",
+        "mac": "MAC Address    VLAN    Port\n001a-2b3c-4d01 10      GigabitEthernet1/0/1\nTotal items: 1",
+    },
+    "configs": [
+        """hostname CS-SW
+vlan 10
+ name MGMT
+interface Vlan10
+ ip address 10.0.0.5 255.255.255.0
+interface GigabitEthernet1/0/1
+ description TO-CORE
+ switchport mode trunk
+ip route 0.0.0.0 0.0.0.0 10.0.0.1
+line vty 0 4
+ login local
+ transport input ssh
+end""",
+    ],
+}
+MOCK_BY_KEY[MOCK_CISCO_DEVICE["mock_key"]] = MOCK_CISCO_DEVICE
+# dry-run 预演按厂商选代表 Mock 数据（隔离状态，不碰演示设备）
+MOCK_KEY_BY_VENDOR = {
+    "huawei": "mock_huawei_core",
+    "h3c": "mock_h3c_acc",
+    "ruijie": "mock_ruijie_agg",
+    "cisco": "mock_cisco_sw",
+}

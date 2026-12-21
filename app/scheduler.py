@@ -1,5 +1,8 @@
 """定时调度：daily/weekly/interval 三种计划的下次运行计算与后台执行。
 
+v1.9：调度线程每轮顺带检查拓扑定时刷新到期（独立线程执行，
+见 app/topology.maybe_scheduled_refresh）与每日数据清理。
+
 计划 kind：inspection（巡检）/ backup（配置备份）/
 report_weekly / report_monthly（周报/月报，延迟导入 app.reports）。
 无人登录（get_fernet_key() 返回 None）时计划跳过执行并记录原因，
@@ -18,6 +21,20 @@ _running_ids: set[int] = set()
 _running_lock = threading.Lock()
 _thread: threading.Thread | None = None
 _stop_event = threading.Event()
+# v2.0 健康自检（5.2）：调度线程心跳与启动时刻
+_started_at: str = ""
+_last_heartbeat: str = ""
+
+
+def heartbeat_status() -> dict:
+    """调度器心跳状态（健康自检用）：线程存活/启动/最近一轮时刻。"""
+    return {
+        "alive": bool(_thread is not None and _thread.is_alive()),
+        "started_at": _started_at,
+        "last_heartbeat": _last_heartbeat,
+        "poll_interval_sec": POLL_INTERVAL_SEC,
+        "running_schedules": sorted(_running_ids),
+    }
 
 
 def _parse_from_dt(from_dt) -> datetime:
@@ -238,16 +255,40 @@ def start_scheduler(get_fernet_key) -> None:
     get_fernet_key() 返回当前登录会话的 Fernet 密钥（bytes）或 None
     （无人登录，此时到期计划跳过并记录原因）。
     """
-    global _thread
+    global _thread, _started_at
     if _thread is not None and _thread.is_alive():
         return
     _stop_event.clear()
+    _started_at = db.now_iso()
 
     def _loop():
+        global _last_heartbeat
         while not _stop_event.is_set():
+            _last_heartbeat = db.now_iso()
             try:
                 check_due_schedules(get_fernet_key)
             except Exception:  # noqa: BLE001 - 单轮失败不让线程退出
+                pass
+            try:
+                from . import topology
+                topology.maybe_scheduled_refresh(get_fernet_key)
+            except Exception:  # noqa: BLE001 - 拓扑刷新失败不影响计划调度
+                pass
+            # v2.0：变更窗口到点提醒（3.3）+ 每日数据快照（5.1）。
+            # 快照不需要设备凭证密钥，无人登录也照常执行。
+            try:
+                from . import approvals
+                try:
+                    fernet_key = get_fernet_key() if get_fernet_key else None
+                except Exception:  # noqa: BLE001
+                    fernet_key = None
+                approvals.check_window_reminders(fernet_key=fernet_key)
+            except Exception:  # noqa: BLE001 - 提醒失败不影响计划调度
+                pass
+            try:
+                from . import snapshots
+                snapshots.maybe_daily_snapshot()
+            except Exception:  # noqa: BLE001 - 快照失败已留痕，不拖垮调度
                 pass
             _stop_event.wait(POLL_INTERVAL_SEC)
 

@@ -25,6 +25,18 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+echo 正在做启动前冒烟检查（import app）...
+.venv\Scripts\python -c "import app.main" >nul 2>data-smoke-error.log
+if errorlevel 1 (
+  echo [错误] 程序代码导入失败，服务未启动。常见原因与处理：
+  echo        1^) 升级后代码/依赖不完整：运行 scripts\upgrade.bat
+  echo           可自动回滚到升级前版本与数据快照；
+  echo        2^) 依赖损坏：删除 .venv 文件夹后重新双击 start.bat；
+  echo        3^) 详细报错见同目录 data-smoke-error.log。
+  pause
+  exit /b 1
+)
+del data-smoke-error.log >nul 2>nul
 echo 正在启动，浏览器将自动打开 http://127.0.0.1:8765
 echo 关闭此窗口或按 Ctrl+C 可停止服务。
 .venv\Scripts\python run.py

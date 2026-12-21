@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime
 
 from .console_protocol import (ByteStream, ConsoleError, ConsoleSession,
                                identify_vendor_model)
@@ -71,7 +72,10 @@ def serial_ports_status() -> dict:
 # ---------------------------------------------------------------------------
 # 串口独占锁注册表
 # ---------------------------------------------------------------------------
-_port_locks: dict[str, str] = {}
+# v1.8：锁条目带占用会话标签与开始时间，占用报错可指明是谁在用；
+# closer 为强制释放时真关会话的回调（由传输层注册），无 closer 的
+# 同步型在途操作只能清锁，其操作可能随之报错（审计中注明）。
+_port_locks: dict[str, dict] = {}   # key -> {token, label, started_at, closer}
 _port_locks_guard = threading.Lock()
 
 
@@ -83,32 +87,89 @@ def _normalize_port_key(port: str) -> str:
     return key
 
 
-def acquire_serial_port(port: str, owner: str | None = None) -> str:
-    """占用串口，返回 owner 令牌；已被占用抛 TransportError（中文）。"""
+def _now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def acquire_serial_port(port: str, owner: str | None = None,
+                        label: str = "", closer=None) -> str:
+    """占用串口，返回 owner 令牌；已被占用抛 TransportError（中文，
+    带占用会话与开始时间）。label 描述占用会话（如「核心交换机
+    Console 会话」），closer 为强制释放时关闭会话的回调。"""
     key = _normalize_port_key(port)
     if not key:
         raise TransportError("未指定串口（serial_port 为空），无法打开 Console。")
     token = owner or uuid.uuid4().hex
     with _port_locks_guard:
-        if key in _port_locks:
+        current = _port_locks.get(key)
+        if current:
+            occupant = current.get("label") or "未知会话"
+            started = current.get("started_at") or "未知时间"
             raise TransportError(
-                f"串口 {port} 已被占用：可能有终端/巡检/日志捕获会话正在使用，"
-                "请先关闭该会话再重试（同一串口同时只允许一个会话）。")
-        _port_locks[key] = token
+                f"串口 {port} 已被占用：{occupant}（始于 {started}），"
+                "请先关闭该会话再重试，或由管理员在设备列表一键强制释放"
+                "（同一串口同时只允许一个会话）。")
+        _port_locks[key] = {"token": token, "label": label or "Console 会话",
+                            "started_at": _now_text(), "closer": closer}
     return token
+
+
+def register_serial_closer(port: str, owner: str, closer) -> None:
+    """会话建立后补注册强制释放回调（令牌匹配才生效）。"""
+    key = _normalize_port_key(port)
+    with _port_locks_guard:
+        current = _port_locks.get(key)
+        if current and current.get("token") == owner:
+            current["closer"] = closer
 
 
 def release_serial_port(port: str, owner: str | None = None) -> None:
     """释放串口占用；owner 不匹配时不释放他人的锁。可重复调用。"""
     key = _normalize_port_key(port)
     with _port_locks_guard:
-        if key in _port_locks and (owner is None or _port_locks[key] == owner):
+        current = _port_locks.get(key)
+        if current and (owner is None or current.get("token") == owner):
             del _port_locks[key]
 
 
 def serial_port_in_use(port: str) -> bool:
     with _port_locks_guard:
         return _normalize_port_key(port) in _port_locks
+
+
+def serial_port_occupancy(port: str) -> dict | None:
+    """串口占用详情 {port, label, started_at}；未占用返回 None。"""
+    key = _normalize_port_key(port)
+    with _port_locks_guard:
+        current = _port_locks.get(key)
+        if not current:
+            return None
+        return {"port": key, "label": current.get("label") or "Console 会话",
+                "started_at": current.get("started_at") or ""}
+
+
+def force_release_serial_port(port: str) -> dict | None:
+    """管理员强制释放：先摘锁，再在锁外调用 closer 真关会话。
+
+    返回被释放的占用详情（含 closer 是否执行/报错）；未占用返回 None。
+    无 closer 的同步型在途操作只能清锁，调用方应在审计中注明。
+    """
+    key = _normalize_port_key(port)
+    with _port_locks_guard:
+        current = _port_locks.pop(key, None)
+    if not current:
+        return None
+    info = {"port": key, "label": current.get("label") or "Console 会话",
+            "started_at": current.get("started_at") or "",
+            "closer_called": False, "closer_error": ""}
+    closer = current.get("closer")
+    if callable(closer):
+        info["closer_called"] = True
+        try:
+            closer()
+        except Exception as e:  # noqa: BLE001 - 强制释放不因关闭失败而失败
+            info["closer_error"] = str(e)
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +381,10 @@ class _ConsoleTransportBase(Transport):
             if not self._idle_expired():
                 return self.session
             self.close()  # 空闲超时自动断开，下方重新建立会话
-        owner = acquire_serial_port(self._port_key())
+        device_name = str(self.device.get("name") or "设备")
+        owner = acquire_serial_port(
+            self._port_key(),
+            label=f"{device_name} Console 会话（巡检/审批/备份）")
         stream = None
         try:
             stream = self._open_stream()
@@ -346,6 +410,8 @@ class _ConsoleTransportBase(Transport):
         self._lock_owner = owner
         self.session = session
         self.last_activity = time.time()
+        # 强制释放时真关本会话（close 可重复调用）
+        register_serial_closer(self._port_key(), owner, self.close)
         return session
 
     @staticmethod
@@ -974,7 +1040,9 @@ def make_raw_console(device: dict, password: str = "",
             str(device.get("serial_port") or device.get("port") or ""))
         username = str(device.get("username") or "")
         effective_password = password or ""
-    owner = acquire_serial_port(port_key)
+    owner = acquire_serial_port(
+        port_key,
+        label=f"{device.get('name') or '设备'} 原始 Console 会话（终端/捕获/恢复）")
     stream = None
     try:
         if is_mock:
@@ -988,6 +1056,7 @@ def make_raw_console(device: dict, password: str = "",
             timeout=command_timeout, login_timeout=login_timeout)
         raw = RawConsoleSession(stream, session, port_key, owner,
                                 idle_timeout=idle_timeout)
+        register_serial_closer(port_key, owner, raw.close)
         if auto_login:
             raw.login()
         return raw

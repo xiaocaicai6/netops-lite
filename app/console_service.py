@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import db, llm
+from . import db, llm, platform_log
 from .crypto import decrypt_text
 from .devices.templates import VENDORS, vendor_commands
 from .devices.transport import make_transport
@@ -227,6 +227,7 @@ def _read_text(session, timeout: float = 0.5) -> str:
 
 _registry_lock = threading.Lock()
 _active_ports: dict[str, dict] = {}   # port_key -> {kind, device_id, device_name, username, started_at}
+_terminals: dict[str, dict] = {}      # port_key -> {stop_event, device_id, username, started_at}
 
 
 def _port_key(device: dict) -> str:
@@ -236,18 +237,33 @@ def _port_key(device: dict) -> str:
     return f"device:{device.get('id')}"
 
 
+def _serial_layer_key(device: dict) -> str:
+    """串口层锁 key：演示设备为 mock:<mock_key>，真设备为串口名。"""
+    if device.get("is_mock") or device.get("mock_key") == "mock_console_huawei":
+        return f"mock:{device.get('mock_key') or 'mock_console_huawei'}"
+    return str(device.get("serial_port") or "").strip()
+
+
+def _external_occupancy(device: dict) -> dict | None:
+    """串口层占用详情 {port, label, started_at}；未占用/不可用返回 None。"""
+    try:
+        from .devices import serial_transport as st
+        fn = getattr(st, "serial_port_occupancy", None)
+        if callable(fn):
+            return fn(_serial_layer_key(device))
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def acquire_port(device: dict, kind: str, username: str) -> str:
-    """占用串口（终端/捕获/恢复/向导等互斥）；已被占用抛 409。"""
+    """占用串口（终端/捕获/恢复/向导等互斥）；已被占用抛 409，
+    报错带占用会话与开始时间（先查本层注册表，再查串口层锁）。"""
     try:
         _cleanup_expired_recovery()
     except Exception:  # noqa: BLE001
         pass
     key = _port_key(device)
-    if not device.get("is_mock") and device.get("serial_port") \
-            and _external_port_locked(device):
-        raise ConsoleError(
-            409, f"串口 {device.get('serial_port')} 正被占用（可能有巡检/备份/"
-                 "终端/捕获会话正在使用），请先结束该会话再试")
     with _registry_lock:
         current = _active_ports.get(key)
         if current:
@@ -255,7 +271,13 @@ def acquire_port(device: dict, kind: str, username: str) -> str:
                 409, f"串口 {device.get('serial_port') or key} 正被占用："
                      f"{current.get('device_name')} 的{current.get('kind')}会话"
                      f"（{current.get('username')}，始于 {current.get('started_at')}），"
-                     "请先结束该会话再试")
+                     "请先结束该会话再试，或由管理员在设备列表一键强制释放")
+        external = _external_occupancy(device)
+        if external:
+            raise ConsoleError(
+                409, f"串口 {device.get('serial_port') or key} 正被占用："
+                     f"{external.get('label')}（始于 {external.get('started_at')}），"
+                     "请先结束该会话再试，或由管理员在设备列表一键强制释放")
         _active_ports[key] = {"kind": kind, "device_id": device.get("id"),
                               "device_name": device.get("name"), "username": username,
                               "started_at": db.now_iso()}
@@ -268,41 +290,125 @@ def release_port(key: str) -> None:
 
 
 def _external_port_locked(device: dict):
-    """尽量查串口层的锁注册表；接口不存在/异常时降级为 None（未知）。"""
+    """串口层是否被占用（兼容旧调用）；未知返回 None。"""
     try:
         from .devices import serial_transport as st
+        fn = getattr(st, "serial_port_in_use", None)
+        if callable(fn):
+            return bool(fn(_serial_layer_key(device)))
     except Exception:  # noqa: BLE001
         return None
-    port = str(device.get("serial_port") or "")
-    for fn_name in ("serial_port_in_use", "is_port_locked", "is_locked",
-                    "port_in_use", "is_port_busy"):
-        fn = getattr(st, fn_name, None)
-        if callable(fn):
-            try:
-                return bool(fn(port))
-            except Exception:  # noqa: BLE001
-                return None
-    for attr in ("PORT_LOCKS", "_PORT_LOCKS", "port_locks", "_port_locks",
-                 "LOCK_REGISTRY", "_lock_registry", "active_ports", "_active_ports"):
-        registry = getattr(st, attr, None)
-        if isinstance(registry, dict):
-            for key in (port, port.upper(), port.lower()):
-                if key in registry:
-                    value = registry[key]
-                    locked = getattr(value, "locked", None)
-                    return bool(locked()) if callable(locked) else bool(value)
-            return False
     return None
 
 
 def port_occupancy(device: dict) -> dict:
+    """占用状态：occupant 统一为 {kind, label, device_name, username,
+    started_at}，本层会话与串口层会话（巡检/审批等）都能展示。"""
     with _registry_lock:
         current = _active_ports.get(_port_key(device))
-    external = _external_port_locked(device)
-    occupied = bool(current) or bool(external)
-    return {"occupied": occupied,
-            "occupant": dict(current) if current else None,
-            "external_locked": external}
+    external = _external_occupancy(device)
+    occupant = None
+    if current:
+        occupant = {**current, "label": f"{current.get('kind')}会话"}
+    elif external:
+        occupant = {"kind": "串口会话", "label": external.get("label"),
+                    "device_id": device.get("id"),
+                    "device_name": device.get("name"), "username": "",
+                    "started_at": external.get("started_at") or ""}
+    return {"occupied": bool(current) or bool(external),
+            "occupant": occupant,
+            "external_locked": bool(external)}
+
+
+def force_release_port(device_id, username: str) -> dict:
+    """管理员一键强制释放串口：真停会话而非只清锁。
+
+    顺序：停开机日志捕获（stop_event+join）→ 停 Web 终端（stop_event
+    等其走正常关闭流程）→ 串口层强制释放（调用注册的 closer 真关
+    巡检/审批等会话）→ 清本层注册表。同步型在途操作（识别/探测/
+    向导/恢复）无可停句柄时只能清登记，审计中注明其可能随之报错。
+    动作写审计 + 平台日志。
+    """
+    device = require_console_device(get_device(device_id))
+    key = _port_key(device)
+    before = port_occupancy(device)
+    actions: list[str] = []
+
+    # 1) 开机日志捕获
+    with _captures_lock:
+        capture_state = next(
+            (state for state in _captures.values()
+             if state["device"].get("id") == device.get("id")), None)
+        capture_id = next(
+            (cid for cid, state in _captures.items()
+             if state["device"].get("id") == device.get("id")), None)
+    if capture_state is not None:
+        capture_state["stop_event"].set()
+        thread = capture_state.get("thread")
+        if thread is not None:
+            thread.join(timeout=10)
+        actions.append(f"已停止开机日志捕获 #{capture_id}")
+
+    # 2) Web 终端
+    with _registry_lock:
+        terminal = _terminals.get(key)
+    if terminal is not None:
+        terminal["stop_event"].set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with _registry_lock:
+                if key not in _terminals:
+                    break
+            time.sleep(0.1)
+        actions.append("已断开 Web 终端会话")
+
+    # 3) 串口层锁（巡检/审批/备份等会话的 closer 真关）
+    external_info = None
+    try:
+        from .devices import serial_transport as st
+        force_fn = getattr(st, "force_release_serial_port", None)
+        if callable(force_fn):
+            external_info = force_fn(_serial_layer_key(device))
+    except Exception as e:  # noqa: BLE001
+        actions.append(f"串口层强制释放异常：{e}")
+    if external_info:
+        if external_info.get("closer_called"):
+            actions.append(
+                f"已关闭串口会话：{external_info.get('label')}"
+                f"（始于 {external_info.get('started_at')}）")
+        else:
+            actions.append(
+                f"已清除串口占用登记：{external_info.get('label')}"
+                f"（始于 {external_info.get('started_at')}；"
+                "同步型在途操作可能随之报错，请确认后重试）")
+
+    # 4) 本层注册表兜底清理
+    with _registry_lock:
+        leftover = _active_ports.pop(key, None)
+        _terminals.pop(key, None)
+    if leftover and not actions:
+        actions.append(
+            f"已清除{leftover.get('kind')}会话占用登记"
+            f"（{leftover.get('username')}，始于 {leftover.get('started_at')}；"
+            "同步型在途操作可能随之报错，请确认后重试）")
+
+    released = bool(actions)
+    occupant = before.get("occupant") or {}
+    detail = (f"{device['name']}（{device.get('serial_port') or key}）："
+              + ("；".join(actions) if actions
+                 else "串口当前未被占用，无需释放"))
+    db.audit(username, "串口强制释放", detail)
+    platform_log.record(
+        "device", f"串口强制释放（{device['name']}）：{detail}",
+        level="warn" if released else "info", username=username,
+        device_id=device.get("id"), device_name=device.get("name"),
+        detail={"serial_port": device.get("serial_port") or "",
+                "occupant": occupant, "actions": actions})
+    return {"ok": True, "released": released,
+            "device_id": device.get("id"), "device_name": device.get("name"),
+            "serial_port": device.get("serial_port") or "",
+            "occupant": occupant, "actions": actions,
+            "message": detail}
 
 
 # ------------------------------------------------------------------ 会话/捕获落盘
@@ -1126,6 +1232,15 @@ def wizard_execute(device_id, body: dict, confirm_text: str,
             verify["checks"] = [{"keyword": kw, "found": kw in config_text}
                                 for kw in keywords]
             verify["ok"] = all(c["found"] for c in verify["checks"])
+            # v1.9.1：开局下发后以变更后配置更新漂移基线
+            if config_text:
+                try:
+                    from . import config_drift
+                    config_drift.record_platform_config(
+                        device, config_text, source="console_wizard",
+                        username=username)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception as e:  # noqa: BLE001
             verify["error"] = redact_text(str(e), secrets)
         append_transcript(path, f"\n# 校验结果 {json.dumps(verify, ensure_ascii=False)}\n",
@@ -1408,6 +1523,12 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
         await websocket.close(code=4409)
         return
     session_id, path = create_console_session(device, username, "terminal", "Web 终端")
+    # v1.8：注册终端 stop_event，管理员强制释放时真停本会话
+    stop_event = threading.Event()
+    with _registry_lock:
+        _terminals[key] = {"stop_event": stop_event,
+                           "device_id": device.get("id"),
+                           "username": username, "started_at": db.now_iso()}
     writer = TranscriptWriter(path, secrets)
     raw = None
     status, detail = "completed", "正常断开"
@@ -1417,6 +1538,8 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
         raw = open_raw_console(device, fernet_key, auto_login=False)
     except ConsoleError as e:
         finish_console_session(session_id, "error", e.detail)
+        with _registry_lock:
+            _terminals.pop(key, None)
         release_port(key)
         db.audit(username, "Console终端连接失败", f"{device['name']}：{e.detail}")
         await websocket.send_bytes(f"\r\n[错误] {e.detail}\r\n".encode())
@@ -1440,6 +1563,17 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
     async def reader():
         idle_flush_ticks = 0
         while True:
+            if stop_event.is_set():
+                stop_reason.update(
+                    status="stopped",
+                    detail="管理员强制释放串口，终端已断开")
+                try:
+                    await websocket.send_bytes(
+                        "\r\n[管理员已强制释放串口，Console 终端已断开]\r\n"
+                        .encode())
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             data = await asyncio.to_thread(raw.read_available, 0.3)
             if data:
                 idle_flush_ticks = 0
@@ -1492,6 +1626,8 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
                 task.cancel()
         writer.flush(final=True)
         _close_quietly(raw)
+        with _registry_lock:
+            _terminals.pop(key, None)
         release_port(key)
         duration = int(time.monotonic() - started)
         finish_console_session(session_id, status, f"{detail}，时长 {duration} 秒")

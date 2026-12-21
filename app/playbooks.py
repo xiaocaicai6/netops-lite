@@ -10,7 +10,9 @@ import ipaddress
 import re
 
 from . import db
-from .command_policy import validate_readonly_command
+from .command_policy import classify_command_detail, validate_readonly_command
+from .devices.command_errors import classify_device_error
+from .platform_log import redact_text
 from .crypto import decrypt_text
 from .devices import parsers
 from .devices.templates import vendor_commands
@@ -101,10 +103,234 @@ _VERDICT_RANK = {"ok": 0, "info": 1, "warn": 2, "crit": 3}
 
 
 def list_playbooks() -> list[dict]:
-    """返回全部剧本定义（深拷贝，调用方修改不影响内部状态）。"""
+    """全部剧本：内置 6 个 + 自定义剧本（知识条目升级生成/手工新建）。
+
+    内置项 source='builtin'；自定义项 source='custom'、key='custom-<id>'，
+    带 steps 明细供前端编辑。老库无 custom_playbooks 表时只返回内置。
+    """
     import copy
 
-    return copy.deepcopy(PLAYBOOKS)
+    items = copy.deepcopy(PLAYBOOKS)
+    for item in items:
+        item.setdefault("source", "builtin")
+        item.setdefault("editable", False)
+    try:
+        rows = db.query(
+            "SELECT * FROM custom_playbooks WHERE enabled=1 ORDER BY id")
+    except Exception:  # noqa: BLE001 - 老库未迁移时降级
+        rows = []
+    for row in rows:
+        items.append(_custom_to_meta(row))
+    return items
+
+
+def _custom_to_meta(row: dict) -> dict:
+    steps = db.loads(row.get("steps_json") or "[]", [])
+    return {
+        "key": f"custom-{row['id']}", "id": row["id"],
+        "name": row.get("name") or "", "description": row.get("description") or "",
+        "params": [], "source": "custom", "editable": True,
+        "vendor": row.get("vendor") or "",
+        "source_entry_id": row.get("source_entry_id"),
+        "steps": steps,
+        "created_at": row.get("created_at") or "",
+        "updated_at": row.get("updated_at") or "",
+    }
+
+
+_CUSTOM_VENDORS = ("", "huawei", "h3c", "ruijie", "cisco")
+_MAX_CUSTOM_STEPS = 20
+
+
+def _validate_custom_steps(steps, vendor: str = "") -> list[dict]:
+    """自定义剧本步骤校验：只读步直达、变更步标提案、灾难级拒绝。
+
+    每步 {title, command, kind}；kind 由服务端分类决定，不信任前端
+    传值。提案步运行只展示不执行（需另建审批单），保证剧本引擎
+    全程不直接下发变更。
+    """
+    clean = []
+    for raw in steps or []:
+        if isinstance(raw, str):
+            raw = {"command": raw}
+        command = str((raw or {}).get("command") or "").strip()
+        if not command:
+            continue
+        if "\n" in command or len(command) > 300:
+            raise ValueError(f"剧本步骤命令不合法（单行且 ≤300 字符）：{command[:60]}")
+        detail = classify_command_detail(command, vendor or None)
+        if detail["classification"] == "dangerous":
+            raise ValueError(
+                f"灾难级命令不能进剧本：{command}（{detail.get('reason') or ''}）")
+        kind = ("readonly" if detail["classification"] == "readonly"
+                else "proposal")
+        clean.append({
+            "title": str((raw or {}).get("title")
+                         or f"步骤 {len(clean) + 1}")[:80],
+            "command": command, "kind": kind,
+            "risk_level": detail.get("risk_level") or "",
+            "risk_label": detail.get("risk_label") or "",
+            "note": str((raw or {}).get("note") or "")[:200],
+        })
+        if len(clean) > _MAX_CUSTOM_STEPS:
+            raise ValueError(f"剧本步骤过多（上限 {_MAX_CUSTOM_STEPS} 步）")
+    if not clean:
+        raise ValueError("剧本至少需要一条命令步骤")
+    return clean
+
+
+def create_custom_playbook(name: str, description: str = "",
+                           vendor: str = "", steps=None,
+                           source_entry_id=None,
+                           username: str = "") -> dict:
+    """新建自定义剧本（知识条目升级生成或手工新建，调用方已确认）。"""
+    name = str(name or "").strip()[:80]
+    if not name:
+        raise ValueError("剧本名称不能为空")
+    vendor = str(vendor or "").strip().lower()
+    if vendor not in _CUSTOM_VENDORS:
+        raise ValueError(f"未知厂商：{vendor}（可选 huawei/h3c/ruijie/cisco 或留空通用）")
+    clean_steps = _validate_custom_steps(steps, vendor)
+    now = db.now_iso()
+    playbook_id = db.execute(
+        "INSERT INTO custom_playbooks(name, description, vendor, steps_json,"
+        " source_entry_id, enabled, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        (name, str(description or "")[:500], vendor, db.dumps(clean_steps),
+         source_entry_id, now, now))
+    db.audit(username, "自定义剧本",
+             f"新建剧本「{name}」（#{playbook_id}，{len(clean_steps)} 步，"
+             f"提案步 {sum(1 for s in clean_steps if s['kind'] == 'proposal')}）")
+    return _custom_to_meta(db.query_one(
+        "SELECT * FROM custom_playbooks WHERE id=?", (playbook_id,)))
+
+
+def update_custom_playbook(playbook_id, payload: dict,
+                           username: str = "") -> dict:
+    row = db.query_one("SELECT * FROM custom_playbooks WHERE id=?",
+                       (playbook_id,))
+    if row is None:
+        raise ValueError(f"自定义剧本不存在：id={playbook_id}")
+    payload = payload or {}
+    name = str(payload.get("name", row.get("name")) or "").strip()[:80]
+    if not name:
+        raise ValueError("剧本名称不能为空")
+    vendor = str(payload.get("vendor", row.get("vendor")) or "").strip().lower()
+    if vendor not in _CUSTOM_VENDORS:
+        raise ValueError(f"未知厂商：{vendor}")
+    steps = payload.get("steps")
+    clean_steps = (_validate_custom_steps(steps, vendor) if steps is not None
+                   else db.loads(row.get("steps_json") or "[]", []))
+    db.execute(
+        "UPDATE custom_playbooks SET name=?, description=?, vendor=?,"
+        " steps_json=?, updated_at=? WHERE id=?",
+        (name, str(payload.get("description",
+                               row.get("description")) or "")[:500],
+         vendor, db.dumps(clean_steps), db.now_iso(), playbook_id))
+    db.audit(username, "自定义剧本", f"编辑剧本「{name}」（#{playbook_id}）")
+    return _custom_to_meta(db.query_one(
+        "SELECT * FROM custom_playbooks WHERE id=?", (playbook_id,)))
+
+
+def delete_custom_playbook(playbook_id, username: str = "") -> dict:
+    row = db.query_one("SELECT * FROM custom_playbooks WHERE id=?",
+                       (playbook_id,))
+    if row is None:
+        raise ValueError(f"自定义剧本不存在：id={playbook_id}")
+    db.execute("DELETE FROM custom_playbooks WHERE id=?", (playbook_id,))
+    db.audit(username, "自定义剧本",
+             f"删除剧本「{row.get('name')}」（#{playbook_id}）")
+    return {"ok": True, "id": playbook_id, "name": row.get("name")}
+
+
+def _run_custom_steps(transport, meta: dict, device: dict):
+    """自定义剧本运行：只读步真实执行并判定，提案步只展示不执行。"""
+    steps = []
+    for raw in meta.get("steps") or []:
+        command = raw.get("command") or ""
+        title = raw.get("title") or command
+        if raw.get("kind") == "proposal":
+            steps.append({
+                "title": title, "command": command, "kind": "proposal",
+                "output": "", "verdict": "info",
+                "finding": "提案步：变更命令未在剧本中执行，"
+                           "如需下发请点「建审批单」走审批流程"})
+            continue
+
+        def judge(output, _command=command):
+            cls = classify_device_error(
+                output, command=_command, vendor=device.get("vendor") or "")
+            if cls.get("category") == "feature_disabled":
+                return "warn", cls.get("suggested_action") or "功能未开启"
+            if cls.get("category") not in ("", "none", None):
+                return "warn", (f"回显含设备错误（{cls.get('label') or ''}）："
+                                f"{cls.get('suggested_action') or '请人工查看回显'}")
+            first = next((ln.strip() for ln in output.splitlines()
+                          if ln.strip()), "")
+            return "ok", f"命令执行正常{('，首行：' + first[:120]) if first else '（无回显）'}"
+
+        step = _step(transport, title, command, judge)
+        step["kind"] = "readonly"
+        steps.append(step)
+    worst = _worst([s for s in steps if s.get("kind") == "readonly"]
+                   or steps)
+    proposal_count = sum(1 for s in steps if s.get("kind") == "proposal")
+    conclusion = {
+        "crit": "自定义剧本检查发现严重异常，见上方步骤判定。",
+        "warn": "自定义剧本检查发现警告项，见上方步骤判定与回显。",
+        "info": "自定义剧本已跑完只读检查（部分步骤未能判定）。",
+        "ok": "自定义剧本只读检查全部正常。",
+    }[worst]
+    if proposal_count:
+        conclusion += (f"另有 {proposal_count} 个提案步未执行，"
+                       "需走审批后下发。")
+    advice = ["把本剧本结果「带入对话分析」，让 Agent 接续判断下一步",
+              "提案步确认无误后建审批单，批准前不会下发到设备"]
+    return steps, conclusion, advice
+
+
+_CONTEXT_TEXT_LIMIT = 4000
+_CONTEXT_EXCERPT_LIMIT = 600
+
+
+def build_playbook_context(result: dict) -> dict:
+    """剧本结果 → 对话上下文（判定结论+关键回显，脱敏、大小上限）。
+
+    前端一键「带入对话分析」时随下一条消息发送，Agent 接续分析
+    不重查已跑过的命令。text 为注入模型的紧凑渲染，总长 ≤4000 字，
+    每步回显摘录 ≤600 字且脱敏。
+    """
+    steps = []
+    lines = [f"剧本「{result.get('name') or ''}」@ "
+             f"{result.get('device_name') or ''} 已跑完。",
+             f"结论：{result.get('conclusion') or ''}"]
+    for step in (result.get("steps") or [])[:8]:
+        excerpt = redact_text(str(step.get("output") or ""))[
+            :_CONTEXT_EXCERPT_LIMIT]
+        item = {"title": step.get("title") or "",
+                "command": step.get("command") or "",
+                "kind": step.get("kind") or "readonly",
+                "verdict": step.get("verdict") or "info",
+                "finding": redact_text(str(step.get("finding") or ""))[:400],
+                "output_excerpt": excerpt}
+        steps.append(item)
+        lines.append(
+            f"- [{item['verdict']}] {item['title']}（{item['command']}）："
+            f"{item['finding']}")
+        if excerpt:
+            lines.append(f"  回显摘录：{excerpt[:300]}")
+    advice = [redact_text(str(a))[:200]
+              for a in (result.get("advice") or [])[:5]]
+    if advice:
+        lines.append("剧本处置建议：" + "；".join(advice))
+    text = redact_text("\n".join(lines))[:_CONTEXT_TEXT_LIMIT]
+    return {"kind": "playbook", "key": result.get("key") or "",
+            "name": result.get("name") or "",
+            "device_id": result.get("device_id"),
+            "device_name": result.get("device_name") or "",
+            "conclusion": redact_text(str(result.get("conclusion") or ""))[:600],
+            "advice": advice, "steps": steps, "text": text,
+            "generated_at": db.now_iso()}
 
 
 # ---------------------------------------------------------------- 通用辅助
@@ -746,13 +972,28 @@ _RUNNERS = {
 
 def run_playbook(key: str, device_id: int, fernet_key, username: str,
                  params: dict | None = None) -> dict:
-    """在指定设备上执行剧本（全程只读），返回步骤判定、结论与建议。
+    """在指定设备上执行剧本，返回步骤判定、结论、建议与对话上下文。
 
+    内置剧本全程只读；自定义剧本只读步直达执行、提案步只展示不
+    执行。返回新增 context（判定结论+关键回显，脱敏限长），前端
+    一键「带入对话分析」随下一条消息注入 Agent，不重查。
     剧本/设备不存在或参数非法抛 ValueError（中文）。
     """
     meta = next((p for p in PLAYBOOKS if p["key"] == key), None)
+    custom_meta = None
+    if meta is None and str(key or "").startswith("custom-"):
+        try:
+            custom_id = int(str(key).split("-", 1)[1])
+        except ValueError:
+            custom_id = None
+        row = (db.query_one("SELECT * FROM custom_playbooks WHERE id=?"
+                            " AND enabled=1", (custom_id,))
+               if custom_id else None)
+        if row is not None:
+            custom_meta = _custom_to_meta(row)
+            meta = custom_meta
     if meta is None:
-        raise ValueError(f"未知剧本：{key}（可选：{'、'.join(p['key'] for p in PLAYBOOKS)}）")
+        raise ValueError(f"未知剧本：{key}（可选：{'、'.join(p['key'] for p in PLAYBOOKS)} 或 custom-<id>）")
     device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
     if device is None:
         raise ValueError(f"设备不存在：id={device_id}")
@@ -760,20 +1001,30 @@ def run_playbook(key: str, device_id: int, fernet_key, username: str,
     password = decrypt_text(fernet_key, device.get("password_enc", "")) if fernet_key else ""
     transport = make_transport(device, password, fernet_key=fernet_key)
     try:
-        steps, conclusion, advice = _RUNNERS[key](
-            transport, vendor_commands(device["vendor"]), clean_params, _thresholds())
+        if custom_meta is not None:
+            steps, conclusion, advice = _run_custom_steps(
+                transport, custom_meta, device)
+        else:
+            steps, conclusion, advice = _RUNNERS[key](
+                transport, vendor_commands(device["vendor"]),
+                clean_params, _thresholds())
     finally:
         transport.close()
-    if steps and all(s["output"].startswith("[采集失败]") for s in steps):
+    readonly_steps = [s for s in steps if s.get("kind") != "proposal"]
+    if readonly_steps and all(
+            s["output"].startswith("[采集失败]") for s in readonly_steps):
         conclusion = "设备不可达：全部步骤采集失败，请检查 IP、SSH 端口与账号密码后再排查。"
     db.audit(username, "故障剧本",
              f"{meta['name']} @ {device['name']}：{conclusion}")
-    return {
+    result = {
         "key": key,
         "name": meta["name"],
+        "source": "custom" if custom_meta is not None else "builtin",
         "device_id": device["id"],
         "device_name": device["name"],
         "steps": steps,
         "conclusion": conclusion,
         "advice": advice,
     }
+    result["context"] = build_playbook_context(result)
+    return result

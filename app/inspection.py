@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
-from . import db
+from . import db, snmp
 from .crypto import decrypt_text
 from .devices import parsers
 from .devices.templates import ALL_ITEMS, INSPECTION_ITEMS, vendor_commands
@@ -253,25 +253,101 @@ def _load_template(template_id):
     return row, items, overrides
 
 
+def _channel_label(data: dict) -> str:
+    """巡检数据通道标注：SNMP / CLI / SNMP+CLI 混合（含回退说明）。"""
+    via = data.get("via") or {}
+    channels = set(via.values())
+    if channels == {"snmp"}:
+        label = "SNMP"
+    elif channels == {"snmp", "cli"}:
+        label = "SNMP+CLI 混合"
+    else:
+        label = "CLI"
+    if data.get("snmp_error"):
+        label += f"（SNMP 失败回退：{data['snmp_error']}）"
+    return label
+
+
 def inspect_one(device: dict, fernet_key: bytes, thresholds: dict,
                 items: list[str] | None = None) -> dict:
-    """单台巡检：按 items（默认 INSPECTION_ITEMS）采集并判定。"""
-    password = ""
-    if fernet_key and device.get("password_enc"):
-        password = decrypt_text(fernet_key, device["password_enc"])
-    transport = make_transport(device, password, fernet_key=fernet_key)
-    try:
-        raw = transport.collect(device["vendor"], items or INSPECTION_ITEMS)
-    finally:
-        transport.close()
+    """单台巡检：按 items（默认 INSPECTION_ITEMS）采集并判定。
+
+    v1.8 双通道：配了 SNMP 的设备，version/cpu/memory/interfaces/lldp/
+    optical/traffic 优先 SNMP 采集，SNMP 覆盖不了的项（routes/log/
+    environment 等）与 SNMP 失败的项回退 CLI；全部被 SNMP 覆盖时不
+    打开 CLI 会话。data 新增 via（逐项通道）/channel/snmp_error，
+    原有字段与返回结构不变。默认巡检含 routes/log/environment，
+    因此默认模板下仍会使用 CLI 会话。
+    """
+    wanted = list(items or INSPECTION_ITEMS)
+    snmp_fields: dict = {}
+    covered: list[str] = []
+    snmp_error = ""
+    snmp_notes: list[str] = []
+    if snmp.snmp_configured(device) and not device.get("is_mock"):
+        try:
+            result = snmp.collect_inspection_data(device, fernet_key, wanted)
+            snmp_fields = result.get("fields") or {}
+            covered = result.get("covered") or []
+            snmp_notes = result.get("notes") or []
+            item_errors = result.get("errors") or {}
+            if item_errors and not covered:
+                snmp_error = "；".join(
+                    f"{item}：{msg}" for item, msg in item_errors.items())
+        except Exception as e:  # noqa: BLE001 - 整台回退 CLI
+            snmp_error = str(e)
+            snmp_fields, covered = {}, []
+
+    remaining = [item for item in wanted if item not in covered]
+    raw: dict = {}
+    if remaining:
+        password = ""
+        if fernet_key and device.get("password_enc"):
+            password = decrypt_text(fernet_key, device["password_enc"])
+        transport = make_transport(device, password, fernet_key=fernet_key)
+        try:
+            raw = transport.collect(device["vendor"], remaining)
+        finally:
+            transport.close()
     data = parse_device_data(raw)
+    # SNMP 字段覆盖同名字段；raw 中注明来源，报告可追溯
+    field_by_item = {"version": "version", "cpu": "cpu_percent",
+                     "memory": "memory_percent", "interfaces": "interfaces",
+                     "lldp": "lldp_neighbors", "optical": "optical",
+                     "traffic": "traffic"}
+    for item in covered:
+        field = field_by_item.get(item)
+        if field and field in snmp_fields:
+            data[field] = snmp_fields[field]
+        data.setdefault("parse_status", {})[item] = "structured"
+        raw[item] = "[SNMP 采集] " + (
+            "；".join(snmp_notes) if snmp_notes else "数据见结构化结果")
+    if "lldp" in covered:
+        neighbors = data.get("lldp_neighbors") or []
+        # LLDP-MIB 无邻居行无法区分未开启与无邻居，不冒充 enabled/disabled
+        data["lldp_status"] = "enabled" if neighbors else "unknown"
+        data["lldp_message"] = "" if neighbors else \
+            "SNMP LLDP-MIB 未采到邻居（可能未开启 LLDP 或暂无邻居）"
+    via = {item: ("snmp" if item in covered else "cli") for item in wanted}
+    data["via"] = via
+    data["channel"] = ("snmp" if covered and not remaining
+                       else "mixed" if covered else "cli")
+    if snmp_error:
+        data["snmp_error"] = snmp_error
+    if snmp_notes:
+        data["snmp_notes"] = snmp_notes
     anomalies = evaluate_rules(data, thresholds)
-    # 全部采集失败视为设备不可达
-    failed = sum(1 for v in raw.values() if isinstance(v, str) and v.startswith("[采集失败]"))
-    status = "unreachable" if failed == len(raw) and raw else "ok"
+    # 全部采集失败视为设备不可达（SNMP 有数据时 CLI 全失败不算不可达）
+    cli_failed = sum(1 for item in remaining
+                     if isinstance(raw.get(item), str)
+                     and raw[item].startswith("[采集失败]"))
+    status = "unreachable" if remaining and cli_failed == len(remaining) \
+        and not covered else "ok"
     if status == "unreachable":
         anomalies = [{"level": "crit", "category": "连通性",
-                      "message": "设备不可达或登录失败，请检查 IP、SSH 端口与账号密码"}]
+                      "message": "设备不可达或登录失败，请检查 IP、SSH 端口与账号密码"
+                                 + (f"；SNMP 亦失败：{snmp_error}"
+                                    if snmp_error else "")}]
     return {"device": device, "status": status, "data": data, "raw": raw, "anomalies": anomalies}
 
 
@@ -314,6 +390,52 @@ def run_inspection(device_ids: list[int] | None, fernet_key: bytes, username: st
                                        "message": f"巡检异常：{e}"}],
                     })
     results.sort(key=lambda r: r["device"]["name"])
+    # v1.9：自基线判定（叠加在静态阈值之上、互不影响）+ 采集数据
+    # 历史化入库 + LLDP 邻居同步拓扑链路表。基线用本轮之前的历史
+    # 样本判定，必须先判定再入库；任一环节失败只留痕不中断巡检。
+    for r in results:
+        if r["status"] != "ok":
+            continue
+        device, data = r["device"], r["data"]
+        try:
+            from . import metrics
+            baseline = metrics.evaluate_baseline(
+                device["id"],
+                {"cpu_percent": data.get("cpu_percent"),
+                 "memory_percent": data.get("memory_percent")},
+                optical_current=data.get("optical") or [])
+            data["baseline"] = baseline["summary"]
+            r["anomalies"].extend(baseline["anomalies"])
+            metrics.record_inspection_samples(device["id"], data)
+        except Exception as e:  # noqa: BLE001
+            try:
+                from . import platform_log
+                platform_log.record(
+                    "inspection",
+                    f"基线判定/指标入库失败：{device['name']}：{e}",
+                    level="warn", device_id=device["id"],
+                    device_name=device["name"])
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            neighbors = data.get("lldp_neighbors") or []
+            # 权威同步条件：采到邻居，或 CLI 明确 LLDP 已开启且无邻居；
+            # SNMP 无邻居（status=unknown）不确认，不把旧链路误标 stale
+            if "lldp" in items and (neighbors
+                                    or data.get("lldp_status") == "enabled"):
+                from . import topology
+                topology.sync_device_links(
+                    device, neighbors,
+                    via=(data.get("via") or {}).get("lldp", "cli"))
+        except Exception as e:  # noqa: BLE001
+            try:
+                from . import platform_log
+                platform_log.record(
+                    "device", f"巡检拓扑同步失败：{device['name']}：{e}",
+                    level="warn", device_id=device["id"],
+                    device_name=device["name"])
+            except Exception:  # noqa: BLE001
+                pass
     total_anomalies = crit = warn = 0
     for r in results:
         db.execute(
@@ -350,8 +472,23 @@ def run_inspection(device_ids: list[int] | None, fernet_key: bytes, username: st
             alerts.raise_from_inspection(inspection_id)
     except Exception:  # noqa: BLE001
         pass
+    # 知识沉淀钩子（v1.9.2，4.2）：巡检异常自动生成知识草稿
+    # （同特征去重/已入库只计数引用），失败只留痕不中断巡检
+    knowledge_drafts = {"created": 0, "deduped": 0, "matched": 0}
+    try:
+        from . import knowledge
+        knowledge_drafts = knowledge.create_drafts_from_inspection(
+            inspection_id, results)
+    except Exception as e:  # noqa: BLE001
+        try:
+            from . import platform_log
+            platform_log.record(
+                "inspection", f"巡检知识草稿生成失败：{e}", level="warn")
+        except Exception:  # noqa: BLE001
+            pass
     return {"inspection_id": inspection_id, "summary": summary,
-            "template_id": template_id or None, "trigger": trigger or "manual"}
+            "template_id": template_id or None, "trigger": trigger or "manual",
+            "knowledge_drafts": knowledge_drafts}
 
 
 def get_report(inspection_id: int) -> dict | None:
@@ -387,11 +524,15 @@ def get_report(inspection_id: int) -> dict | None:
 # ------------------------------------------------------------------ 配置备份
 
 def backup_one(device_id: int, fernet_key: bytes, username: str,
-               source: str = "manual") -> dict:
+               source: str = "manual", platform_change: bool = False) -> dict:
     """备份单台设备配置到 data/configs/<device_id>/ 并落库。
 
-    成功返回 {ok, backup_id, filename, device_name, size}；
-    设备不存在/拉取失败/空配置抛 ValueError（中文）。
+    成功返回 {ok, backup_id, filename, device_name, size, config_hash,
+    drift}；设备不存在/拉取失败/空配置抛 ValueError（中文）。
+    v1.9.1：入库同时算归一化 SHA256 并做配置漂移判定（见
+    app/config_drift.py）；platform_change=True 表示平台内变更后
+    备份（审批执行后），直接更新基线不告警。漂移判定失败只留痕
+    平台日志，不影响备份本身。
     """
     device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
     if not device:
@@ -418,15 +559,34 @@ def backup_one(device_id: int, fernet_key: bytes, username: str,
         filename = time.strftime("%Y%m%d-%H%M%S") + f"-{counter}.txt"
     (folder / filename).write_text(config_text, encoding="utf-8")
     size = len(config_text.encode())
+    from . import config_drift
+    hash_value = config_drift.config_hash(config_text)
     backup_id = db.execute(
-        "INSERT INTO config_backups(device_id, device_name, filename, created_at, size, source)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (device_id, device["name"], filename, db.now_iso(), size, source or "manual"),
+        "INSERT INTO config_backups(device_id, device_name, filename, created_at, size, source, config_hash)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (device_id, device["name"], filename, db.now_iso(), size,
+         source or "manual", hash_value),
     )
     db.audit(username, "配置备份",
              f"{device['name']} -> {filename}（来源 {source or 'manual'}）")
+    drift = {}
+    try:
+        drift = config_drift.check_config(
+            device, config_text, backup_id=backup_id,
+            source=source or "manual", username=username,
+            fernet_key=fernet_key, platform_change=platform_change)
+    except Exception as e:  # noqa: BLE001 - 漂移判定失败不拖垮备份
+        try:
+            from . import platform_log
+            platform_log.record(
+                "config", f"配置漂移判定失败（{device['name']}）：{e}",
+                level="warn", username=username, device_id=device_id,
+                device_name=device["name"])
+        except Exception:  # noqa: BLE001
+            pass
     return {"ok": True, "backup_id": backup_id, "filename": filename,
-            "device_name": device["name"], "size": size}
+            "device_name": device["name"], "size": size,
+            "config_hash": hash_value, "drift": drift}
 
 
 def backup_devices(device_ids, fernet_key: bytes, username: str,
@@ -462,10 +622,12 @@ def backup_devices(device_ids, fernet_key: bytes, username: str,
 # ------------------------------------------------------------------ 趋势与导出
 
 def trend(device_id: int, metric: str, days: int = 30) -> dict:
-    """历史巡检趋势：metric 为 cpu|memory|errors（errors=全部接口错包总和）。
+    """历史趋势：metric 为 cpu|memory|errors（errors=全部接口错包总和）。
 
-    数据来自 inspection_results 历史；非法 metric 抛 ValueError（中文）。
-    返回 {device_id, metric, points:[{ts, value}]}，按时间升序。
+    v1.9 起优先读 metric_samples 时序表（巡检+监控逐点入库）；
+    时序表无数据时回退旧口径（inspection_results 历史快照），
+    老库升级后趋势不空白。非法 metric 抛 ValueError（中文）。
+    返回 {device_id, metric, points:[{ts, value}], source}，时间升序。
     """
     if metric not in ("cpu", "memory", "errors"):
         raise ValueError(f"不支持的趋势指标：{metric}（可选 cpu/memory/errors）")
@@ -474,6 +636,26 @@ def trend(device_id: int, metric: str, days: int = 30) -> dict:
     except (TypeError, ValueError):
         days = 30
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        if metric == "errors":
+            rows = db.query(
+                "SELECT ts, SUM(value) AS value FROM metric_samples"
+                " WHERE device_id=? AND ts>=? AND (metric LIKE"
+                " 'interface_in_errors:%' OR metric LIKE"
+                " 'interface_out_errors:%') GROUP BY ts ORDER BY ts ASC",
+                (device_id, cutoff))
+        else:
+            column = "cpu_percent" if metric == "cpu" else "memory_percent"
+            rows = db.query(
+                "SELECT ts, value FROM metric_samples WHERE device_id=?"
+                " AND metric=? AND ts>=? ORDER BY ts ASC, id ASC",
+                (device_id, column, cutoff))
+    except Exception:  # noqa: BLE001 - 老库无时序表时走旧口径
+        rows = []
+    if rows:
+        return {"device_id": device_id, "metric": metric,
+                "points": [{"ts": r["ts"], "value": r["value"]} for r in rows],
+                "source": "metric_samples"}
     rows = db.query(
         "SELECT i.started_at AS ts, r.data_json AS data_json"
         " FROM inspection_results r JOIN inspections i ON i.id = r.inspection_id"
@@ -497,7 +679,8 @@ def trend(device_id: int, metric: str, days: int = 30) -> dict:
         if value is None:
             continue
         points.append({"ts": row["ts"], "value": value})
-    return {"device_id": device_id, "metric": metric, "points": points}
+    return {"device_id": device_id, "metric": metric, "points": points,
+            "source": "inspection"}
 
 
 _LEVEL_LABELS = {"crit": "严重", "warn": "警告"}
@@ -539,6 +722,15 @@ def _export_md(report: dict) -> str:
         lines.append(f"## {dev['device_name']}")
         lines.append("")
         lines.append(f"- 状态：{_STATUS_LABELS.get(dev['status'], dev['status'])}")
+        lines.append(f"- 采集通道：{_channel_label(data)}")
+        try:
+            from . import metrics as _metrics
+            _baseline_text = _metrics.baseline_summary_text(
+                data.get("baseline") or {})
+        except Exception:  # noqa: BLE001
+            _baseline_text = ""
+        if _baseline_text:
+            lines.append(f"- 自基线：{_baseline_text}")
         version = (data.get("version") or {}).get("version")
         if version:
             lines.append(f"- 版本：{version}")
@@ -618,6 +810,15 @@ def _export_html(report: dict) -> str:
         parts.append(f"<h2>{esc(str(dev['device_name']))}</h2>")
         parts.append("<ul>")
         parts.append(f"<li>状态：{esc(_STATUS_LABELS.get(dev['status'], dev['status']))}</li>")
+        parts.append(f"<li>采集通道：{esc(_channel_label(data))}</li>")
+        try:
+            from . import metrics as _metrics
+            _baseline_text = _metrics.baseline_summary_text(
+                data.get("baseline") or {})
+        except Exception:  # noqa: BLE001
+            _baseline_text = ""
+        if _baseline_text:
+            parts.append(f"<li>自基线：{esc(_baseline_text)}</li>")
         version = (data.get("version") or {}).get("version")
         if version:
             parts.append(f"<li>版本：{esc(str(version))}</li>")
@@ -668,170 +869,24 @@ def _export_html(report: dict) -> str:
 
 
 # ------------------------------------------------------------------ 拓扑
+# v1.9 起拓扑实现迁至 app/topology.py（链路持久化/自动匹配/认领/
+# 变化事件）；此处保留同名入口兼容既有调用（main/agent/测试）。
 
-def _link_state(source: str, target: str, source_interface: str,
-                target_interface: str, node_by_id: dict,
-                iface_status: dict, manual: bool) -> str:
-    """链路状态：任一端接口 down -> down；两端设备 online 且接口 up -> up；
-    其余（未知设备/未探活/接口不在最近巡检中）-> unknown。
-    人工链路未填接口时，两端 online 即 up。"""
-    s_iface = iface_status.get(source, {}).get(source_interface) if source_interface else None
-    t_iface = iface_status.get(target, {}).get(target_interface) if target_interface else None
-    if s_iface in ("down", "admin-down") or t_iface in ("down", "admin-down"):
-        return "down"
-    s_node = node_by_id.get(source, {})
-    t_node = node_by_id.get(target, {})
-    if s_node.get("status") != "online" or t_node.get("status") != "online":
-        return "unknown"
-    if manual and not source_interface and not target_interface:
-        return "up"
-    if s_iface == "up" and t_iface == "up":
-        return "up"
-    return "unknown"
+def _link_state(source, target, source_interface, target_interface,
+                node_by_id, iface_status, manual):
+    from . import topology
+    return topology._link_state(source, target, source_interface,
+                                target_interface, node_by_id,
+                                iface_status, manual)
 
 
-def _link_matches(link: dict, source: str, target: str,
-                  source_interface: str, target_interface: str) -> bool:
-    """人工修正与链路是否匹配（方向无关；修正未填接口则匹配任意接口）。"""
-    if {link["source"], link["target"]} != {source, target}:
-        return False
-    if not source_interface and not target_interface:
-        return True
-    forward = (link.get("source_interface", "") == source_interface
-               and link.get("target_interface", "") == target_interface)
-    reverse = (link.get("source_interface", "") == target_interface
-               and link.get("target_interface", "") == source_interface)
-    return forward or reverse
+def _link_matches(link, source, target, source_interface, target_interface):
+    from . import topology
+    return topology._link_matches(link, source, target,
+                                  source_interface, target_interface)
 
 
 def build_topology() -> dict:
-    """由最近一次巡检的 LLDP 数据 + 设备台账构建拓扑节点/链路。
-
-    节点带 status（台账探活状态）与 group_name；链路带 state
-    （up/down/unknown）与 manual 标记。最后按创建时间顺序应用
-    topology_overrides：add_link 追加、remove_link 删除匹配链路、
-    hide_node 隐藏节点及其链路。
-    """
-    devices = db.query(
-        "SELECT id, name, vendor, model, ip, group_name, status FROM devices")
-    name_to_id = {d["name"]: d["id"] for d in devices}
-    nodes = [{"id": str(d["id"]), "name": d["name"], "vendor": d["vendor"],
-              "model": d["model"], "ip": d["ip"], "known": True,
-              "status": d.get("status") or "unknown",
-              "group_name": d.get("group_name") or "默认分组"} for d in devices]
-    node_by_id = {n["id"]: n for n in nodes}
-    links = []
-    seen = set()
-    warnings = []
-    iface_status: dict[str, dict[str, str]] = {}
-    latest = db.query_one("SELECT id FROM inspections WHERE status='done' ORDER BY id DESC")
-    if latest:
-        rows = db.query(
-            "SELECT device_id, device_name, data_json, raw_json FROM inspection_results WHERE inspection_id=?",
-            (latest["id"],),
-        )
-        device_by_id = {str(d["id"]): d for d in devices}
-        for row in rows:
-            data = db.loads(row["data_json"], {})
-            raw = db.loads(row.get("raw_json") or "{}", {})
-            if data.get("lldp_status") == "disabled" or \
-                    parsers.detect_lldp_disabled(raw.get("lldp", "")):
-                device = device_by_id.get(str(row["device_id"]), {})
-                vendor = device.get("vendor") or ""
-                command = parsers.lldp_enable_command(vendor)
-                warnings.append({
-                    "device_id": row["device_id"],
-                    "device_name": row["device_name"],
-                    "vendor": vendor,
-                    "kind": "lldp_disabled",
-                    "message": f"设备 {row['device_name']} 未开启 LLDP，"
-                               "拓扑无法自动发现（空链路不代表无邻居）。",
-                    "suggested_command": command,
-                    "approval_required": True,
-                    "hint": f"可提案执行 {command} 开启 LLDP"
-                            "（系统自动进入配置视图，须管理员审批后才执行）。",
-                })
-            iface_status[str(row["device_id"])] = {
-                i.get("name", ""): i.get("status", "")
-                for i in data.get("interfaces", []) or []
-            }
-        for row in rows:
-            data = db.loads(row["data_json"], {})
-            for nb in data.get("lldp_neighbors", []) or []:
-                neighbor_name = nb.get("neighbor", "")
-                if not neighbor_name:
-                    continue
-                if neighbor_name not in name_to_id:
-                    nid = f"ext:{neighbor_name}"
-                    if nid not in node_by_id:
-                        node = {"id": nid, "name": neighbor_name, "vendor": "",
-                                "model": "", "ip": "", "known": False,
-                                "status": "unknown", "group_name": "未纳管"}
-                        nodes.append(node)
-                        node_by_id[nid] = node
-                    target = nid
-                else:
-                    target = str(name_to_id[neighbor_name])
-                source = str(row["device_id"])
-                local_if = nb.get("local_interface", "")
-                neighbor_if = nb.get("neighbor_interface", "")
-                key = tuple(sorted([source, target])) + (
-                    tuple(sorted([local_if, neighbor_if])),)
-                if key in seen or source == target:
-                    continue
-                seen.add(key)
-                links.append({
-                    "source": source, "target": target,
-                    "source_interface": local_if,
-                    "target_interface": neighbor_if,
-                    "state": _link_state(source, target, local_if, neighbor_if,
-                                         node_by_id, iface_status, manual=False),
-                    "manual": False,
-                })
-    # 应用人工修正（按记录顺序，后操作覆盖先操作）
-    try:
-        overrides = db.query("SELECT * FROM topology_overrides ORDER BY id ASC")
-    except Exception:  # noqa: BLE001 - 老库无此表时忽略
-        overrides = []
-    for ov in overrides:
-        kind = ov.get("kind")
-        source = str(ov.get("source") or "")
-        target = str(ov.get("target") or "")
-        s_iface = ov.get("source_interface") or ""
-        t_iface = ov.get("target_interface") or ""
-        if kind == "remove_link" and source and target:
-            links = [ln for ln in links
-                     if not _link_matches(ln, source, target, s_iface, t_iface)]
-        elif kind == "add_link" and source and target and source != target:
-            existing = next((ln for ln in links
-                             if _link_matches(ln, source, target, s_iface, t_iface)
-                             and ln.get("source_interface", "") == s_iface
-                             and ln.get("target_interface", "") == t_iface), None)
-            if existing is not None:
-                existing["manual"] = True
-                continue
-            for nid in (source, target):
-                if nid not in node_by_id:
-                    node = {"id": nid, "name": nid, "vendor": "", "model": "",
-                            "ip": "", "known": False, "status": "unknown",
-                            "group_name": "未纳管"}
-                    nodes.append(node)
-                    node_by_id[nid] = node
-            links.append({
-                "source": source, "target": target,
-                "source_interface": s_iface, "target_interface": t_iface,
-                "state": _link_state(source, target, s_iface, t_iface,
-                                     node_by_id, iface_status, manual=True),
-                "manual": True,
-            })
-        elif kind == "hide_node" and source:
-            hidden = {n["id"] for n in nodes
-                      if n["id"] == source or n["name"] == source}
-            if hidden:
-                nodes = [n for n in nodes if n["id"] not in hidden]
-                links = [ln for ln in links
-                         if ln["source"] not in hidden and ln["target"] not in hidden]
-                for nid in hidden:
-                    node_by_id.pop(nid, None)
-    return {"nodes": nodes, "links": links, "warnings": warnings,
-            "based_on_inspection": latest["id"] if latest else None}
+    """拓扑节点/链路（见 app/topology.build_topology）。"""
+    from . import topology
+    return topology.build_topology()

@@ -57,7 +57,16 @@ CREATE TABLE IF NOT EXISTS devices (
     parity TEXT DEFAULT 'N',                  -- N | E | O | M | S
     stop_bits INTEGER DEFAULT 1,
     enable_password_enc TEXT DEFAULT '',      -- enable/特权密码（Fernet 加密，永不回显）
-    console_new_password_enc TEXT DEFAULT ''  -- 首次登录强制改密的新密码（加密，永不回显）
+    console_new_password_enc TEXT DEFAULT '', -- 首次登录强制改密的新密码（加密，永不回显）
+    -- v1.8 SNMP 采集通道：版本 ''=未启用 | v2c | v3；凭证 Fernet 加密，永不回显
+    snmp_version TEXT DEFAULT '',
+    snmp_port INTEGER DEFAULT 161,
+    snmp_community_enc TEXT DEFAULT '',
+    snmp_v3_username TEXT DEFAULT '',
+    snmp_v3_auth_protocol TEXT DEFAULT 'sha',  -- md5 | sha
+    snmp_v3_auth_key_enc TEXT DEFAULT '',
+    snmp_v3_priv_protocol TEXT DEFAULT 'aes',  -- des | aes
+    snmp_v3_priv_key_enc TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS inspections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,7 +91,10 @@ CREATE TABLE IF NOT EXISTS config_backups (
     device_name TEXT NOT NULL,
     filename TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    size INTEGER DEFAULT 0
+    size INTEGER DEFAULT 0,
+    -- v1.9.1 配置漂移：归一化（剥易变行）后配置的 SHA256，见
+    -- app/config_drift.py；老备份为空，首次检测时按文件补算
+    config_hash TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,7 +147,17 @@ CREATE TABLE IF NOT EXISTS alerts (
     dedup_key TEXT DEFAULT '',
     acked_by TEXT DEFAULT '',
     acked_at TEXT DEFAULT '',
-    recovered_at TEXT DEFAULT ''
+    recovered_at TEXT DEFAULT '',
+    -- v1.9.1 告警收敛/恢复闭环：created_at 为首次产生时间（ts 会被
+    -- 去重更新，持续时长以 created_at 为准）；notified=1 表示产生时
+    -- 确有渠道发送成功，恢复通知只发给这类告警，避免孤儿「已恢复」；
+    -- notify_suppressed 记录收敛/静默/级别门槛等未通知原因；
+    -- ref_type/ref_id 关联漂移事件等详情（如 config_drift）
+    created_at TEXT DEFAULT '',
+    notified INTEGER DEFAULT 0,
+    notify_suppressed TEXT DEFAULT '',
+    ref_type TEXT DEFAULT '',
+    ref_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS compliance_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,7 +227,8 @@ CREATE TABLE IF NOT EXISTS traffic_samples (
     in_bps REAL DEFAULT 0,
     out_bps REAL DEFAULT 0,
     in_errors INTEGER DEFAULT 0,
-    out_errors INTEGER DEFAULT 0
+    out_errors INTEGER DEFAULT 0,
+    via TEXT DEFAULT 'cli'                    -- v1.8 采集通道：snmp | cli
 );
 CREATE TABLE IF NOT EXISTS kb_docs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,7 +308,14 @@ CREATE TABLE IF NOT EXISTS command_approvals (
     executed_at TEXT DEFAULT '',
     sequence_json TEXT DEFAULT '{}',          -- v1.5 完整命令序列/视图/校验命令
     execution_json TEXT DEFAULT '{}',         -- v1.5 逐行执行结果
-    rollback_json TEXT DEFAULT '{}'           -- v1.5 回退序列提案
+    rollback_json TEXT DEFAULT '{}',          -- v1.5 回退序列提案
+    -- v2.0 变更窗口（3.3）：本地时间 HH:MM 起止，可跨零点，空=不限窗口；
+    -- window_set_at 为窗口设定/改期时刻（错过窗口判定锚点）；
+    -- window_reminded_for 记录已提醒的窗口开启时刻（每窗只提醒一次）
+    window_start TEXT DEFAULT '',
+    window_end TEXT DEFAULT '',
+    window_set_at TEXT DEFAULT '',
+    window_reminded_for TEXT DEFAULT ''
 );
 -- ===== v1.7 平台结构化日志（执行/审批/报错/登录/模型调用，供调优） =====
 CREATE TABLE IF NOT EXISTS platform_logs (
@@ -305,6 +335,157 @@ CREATE TABLE IF NOT EXISTS platform_logs (
 CREATE INDEX IF NOT EXISTS idx_platform_logs_ts ON platform_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_platform_logs_cat ON platform_logs(category, level);
 CREATE INDEX IF NOT EXISTS idx_platform_logs_dev ON platform_logs(device_id);
+-- ===== v1.9 采集数据历史化（1.3）：单指标时间序列，为趋势图/自基线做地基 =====
+-- metric 命名：cpu_percent / memory_percent（整机）；
+-- optical_rx:<接口> / optical_tx:<接口>（dBm）；interface_in_errors:<接口> /
+-- interface_out_errors:<接口>（累计错包计数器原值）。via 标注采集通道，
+-- source 标注来源（inspection 巡检 / monitor 监控采集）。
+CREATE TABLE IF NOT EXISTS metric_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL,
+    metric TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    value REAL NOT NULL,
+    via TEXT DEFAULT 'cli',                   -- snmp | cli
+    source TEXT DEFAULT 'inspection'          -- inspection | monitor
+);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_dev_metric_ts
+    ON metric_samples(device_id, metric, ts);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_ts ON metric_samples(ts);
+-- ===== v1.9 拓扑自动化（1.2）：LLDP 链路持久化 + 邻居认领映射 =====
+-- topology_links 一行 = 一台台账设备的一个本端接口看到的一个邻居；
+-- status=active 最近一次刷新见到；stale 本端刷新成功但未再见到（保留
+-- 30 天供历史查看，超期清理，见 app/topology.py）。neighbor_device_id
+-- 为自动匹配/认领关联的台账设备，match_kind: ip|hostname|fuzzy|claim。
+CREATE TABLE IF NOT EXISTS topology_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL,
+    local_interface TEXT NOT NULL DEFAULT '',
+    neighbor_name TEXT NOT NULL DEFAULT '',
+    neighbor_mgmt_ip TEXT DEFAULT '',
+    neighbor_interface TEXT DEFAULT '',
+    neighbor_device_id INTEGER,
+    match_kind TEXT DEFAULT '',
+    via TEXT DEFAULT 'cli',                   -- snmp | cli
+    status TEXT NOT NULL DEFAULT 'active',    -- active | stale
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    stale_since TEXT DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topology_links_unique
+    ON topology_links(device_id, local_interface, neighbor_name, neighbor_mgmt_ip);
+CREATE INDEX IF NOT EXISTS idx_topology_links_status
+    ON topology_links(status, last_seen);
+-- 邻居认领：未自动匹配的邻居人工映射到台账设备，持久化后每次刷新自动
+-- 应用；neighbor_key 为 ip:<管理地址> 或 name:<归一化系统名>（优先 IP）。
+CREATE TABLE IF NOT EXISTS neighbor_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    neighbor_key TEXT UNIQUE NOT NULL,
+    neighbor_name TEXT DEFAULT '',
+    neighbor_mgmt_ip TEXT DEFAULT '',
+    device_id INTEGER NOT NULL,
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- ===== v1.9.1 配置漂移检测（2.2）：基线 + 漂移事件 =====
+-- config_baselines 一台设备一行：当前认可的配置基线（备份行 + 归一化
+-- 哈希）。平台内变更（审批执行/下发/回滚/开局）完成后立即以变更后
+-- 配置备份更新基线；平台外变更在下一次备份/合规拉取时被检出为漂移，
+-- 漂移后配置自动成为新基线（事件留痕在 config_drift_events）。
+CREATE TABLE IF NOT EXISTS config_baselines (
+    device_id INTEGER PRIMARY KEY,
+    device_name TEXT DEFAULT '',
+    backup_id INTEGER,
+    config_hash TEXT NOT NULL DEFAULT '',
+    source TEXT DEFAULT '',                   -- manual|schedule|deploy_after|approval_after|drift_auto|...
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS config_drift_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL,
+    device_name TEXT DEFAULT '',
+    detected_at TEXT NOT NULL,
+    prev_backup_id INTEGER,
+    new_backup_id INTEGER,
+    prev_hash TEXT DEFAULT '',
+    new_hash TEXT DEFAULT '',
+    added_count INTEGER DEFAULT 0,
+    removed_count INTEGER DEFAULT 0,
+    summary_json TEXT DEFAULT '{}',           -- diff 摘要（关键行/掩码 diff，见 config_drift）
+    alert_id INTEGER,                         -- 关联告警（24h 去重抑制时为空）
+    suppressed TEXT DEFAULT ''                -- ''|dedup_24h|platform_change
+);
+CREATE INDEX IF NOT EXISTS idx_config_drift_dev_time
+    ON config_drift_events(device_id, detected_at);
+-- ===== v1.9.2 知识沉淀闭环（4.2）：结构化知识条目 + 自定义剧本 =====
+-- kb_entries 一行 = 一条结构化经验：source=inspection_draft（巡检异常
+-- 自动草稿）| chat_note（对话一键沉淀）| manual（手工新建）；
+-- status=draft 待处理草稿 | published 已入库（可被检索/Agent 引用）|
+-- ignored 已忽略（同特征不再重复生成草稿）。signature 为故障特征
+-- 签名（类别+归一化现象哈希，见 app/knowledge.py），草稿去重与
+-- 同特征自动引用都靠它。evidence 为回显摘要，落库前脱敏。
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',     -- inspection_draft|chat_note|manual
+    status TEXT NOT NULL DEFAULT 'draft',      -- draft|published|ignored
+    signature TEXT DEFAULT '',
+    category TEXT DEFAULT '',                  -- 告警/异常类别
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    device_type TEXT DEFAULT '',               -- 厂商/型号等关联类型
+    phenomenon TEXT DEFAULT '',                -- 现象（巡检异常原文/问题）
+    feature TEXT DEFAULT '',                   -- 故障特征
+    impact TEXT DEFAULT '',                    -- 影响范围
+    resolution TEXT DEFAULT '',                -- 处置步骤
+    verification TEXT DEFAULT '',              -- 验证方法
+    evidence TEXT DEFAULT '',                  -- 回显摘要（脱敏后）
+    question TEXT DEFAULT '',                  -- 对话笔记：原问题
+    answer TEXT DEFAULT '',                    -- 对话笔记：排查路径/回答摘要（脱敏后）
+    inspection_id INTEGER,
+    occurrences INTEGER DEFAULT 1,             -- 同特征累计出现次数
+    last_seen_at TEXT DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    published_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_status ON kb_entries(status, id);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_signature ON kb_entries(signature);
+-- custom_playbooks：由知识条目升级生成或手工新建的剧本模板；
+-- steps_json = [{title, command, kind: readonly|proposal, note}]，
+-- readonly 步运行直达执行，proposal 步运行只展示不执行、需另建审批单。
+CREATE TABLE IF NOT EXISTS custom_playbooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    vendor TEXT DEFAULT '',                    -- ''=通用 | huawei|h3c|ruijie|cisco
+    steps_json TEXT DEFAULT '[]',
+    source_entry_id INTEGER,
+    enabled INTEGER DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+-- ===== v1.8.1 大模型多通道：可保存多个通道档案，is_current 标记当前通道 =====
+-- 老库靠 CREATE TABLE IF NOT EXISTS 平滑新增；旧单通道 settings 配置由
+-- app/llm.py ensure_channels() 首次访问时自动迁移为「默认通道」。
+CREATE TABLE IF NOT EXISTS llm_channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'ollama',  -- ollama|openai|anthropic|custom
+    base_url TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    api_key_enc TEXT DEFAULT '',              -- Fernet 加密，页面只回掩码
+    temperature REAL DEFAULT 0.2,
+    timeout_sec REAL DEFAULT 300,
+    is_current INTEGER DEFAULT 0,             -- 1=当前通道（恰好一条）
+    sort_order INTEGER DEFAULT 0,
+    last_test_ok INTEGER,                     -- NULL=未测试 | 1=成功 | 0=失败
+    last_test_at TEXT DEFAULT '',
+    last_test_message TEXT DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -327,10 +508,45 @@ MIGRATION_COLUMNS = [
     ("inspections", "template_id", "INTEGER"),
     ("inspections", "trigger", "TEXT DEFAULT 'manual'"),
     ("config_backups", "source", "TEXT DEFAULT 'manual'"),
+    # v1.9.1 配置漂移 + 告警收敛/恢复闭环：老库平滑补列
+    ("config_backups", "config_hash", "TEXT DEFAULT ''"),
+    ("alerts", "created_at", "TEXT DEFAULT ''"),
+    ("alerts", "notified", "INTEGER DEFAULT 0"),
+    ("alerts", "notify_suppressed", "TEXT DEFAULT ''"),
+    ("alerts", "ref_type", "TEXT DEFAULT ''"),
+    ("alerts", "ref_id", "INTEGER"),
     # v1.5 命令序列审批：老审批单 sequence_json 为空时按单条命令兼容读取
     ("command_approvals", "sequence_json", "TEXT DEFAULT '{}'"),
     ("command_approvals", "execution_json", "TEXT DEFAULT '{}'"),
     ("command_approvals", "rollback_json", "TEXT DEFAULT '{}'"),
+    # v1.8 SNMP 采集通道：老库平滑补列，既有设备默认未启用 SNMP（走 CLI）
+    ("devices", "snmp_version", "TEXT DEFAULT ''"),
+    ("devices", "snmp_port", "INTEGER DEFAULT 161"),
+    ("devices", "snmp_community_enc", "TEXT DEFAULT ''"),
+    ("devices", "snmp_v3_username", "TEXT DEFAULT ''"),
+    ("devices", "snmp_v3_auth_protocol", "TEXT DEFAULT 'sha'"),
+    ("devices", "snmp_v3_auth_key_enc", "TEXT DEFAULT ''"),
+    ("devices", "snmp_v3_priv_protocol", "TEXT DEFAULT 'aes'"),
+    ("devices", "snmp_v3_priv_key_enc", "TEXT DEFAULT ''"),
+    ("traffic_samples", "via", "TEXT DEFAULT 'cli'"),
+    # v1.8.1 大模型多通道：表由 SCHEMA 新建，此处为后续列演进预留平滑补列
+    ("llm_channels", "temperature", "REAL DEFAULT 0.2"),
+    ("llm_channels", "timeout_sec", "REAL DEFAULT 300"),
+    ("llm_channels", "last_test_ok", "INTEGER"),
+    ("llm_channels", "last_test_at", "TEXT DEFAULT ''"),
+    ("llm_channels", "last_test_message", "TEXT DEFAULT ''"),
+    # v1.9.2 知识沉淀：表由 SCHEMA 新建，此处为后续列演进预留平滑补列
+    ("kb_entries", "signature", "TEXT DEFAULT ''"),
+    ("kb_entries", "occurrences", "INTEGER DEFAULT 1"),
+    ("kb_entries", "last_seen_at", "TEXT DEFAULT ''"),
+    ("kb_entries", "published_at", "TEXT DEFAULT ''"),
+    ("custom_playbooks", "source_entry_id", "INTEGER"),
+    ("custom_playbooks", "enabled", "INTEGER DEFAULT 1"),
+    # v2.0 变更窗口（3.3）：老审批单默认不限窗口，行为不变
+    ("command_approvals", "window_start", "TEXT DEFAULT ''"),
+    ("command_approvals", "window_end", "TEXT DEFAULT ''"),
+    ("command_approvals", "window_set_at", "TEXT DEFAULT ''"),
+    ("command_approvals", "window_reminded_for", "TEXT DEFAULT ''"),
 ]
 
 DEFAULT_SETTINGS = {
@@ -372,6 +588,20 @@ DEFAULT_SETTINGS = {
     # v1.7 平台日志保留策略：保留天数 + 条数上限，超限自动清理最旧
     "log_retention_days": "90",
     "log_max_rows": "50000",
+    # v1.8 SNMP：单请求超时（秒）/ 重试次数 / 单台一次采集总时长上限（秒，
+    # 超限即回退 CLI，保证不阻塞巡检主流程）
+    "snmp_timeout_sec": "2",
+    "snmp_retries": "1",
+    "snmp_total_timeout_sec": "15",
+    # v1.9 拓扑自动化：LLDP 定时刷新间隔（分钟，默认 30，0=关闭定时刷新，
+    # 仍可手动刷新/随巡检同步）
+    "topology_refresh_min": "30",
+    # v2.0 数据快照（5.1）：每日自动快照开关/时刻（本地时间）/自动份保留数
+    "snapshot_enabled": "1",
+    "snapshot_daily_time": "03:30",
+    "snapshot_keep_daily": "7",
+    "snapshot_last_at": "",
+    "snapshot_last_error": "",
 }
 
 
@@ -388,6 +618,11 @@ def init_db() -> None:
         try:
             conn.executescript(SCHEMA)
             _ensure_columns(conn)
+            # v1.9.1：老告警 created_at 回填为 ts（持续时长口径），
+            # notified 保持 0（历史告警不补发恢复通知，避免升级后刷屏）
+            conn.execute(
+                "UPDATE alerts SET created_at=ts"
+                " WHERE created_at IS NULL OR created_at=''")
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v)

@@ -25,7 +25,7 @@ import time
 from abc import ABC, abstractmethod
 from copy import deepcopy
 
-from ..command_policy import view_from_prompt
+from ..command_policy import command_timeout, view_from_prompt
 from .command_errors import classify_device_error
 
 VENDORS = ("huawei", "h3c", "ruijie", "cisco")
@@ -741,13 +741,11 @@ class ConsoleSession:
     # -- 命令 ---------------------------------------------------------------
     def _effective_command_timeout(self, command: str,
                                    timeout: float | None) -> float:
-        effective = self.timeout if timeout is None else float(timeout)
-        # 9600 波特率下完整配置可达上百 KB，60 秒可能不够；长配置命令
-        # 至少给 180 秒，且仍靠 --More-- 自动翻页兜底。
-        if re.search(r"(?i)(current-configuration|running-config|startup-config)",
-                     command or ""):
-            effective = max(effective, 180.0)
-        return effective
+        # v1.8 统一超时分级（command_policy.command_timeout）：完整配置
+        # 180s（9600 波特率大配置）、大输出 120s、日志 90s、ping 按计数；
+        # 显式传入的 timeout 作为 base，分级只放大不缩小（ping 除外）。
+        base = self.timeout if timeout is None else float(timeout)
+        return command_timeout(command, base=base)
 
     def _run_command_once(self, cmd: str, timeout: float) -> tuple[str, str]:
         """发送一次命令，返回 (原始回显文本, 清理后输出)。"""
@@ -970,8 +968,10 @@ class ConsoleSession:
                 if line.strip().lower() in self._SAVE_LINES:
                     if self.mode == "config":
                         self._exit_config(per_cmd_timeout)
-                    outputs.append(self.run_command(line.strip(),
-                                                    timeout=per_cmd_timeout))
+                    outputs.append(self.run_command(
+                        line.strip(),
+                        timeout=self._effective_command_timeout(
+                            line.strip(), per_cmd_timeout)))
                     continue
                 if self.mode != "config":
                     self._enter_config(per_cmd_timeout)
@@ -979,7 +979,9 @@ class ConsoleSession:
                     quiet_seconds=min(0.03, self.prompt_settle_seconds))
                 self.write(line.strip() + "\r\n")
                 text, _ = self._read_until_prompt(
-                    per_cmd_timeout, auto_confirm=True,
+                    self._effective_command_timeout(line.strip(),
+                                                    per_cmd_timeout),
+                    auto_confirm=True,
                     description=f"配置命令 {line.strip()}")
                 failed, status, candidate = self._command_echo_failed(
                     text, line.strip(), self.prompt)

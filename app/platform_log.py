@@ -34,6 +34,13 @@ _SECRET_PATTERNS = [
     # password cipher/simple <值>、set authentication password <值>
     (re.compile(r"(?i)\b(password|passwd|pwd)\s+(cipher|simple)\s+\S+"),
      r"\1 \2 ***"),
+    # v1.9.1：enable secret 5 <hash> / username <名> password 7 <值>
+    # 必须排在通用 secret/password 规则前，否则等级数字会被当成值掩掉、
+    # 真正的 hash 反而留下
+    (re.compile(r"(?i)\b(enable\s+(?:secret|password))\s+(?:\d+\s+)?\S+"),
+     r"\1 ***"),
+    (re.compile(r"(?i)\b(username\s+\S+\s+(?:password|secret))\s+(?:\d+\s+)?\S+"),
+     r"\1 ***"),
     # password=<值> / api_key: <值> / token <值> / secret=<值> / 密码：<值>
     (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[-_ ]?key|"
                 r"access[-_ ]?key|private[-_ ]?key)\b(\s*[:=]?\s*)\S+"),
@@ -47,6 +54,16 @@ _SECRET_PATTERNS = [
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "sk-***"),
     # 华为 cipher 密文形态 $1a$... / $1c$...
     (re.compile(r"\$1[ac]\$\S+"), "***"),
+    # v1.9.1 漂移 diff 掩码补齐：四厂商配置里的密钥行形态
+    # snmp-server community <值> RO / snmp-agent community read <值>（上已覆盖后者）
+    (re.compile(r"(?i)\b(snmp-server\s+community)\s+\S+"), r"\1 ***"),
+    # local-user 视图下 password cipher/simple 已覆盖；裸 password <值> 兜底
+    # shared-key / pre-shared-key / authentication-key / key-string 等
+    (re.compile(r"(?i)\b(shared-key|pre-shared-key|authentication-key|"
+                r"key-string|radius-server\s+key|tacacs-server\s+key)\b"
+                r"(\s+(?:cipher|simple))?\s+\S+"), r"\1\2 ***"),
+    # community <值>（无 read/write 的写法，如 snmp-agent community <值>）
+    (re.compile(r"(?i)\b(community)\s+(?!read\b|write\b)\S+"), r"\1 ***"),
 ]
 
 

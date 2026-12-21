@@ -254,6 +254,16 @@ def run_compliance(device_ids, fernet_key, username, source="live") -> dict:
             fetch_error = ""
         except ValueError as e:
             config_text, fetch_error = "", str(e)
+        # v1.9.1：实时拉取的配置顺带做漂移判定（漂移才自动备份
+        # 为新基线，合规检查本身不产生常规备份）
+        if source == "live" and config_text and not fetch_error:
+            try:
+                from . import config_drift
+                config_drift.check_config(
+                    device, config_text, backup_id=None, source="compliance",
+                    username=username, fernet_key=fernet_key)
+            except Exception:  # noqa: BLE001 - 漂移判定不中断合规
+                pass
         passed_weight = passed = failed = 0
         for rule in rules:
             if fetch_error:
@@ -269,6 +279,16 @@ def run_compliance(device_ids, fernet_key, username, source="live") -> dict:
             if ok:
                 passed += 1
                 passed_weight += int(rule["weight"] or 0)
+                # v1.9.1 恢复闭环：规则转通过则恢复对应合规告警
+                # （拉取失败时 ok=False 不会走到这里，不误报恢复）
+                try:
+                    from . import alerts as _alerts
+                    _alerts.recover_alerts(
+                        device["id"], category="合规", source="compliance",
+                        dedup_key=f"compliance:{device['id']}:{rule['rule_key']}",
+                        fernet_key=fernet_key)
+                except Exception:  # noqa: BLE001
+                    pass
             else:
                 failed += 1
                 if rule["severity"] == "high":

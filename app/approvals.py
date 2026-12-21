@@ -15,7 +15,7 @@ import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
-from . import db, platform_log
+from . import change_window, db, platform_log
 from .command_policy import (
     RISK_LABELS,
     classify_command as _policy_classify,
@@ -136,52 +136,93 @@ def _format_execution_output(execution: dict, verification=None) -> str:
     return "\n".join(chunks)
 
 
+def _is_transport_failure(execution: dict) -> bool:
+    """序列失败是否为传输瞬断（断开/超时），而非命令/视图等确定性错误。"""
+    stopped = next((line for line in execution.get("lines", [])
+                    if line.get("status") == "failed"), {})
+    category = (stopped.get("error_classification") or {}).get("category")
+    return category == "transport_error"
+
+
+def _is_disconnect_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(token in low for token in (
+        "断开", "closed", "disconnect", "eof", "socket", "串口",
+        "connection reset", "broken pipe", "channel", "超时"))
+
+
 def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key) -> dict:
-    """同一传输会话执行序列；成功后执行只读校验命令。"""
-    transport = _make_transport(device, fernet_key)
-    try:
-        execution = transport.execute_sequence(deepcopy(normalized["items"]))
-        verification = []
-        if execution.get("success"):
-            for command in normalized.get("verification_commands") or []:
-                try:
-                    output = transport.run_command(command)
-                    classification = classify_device_error(
-                        output, command=command, vendor=device.get("vendor") or "")
-                    status = ("warning" if classification.get("category") not in
-                              (None, "", "none") else "passed")
-                    verification.append({
-                        "command": command, "status": status,
-                        "output": (output or "")[:8000],
-                        "error": classification.get("suggested_action") or "",
-                        "error_classification": classification,
-                    })
-                except Exception as exc:  # noqa: BLE001 - 校验失败不否定已执行变更
-                    verification.append({
-                        "command": command, "status": "warning", "output": "",
-                        "error": f"校验命令执行失败：{exc}",
-                        "error_classification": {
-                            "category": "transport_error", "label": "校验失败",
-                            "suggested_action": "变更已执行，请人工复核校验结果。"}})
-        execution["verification"] = verification
-        execution["rollback_sequence"] = normalized.get("rollback_sequence") or []
-        execution["rollback_notes"] = normalized.get("rollback_notes") or []
-        execution["executed_lines"] = [
-            line.get("index") for line in execution.get("lines", [])
-            if line.get("status") == "executed"]
-        execution["skipped_lines"] = [
-            line.get("index") for line in execution.get("lines", [])
-            if line.get("status") == "skipped"]
-        return execution
-    finally:
-        transport.close()
+    """同一传输会话执行序列；成功后执行只读校验命令。
+
+    v1.8 瞬断自愈补齐：整段序列全为只读/导航行且因传输瞬断失败时，
+    用新传输整段重连重发一次；含任何变更行绝不重发（避免重复下发）。
+    单条只读命令的会话内重连重发在 SSH/Console 传输层已有。
+    """
+    items = normalized["items"]
+    all_readonly = bool(items) and all(
+        item.get("classification") == "readonly" or item.get("is_navigation")
+        for item in items)
+    attempts = 2 if all_readonly else 1
+    for attempt in range(attempts):
+        transport = _make_transport(device, fernet_key)
+        try:
+            execution = transport.execute_sequence(deepcopy(items))
+            if not execution.get("success") and attempt + 1 < attempts \
+                    and _is_transport_failure(execution):
+                continue  # 只读序列瞬断：关旧传输，下一轮重连整段重发
+            verification = []
+            if execution.get("success"):
+                for command in normalized.get("verification_commands") or []:
+                    try:
+                        output = transport.run_command(command)
+                        classification = classify_device_error(
+                            output, command=command, vendor=device.get("vendor") or "")
+                        status = ("warning" if classification.get("category") not in
+                                  (None, "", "none") else "passed")
+                        verification.append({
+                            "command": command, "status": status,
+                            "output": (output or "")[:8000],
+                            "error": classification.get("suggested_action") or "",
+                            "error_classification": classification,
+                        })
+                    except Exception as exc:  # noqa: BLE001 - 校验失败不否定已执行变更
+                        verification.append({
+                            "command": command, "status": "warning", "output": "",
+                            "error": f"校验命令执行失败：{exc}",
+                            "error_classification": {
+                                "category": "transport_error", "label": "校验失败",
+                                "suggested_action": "变更已执行，请人工复核校验结果。"}})
+            execution["verification"] = verification
+            execution["rollback_sequence"] = normalized.get("rollback_sequence") or []
+            execution["rollback_notes"] = normalized.get("rollback_notes") or []
+            execution["executed_lines"] = [
+                line.get("index") for line in execution.get("lines", [])
+                if line.get("status") == "executed"]
+            execution["skipped_lines"] = [
+                line.get("index") for line in execution.get("lines", [])
+                if line.get("status") == "skipped"]
+            if attempt:
+                execution["retried"] = True
+                execution["retry_note"] = "只读序列传输瞬断，已重连整段重发一次"
+            return execution
+        except Exception as exc:  # noqa: BLE001
+            if attempt + 1 < attempts and _is_disconnect_text(str(exc)):
+                continue
+            raise
+        finally:
+            transport.close()
 
 
 def expire_stale() -> int:
-    """惰性过期：pending 且已过 expires_at 的单标 expired 并写审计。"""
+    """惰性过期：pending 且已过 expires_at 的单标 expired 并写审计。
+
+    v2.0 变更窗口单除外：挂窗口等夜间执行必然超过普通过期时长，
+    窗口过期未执行也保留挂单提示改期，不自动执行、不自动删除/过期。
+    """
     rows = db.query(
         "SELECT id, device_name, command, username FROM command_approvals"
-        " WHERE status='pending' AND expires_at != '' AND expires_at < ?",
+        " WHERE status='pending' AND expires_at != '' AND expires_at < ?"
+        " AND COALESCE(window_start, '') = ''",
         (db.now_iso(),))
     for row in rows:
         changed = db.execute_rowcount(
@@ -219,7 +260,7 @@ def _sequence_payload(normalized: dict) -> dict:
     }
 
 
-def _public(row: dict) -> dict:
+def _public(row: dict, now=None) -> dict:
     """审批单对外字段；含完整序列/逐行结果/回退，不含任何凭证。"""
     sequence = db.loads(row.get("sequence_json") or "{}", {})
     if not isinstance(sequence, dict) or not sequence.get("items"):
@@ -277,6 +318,8 @@ def _public(row: dict) -> dict:
         "execution": execution if isinstance(execution, dict) else {},
         "rollback_sequence": rollback.get("items") or [],
         "rollback_notes": rollback.get("notes") or [],
+        "rollback_approval_id": (execution.get("rollback_approval_id")
+                                 if isinstance(execution, dict) else None),
         "verification_commands": sequence.get("verification_commands") or [],
         "warnings": sequence.get("warnings") or [],
         "target_interface": sequence.get("target_interface") or "",
@@ -298,6 +341,10 @@ def _public(row: dict) -> dict:
         "created_at": row["created_at"],
         "expires_at": row.get("expires_at") or "",
         "executed_at": row.get("executed_at") or "",
+        # v2.0 变更窗口（3.3）：本机本地时间，每日重复，可跨零点
+        "change_window": change_window.window_state(
+            row.get("window_start") or "", row.get("window_end") or "",
+            row.get("window_set_at") or "", now=now),
     }
 
 
@@ -347,7 +394,8 @@ def list_approvals(status=None, device_id=None, limit=100) -> dict:
 def submit_command(device_id, command="", source="manual", context="",
                    username="", role="readonly", fernet_key=None,
                    command_sequence=None, target_interface="",
-                   target_context="", verification_commands=None) -> dict:
+                   target_context="", verification_commands=None,
+                   window_start="", window_end="", _now=None) -> dict:
     """统一命令/序列入口（手动工作台与 Agent 提案共用）。
 
     kind: executed（只读）/ pending（变更待批，含高风险）/ blocked
@@ -356,6 +404,13 @@ def submit_command(device_id, command="", source="manual", context="",
     """
     if source not in SOURCES:
         raise ApprovalError(400, f"不支持的命令来源：{source}（可选 agent/manual）")
+    try:
+        window_start, window_end = change_window.validate_window(
+            window_start, window_end)
+    except ValueError as e:
+        raise ApprovalError(400, str(e)) from e
+    window_info = change_window.window_state(
+        window_start, window_end, db.now_iso(), now=_now)
     started = time.monotonic()
     if command_sequence:
         commands = command_sequence
@@ -409,6 +464,7 @@ def submit_command(device_id, command="", source="manual", context="",
         "blocked_command": normalized.get("blocked_command") or "",
         "skipped_lines": skipped_lines,
         "config_mode": config_mode,
+        "change_window": window_info,
     }
     if not normalized.get("ok"):
         kind = normalized.get("kind") or "blocked"
@@ -440,18 +496,25 @@ def submit_command(device_id, command="", source="manual", context="",
         sequence_payload = _sequence_payload(normalized)
         rollback_payload = {"items": normalized.get("rollback_sequence") or [],
                             "notes": normalized.get("rollback_notes") or []}
+        # 窗口单 expires_at 仅作信息展示（下个窗口结束），不触发自动过期
+        expires_at = (window_info["next_window_end"] if window_start
+                      else _ts_after(_expire_minutes()))
         approval_id = db.execute(
             "INSERT INTO command_approvals(device_id, device_name, command,"
             " classification, source, username, context, status, created_at,"
-            " expires_at, sequence_json, execution_json, rollback_json)"
-            " VALUES (?, ?, ?, 'change', ?, ?, ?, 'pending', ?, ?, ?, '{}', ?)",
+            " expires_at, sequence_json, execution_json, rollback_json,"
+            " window_start, window_end, window_set_at)"
+            " VALUES (?, ?, ?, 'change', ?, ?, ?, 'pending', ?, ?, ?, '{}', ?,"
+            " ?, ?, ?)",
             (device["id"], device["name"], summary, source, username or "",
-             (context or "")[:2000], db.now_iso(), _ts_after(_expire_minutes()),
-             db.dumps(sequence_payload), db.dumps(rollback_payload)))
+             (context or "")[:2000], db.now_iso(), expires_at,
+             db.dumps(sequence_payload), db.dumps(rollback_payload),
+             window_start, window_end, db.now_iso() if window_start else ""))
         sequence_text = " → ".join(sequence_commands(normalized["items"]))
         db.audit(username, "命令提案",
                  f"审批单 #{approval_id}：{device['name']} 变更序列 {sequence_text[:800]}"
                  f"（来源 {source}）"
+                 + (f"；{window_info['label']}" if window_start else "")
                  + (f"；理由：{context[:200]}" if context else ""))
         platform_log.record(
             "approval",
@@ -466,11 +529,15 @@ def submit_command(device_id, command="", source="manual", context="",
             ref_type="approval", ref_id=approval_id,
             duration_ms=int((time.monotonic() - started) * 1000))
         approval = get_approval(approval_id)
+        reason = "变更序列已提交审批，等待管理员批准后按序执行"
+        if window_start:
+            reason += f"；{approval['change_window']['label']}，窗外批准将被拒绝"
         return {**base, "kind": "pending", "approval_id": approval_id,
                 "approval": approval,
+                "change_window": approval["change_window"],
                 "command_sequence": approval["command_sequence"],
                 "sequence": approval["sequence"], "output": "",
-                "reason": "变更序列已提交审批，等待管理员批准后按序执行"}
+                "reason": reason}
 
     # readonly：直接执行，不建审批单，但写审计；管道过滤已在策略层放行。
     try:
@@ -506,7 +573,7 @@ def submit_command(device_id, command="", source="manual", context="",
 # ------------------------------------------------------------------ 审批动作
 
 def approve(approval_id, username="", fernet_key=None,
-            confirm_high_risk=False) -> dict:
+            confirm_high_risk=False, _now=None) -> dict:
     """批准并同步按序列执行。失败停在具体行，不自动回退已执行行。
 
     高风险单（重启/删文件等）必须 confirm_high_risk=True 二次确认，
@@ -523,6 +590,28 @@ def approve(approval_id, username="", fernet_key=None,
                           (current["device_id"],))
     if not device:
         raise ApprovalError(404, "设备已从台账删除，无法执行该审批单")
+    # v2.0 变更窗口：窗外批准自动拒绝（审批单保留 pending，不执行、
+    # 不删除），明确告知下个窗口时间；高风险二次确认逻辑不变（窗内
+    # 仍须二次确认，窗外先告知窗口避免无谓弹确认）。
+    win = change_window.window_state(
+        (current.get("change_window") or {}).get("window_start") or "",
+        (current.get("change_window") or {}).get("window_end") or "",
+        (current.get("change_window") or {}).get("window_set_at") or "",
+        now=_now) if _now else (current.get("change_window") or {})
+    if win.get("has_window") and not win.get("in_window"):
+        platform_log.record(
+            "approval",
+            f"审批单 #{current['id']} 窗外批准被拒绝：{win['label']}",
+            level="warn", username=username, device_id=current["device_id"],
+            device_name=current["device_name"],
+            ref_type="approval", ref_id=current["id"])
+        db.audit(username, "命令批准窗口拒绝",
+                 f"审批单 #{current['id']}（{current['device_name']}）"
+                 f"不在变更窗口内，批准被拒绝，挂单保留：{win['label']}")
+        raise ApprovalError(
+            409, f"当前不在变更窗口内，批准已拒绝（审批单保留待审批，"
+                 f"未执行）：{win['label']}。请等窗口开启后批准，"
+                 "或在审批卡上改期（改窗口时段/清除窗口）。")
     if current.get("risk_level") == "high" and not confirm_high_risk:
         high_lines = [item.get("command") for item in current["command_sequence"]
                       if item.get("risk_level") == "high"]
@@ -597,14 +686,98 @@ def approve(approval_id, username="", fernet_key=None,
                      f"{stopped.get('error') or '未知错误'}；"
                      f"已执行行 {execution.get('executed_lines') or []}，"
                      f"未执行行 {execution.get('skipped_lines') or []}。"
-                     "未自动回退，可用回退序列重新提案。")
+                     "未自动执行回退。")
     except Exception as exc:  # noqa: BLE001
         error = str(exc)
         execution = {"success": False, "lines": normalized["items"],
                      "stopped_at": None, "verification": [],
                      "rollback_sequence": normalized.get("rollback_sequence") or [],
                      "rollback_notes": normalized.get("rollback_notes") or []}
+    # v1.8：序列执行失败后自动生成回退待审批单（绝不自动执行）。
+    # 仅当确有变更行已执行、或传输失败导致执行状态未知时生成；
+    # 首个变更行生效前就失败则不生成，避免回退误删既有配置。
+    rollback_approval_id = None
+    if error:
+        rollback_items = normalized.get("rollback_sequence") or []
+        stopped = next((line for line in execution.get("lines", [])
+                        if line.get("status") == "failed"), {})
+        executed_change = [
+            line for line in execution.get("lines", [])
+            if line.get("status") == "executed"
+            and line.get("classification") == "change"
+            and not line.get("is_navigation")]
+        unknown_state = _is_transport_failure(execution) \
+            or execution.get("stopped_at") is None
+        if not rollback_items:
+            notes = "；".join(normalized.get("rollback_notes") or [])
+            execution["rollback_auto_note"] = (
+                "无可自动生成的回退序列，未自动建单"
+                + (f"：{notes}" if notes else "，请人工确认原配置后提案"))
+        elif not executed_change and not unknown_state:
+            execution["rollback_auto_note"] = (
+                "失败发生在首个变更行生效前，未自动生成回退单"
+                "（避免回退误删既有配置）；如需回退可手动提案")
+        else:
+            try:
+                result = submit_command(
+                    current["device_id"],
+                    command=rollback_items[0].get("command") or "回退序列",
+                    source="manual",
+                    context=(f"自动回退：审批单 #{current['id']} 执行失败"
+                             f"（停在第 {execution.get('stopped_at')} 行"
+                             f"「{stopped.get('command') or ''}」），"
+                             "请核对已执行行后审批，勿直接照单执行"),
+                    username=username, role="admin", fernet_key=fernet_key,
+                    command_sequence=sequence_commands(rollback_items))
+                if result.get("kind") == "pending" \
+                        and result.get("approval_id"):
+                    rollback_approval_id = result["approval_id"]
+                    execution["rollback_approval_id"] = rollback_approval_id
+                    execution["rollback_auto_note"] = (
+                        f"已自动生成回退待审批单 #{rollback_approval_id}"
+                        "（未自动执行）")
+                    db.audit(username, "命令回退提案",
+                             f"审批单 #{current['id']} 执行失败，"
+                             f"已自动生成回退待审批单 #{rollback_approval_id}"
+                             f"（停在第 {execution.get('stopped_at')} 行）")
+                else:
+                    execution["rollback_auto_note"] = (
+                        "自动回退单生成未成功"
+                        f"（{result.get('kind')}）：{result.get('reason') or ''}")
+            except Exception as exc:  # noqa: BLE001 - 建单失败不掩盖原失败
+                execution["rollback_auto_note"] = \
+                    f"自动回退单生成失败：{exc}，请手动提案回退"
+        error = error + " " + execution.get("rollback_auto_note", "") + "。"
     status = "failed" if error else "executed"
+    # v1.9.1 配置漂移时序：确有变更行已执行（成功或部分成功）时，
+    # 立即备份变更后配置并更新漂移基线，下次备份不误报平台外变更。
+    # 备份失败不影响审批结果（72h 内审批记录兜底解释，见
+    # config_drift._recent_platform_change）。
+    # 注意 is_navigation 含 vlan/interface 等进视图的真实变更行，
+    # 只能排除纯导航命令（进/出视图本身不改配置）
+    _pure_nav = {"system-view", "sys", "configure terminal", "conf t",
+                 "configure", "quit", "exit", "return", "end", "enable"}
+    executed_change = [
+        line for line in execution.get("lines", [])
+        if line.get("status") == "executed"
+        and line.get("classification") == "change"
+        and str(line.get("command") or "").strip().lower() not in _pure_nav]
+    if executed_change:
+        try:
+            from . import inspection as _inspection
+            backup = _inspection.backup_one(
+                current["device_id"], fernet_key, username,
+                source="approval_after", platform_change=True)
+            execution["baseline_backup_id"] = backup.get("backup_id")
+        except Exception as exc:  # noqa: BLE001
+            execution["baseline_backup_error"] = str(exc)
+            platform_log.record(
+                "config",
+                f"审批执行后基线备份失败（{current['device_name']}）：{exc}",
+                level="warn", username=username,
+                device_id=current["device_id"],
+                device_name=current["device_name"],
+                ref_type="approval", ref_id=current["id"])
     rollback_payload = {"items": normalized.get("rollback_sequence") or [],
                         "notes": normalized.get("rollback_notes") or []}
     db.execute(
@@ -649,6 +822,7 @@ def approve(approval_id, username="", fernet_key=None,
             "execution": approval["execution"],
             "rollback_sequence": approval["rollback_sequence"],
             "rollback_notes": approval["rollback_notes"],
+            "rollback_approval_id": approval.get("rollback_approval_id"),
             "output": approval["output"], "reason": reason}
 
 
@@ -720,12 +894,17 @@ def device_status(device_id) -> dict:
         " ORDER BY i.id DESC LIMIT 1", (device["id"],))
     latest_inspection = None
     cpu = memory = anomaly_count = None
+    channel = via = None
+    baseline = None
     if latest:
         data = db.loads(latest["data_json"], {})
         anomalies = db.loads(latest["anomalies_json"], [])
         cpu = data.get("cpu_percent")
         memory = data.get("memory_percent")
         anomaly_count = len(anomalies)
+        channel = data.get("channel")
+        via = data.get("via")
+        baseline = data.get("baseline")
         latest_inspection = {
             "inspection_id": latest["inspection_id"],
             "started_at": latest.get("inspection_started_at") or "",
@@ -734,6 +913,9 @@ def device_status(device_id) -> dict:
             "memory_percent": memory,
             "anomaly_count": anomaly_count,
             "anomalies": anomalies,
+            "channel": channel,
+            "via": via,
+            "baseline": baseline,
         }
     pending = db.query_one(
         "SELECT COUNT(*) AS c FROM command_approvals"
@@ -756,4 +938,291 @@ def device_status(device_id) -> dict:
         "anomaly_count": anomaly_count,
         "latest_inspection": latest_inspection,
         "pending_approvals": pending["c"] if pending else 0,
+        # v1.8：SNMP 配置状态、最近巡检通道、串口占用（工作台可见）
+        "snmp": {
+            "configured": (device.get("snmp_version") or "") in ("v2c", "v3"),
+            "version": device.get("snmp_version") or "",
+            "port": device.get("snmp_port") or 161,
+        },
+        "channel": channel,
+        "via": via,
+        "baseline": baseline,
+        # v1.9.1：配置漂移标识（未处理漂移 + 最近事件 + 基线）
+        "config_drift": _drift_status(device["id"]),
+        # v1.9：最近拓扑变化事件（信息级，工作台可见）
+        "topology_events": db.query(
+            "SELECT id, ts, title, detail, status FROM alerts"
+            " WHERE device_id=? AND source='topology'"
+            " ORDER BY id DESC LIMIT 3", (device["id"],)),
+        "serial_occupancy": _serial_occupancy(device),
     }
+
+
+def _serial_occupancy(device: dict):
+    if (device.get("connection_type") or "ssh") != "console" \
+            and device.get("mock_key") != "mock_console_huawei":
+        return None
+    try:
+        from . import console_service
+        occupancy = console_service.port_occupancy(device)
+        return {"occupied": occupancy["occupied"],
+                "occupant": occupancy["occupant"]}
+    except Exception:  # noqa: BLE001
+        return {"occupied": False, "occupant": None}
+
+
+def _drift_status(device_id):
+    try:
+        from . import config_drift
+        return config_drift.drift_status(device_id)
+    except Exception:  # noqa: BLE001 - 漂移状态失败不拖垮工作台状态
+        return {"active": False, "alert_status": "", "last_event": None,
+                "baseline": None}
+
+
+# ------------------------------------------------------------------ dry-run 预演
+
+def dry_run(approval_id, username="") -> dict:
+    """审批单批准前预演（升级方案 3.2）：命令序列在同厂商 Mock
+    transport（隔离状态，不碰演示设备与真机）上逐行跑，逐行返回
+    预期结果与可疑语法标注。
+
+    - 视图校验（顺序/上下文问题）与语法判定（mock_syntax）分开呈现；
+    - 未知命令标「模拟未覆盖」，不假装通过；
+    - 不改变审批单状态、不执行真机，结果写平台日志。
+    仅 pending 单可预演（批准前），否则抛 409。
+    """
+    started = time.monotonic()
+    expire_stale()
+    current = get_approval(approval_id)
+    if current["status"] != "pending":
+        raise ApprovalError(
+            409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
+                 "预演仅用于批准前的 pending 单")
+    device = db.query_one("SELECT * FROM devices WHERE id=?",
+                          (current["device_id"],))
+    if not device:
+        raise ApprovalError(404, "设备已从台账删除，无法预演该审批单")
+    vendor = device.get("vendor") or "unknown"
+    from .devices.mock_data import MOCK_KEY_BY_VENDOR
+    from .devices.mock_syntax import judge_command
+    from .devices.templates import VENDORS
+    from .devices.transport import MockTransport
+
+    # 视图校验：复核完整序列（与批准前复核同一口径）
+    normalized = normalize_sequence(
+        sequence_commands(current["command_sequence"]), vendor=vendor,
+        target_interface=current.get("target_interface") or "",
+        target_context=current.get("target_context") or "",
+        verification_commands=current.get("verification_commands") or [])
+    view_issues = []
+    if not normalized.get("ok"):
+        view_issues.append(normalized.get("reason") or "序列视图校验未通过")
+    view_warnings = list(current.get("warnings") or []) + \
+        list(normalized.get("warnings") or [])
+
+    # 同厂商 Mock transport（隔离状态副本，预演不改变演示设备配置）
+    mock_key = MOCK_KEY_BY_VENDOR.get(vendor, "mock_huawei_core")
+    mock_device = {"id": device["id"], "name": device["name"],
+                   "vendor": vendor if vendor in MOCK_KEY_BY_VENDOR
+                   else "huawei",
+                   "mock_key": mock_key, "is_mock": 1,
+                   "connection_type": "ssh"}
+    transport = MockTransport(mock_device)
+    transport.state = {"config": transport.data["configs"][0],
+                       "config_calls": 0, "deployed": True}
+    lines = []
+    counts = {"ok": 0, "suspicious": 0, "unknown": 0}
+    try:
+        for item in current["command_sequence"]:
+            command = str(item.get("command") or "")
+            judgement = judge_command(vendor, command)
+            counts[judgement["verdict"]] += 1
+            expected = ""
+            if judgement["verdict"] == "ok":
+                try:
+                    if item.get("classification") == "readonly":
+                        output = transport.run_command(command)
+                        expected = (output or "")[:500] or "模拟无回显"
+                    elif item.get("is_navigation"):
+                        expected = (f"模拟进入{item.get('view_label') or '目标视图'}"
+                                    "，无报错回显")
+                    else:
+                        transport.send_config([command])
+                        expected = "模拟接受该配置行，无报错回显"
+                except Exception as exc:  # noqa: BLE001
+                    expected = f"模拟执行异常：{exc}"
+            elif judgement["verdict"] == "suspicious":
+                expected = "预期真机报错（语法可疑），未在模拟上执行该行"
+            else:
+                expected = "模拟未覆盖，未执行该行，真机结果未知"
+            lines.append({
+                "index": item.get("index"),
+                "command": command,
+                "view_label": item.get("view_label") or "",
+                "classification": item.get("classification") or "",
+                "risk_level": item.get("risk_level") or "",
+                "auto_completed": bool(item.get("auto_completed")),
+                "verdict": judgement["verdict"],
+                "verdict_label": judgement["label"],
+                "reason": judgement["reason"],
+                "expected_output": expected,
+            })
+    finally:
+        transport.close()
+    result = {
+        "approval_id": current["id"],
+        "device_id": device["id"],
+        "device_name": device["name"],
+        "vendor": vendor,
+        "vendor_label": VENDORS.get(vendor, {}).get("label", vendor),
+        "status": current["status"],
+        "disclaimer": "预演基于模拟（同厂商 Mock），真机可能不同："
+                      "模拟通过不保证真机通过，模拟未覆盖行请人工核对。",
+        "summary": {"total": len(lines), **counts,
+                    "view_issue_count": len(view_issues)},
+        "view_validation": {"ok": not view_issues, "issues": view_issues,
+                            "warnings": view_warnings},
+        "lines": lines,
+        "generated_at": db.now_iso(),
+    }
+    platform_log.record(
+        "approval",
+        f"审批预演 #{current['id']}（{device['name']}）：{len(lines)} 行，"
+        f"模拟通过 {counts['ok']} / 可疑 {counts['suspicious']} / "
+        f"未覆盖 {counts['unknown']}，视图问题 {len(view_issues)}",
+        level="warn" if counts["suspicious"] or view_issues else "info",
+        username=username, device_id=device["id"],
+        device_name=device["name"],
+        detail={"summary": result["summary"],
+                "suspicious": [{"index": ln["index"],
+                                "command": ln["command"],
+                                "reason": ln["reason"]}
+                               for ln in lines
+                               if ln["verdict"] == "suspicious"],
+                "unknown": [ln["command"] for ln in lines
+                            if ln["verdict"] == "unknown"],
+                "view_issues": view_issues},
+        ref_type="approval", ref_id=current["id"],
+        duration_ms=int((time.monotonic() - started) * 1000))
+    return result
+
+
+# ------------------------------------------------------------------ 变更窗口
+
+def set_change_window(approval_id, window_start="", window_end="",
+                      username="", clear=False) -> dict:
+    """审批卡上设置/改期/清除变更窗口（仅 pending 单，管理员由 main 兜底）。
+
+    改期重置 window_set_at 与提醒标记：错过判定与到点提醒按新窗口重算。
+    清除窗口后恢复普通 pending 过期口径（expires_at 从现在起算）。
+    """
+    expire_stale()
+    current = get_approval(approval_id)
+    if current["status"] != "pending":
+        raise ApprovalError(
+            409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
+                 "只能给待审批单设置变更窗口")
+    if clear:
+        window_start = window_end = ""
+    try:
+        window_start, window_end = change_window.validate_window(
+            window_start, window_end)
+    except ValueError as e:
+        raise ApprovalError(400, str(e)) from e
+    info = change_window.window_state(window_start, window_end, db.now_iso())
+    expires_at = (info["next_window_end"] if window_start
+                  else _ts_after(_expire_minutes()))
+    changed = db.execute_rowcount(
+        "UPDATE command_approvals SET window_start=?, window_end=?,"
+        " window_set_at=?, window_reminded_for='', expires_at=?"
+        " WHERE id=? AND status='pending'",
+        (window_start, window_end, db.now_iso() if window_start else "",
+         expires_at, current["id"]))
+    if not changed:
+        raise ApprovalError(409, f"审批单 #{current['id']} 已被他人处理，"
+                                 "请刷新待审批队列")
+    action = "清除变更窗口" if not window_start else "设置变更窗口"
+    db.audit(username, action,
+             f"审批单 #{current['id']}（{current['device_name']}）："
+             f"{info['label']}")
+    platform_log.record(
+        "approval", f"{action} #{current['id']}"
+        f"（{current['device_name']}）：{info['label']}",
+        username=username, device_id=current["device_id"],
+        device_name=current["device_name"],
+        ref_type="approval", ref_id=current["id"])
+    approval = get_approval(current["id"])
+    return {"kind": "window_updated", "approval_id": approval["id"],
+            "approval": approval, "change_window": approval["change_window"],
+            "reason": info["label"]}
+
+
+def check_window_reminders(now=None, fernet_key=None) -> dict:
+    """窗口到点提醒（scheduler 每轮调用）：窗口开启时对挂单提醒一次。
+
+    口径（不轰炸）：每单每窗只提醒一次（window_reminded_for 去重）；
+    平台日志逐单留痕、工作台审批卡状态变「窗口已开启」；外部通知
+    仅当告警通知已启用且未被最低级别/静默时段抑制时，按现有告警
+    渠道发一条汇总（不逐单发）。窗口过期未执行（missed）同样每
+    周期记一次日志，挂单保留提示改期，不自动执行、不自动删除。
+    """
+    now = now or datetime.now()
+    rows = db.query(
+        "SELECT * FROM command_approvals WHERE status='pending'"
+        " AND COALESCE(window_start, '') != '' ORDER BY id")
+    opened, missed = [], []
+    for row in rows:
+        info = change_window.window_state(
+            row.get("window_start") or "", row.get("window_end") or "",
+            row.get("window_set_at") or "", now=now)
+        if info["state"] == "open":
+            marker = info["current_window_start"]
+            if row.get("window_reminded_for") == marker:
+                continue
+            db.execute(
+                "UPDATE command_approvals SET window_reminded_for=?"
+                " WHERE id=? AND status='pending'", (marker, row["id"]))
+            platform_log.record(
+                "approval",
+                f"变更窗口已开启，审批单 #{row['id']}"
+                f"（{row.get('device_name') or ''}）可批准执行："
+                f"{info['label']}；命令：{row['command']}",
+                level="warn", device_id=row["device_id"],
+                device_name=row.get("device_name") or "",
+                ref_type="approval", ref_id=row["id"])
+            opened.append(row["id"])
+        elif info["state"] == "missed":
+            marker = f"missed:{info['next_window_start']}"
+            if row.get("window_reminded_for") == marker:
+                continue
+            db.execute(
+                "UPDATE command_approvals SET window_reminded_for=?"
+                " WHERE id=? AND status='pending'", (marker, row["id"]))
+            platform_log.record(
+                "approval",
+                f"审批单 #{row['id']}（{row.get('device_name') or ''}）"
+                f"已错过变更窗口，保留挂单未自动执行：{info['label']}",
+                level="warn", device_id=row["device_id"],
+                device_name=row.get("device_name") or "",
+                ref_type="approval", ref_id=row["id"])
+            missed.append(row["id"])
+    notified = False
+    if opened:
+        try:
+            from . import alerts
+            if not alerts._notify_suppress_reason("warn"):
+                ids = "、".join(f"#{i}" for i in opened)
+                results = alerts._notify(
+                    "warn", "变更窗口", f"变更窗口已开启：{len(opened)} 单待批准",
+                    f"审批单 {ids} 的变更窗口已开启，可在智能运维工作台"
+                    "批准执行；窗口关闭后批准将被拒绝，挂单保留可改期。",
+                    "", "system", fernet_key=fernet_key,
+                    subject=f"【NetOps变更窗口】{len(opened)} 单窗口已开启待批准",
+                    text=(f"变更窗口已开启：审批单 {ids} 可批准执行。\n"
+                          "请到智能运维工作台待审批队列处理；"
+                          "本提醒每窗只发一次。"))
+                notified = any(r.get("ok") for r in results)
+        except Exception:  # noqa: BLE001 - 通知失败不影响提醒留痕
+            notified = False
+    return {"opened": opened, "missed": missed, "notified": notified}

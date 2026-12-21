@@ -9,6 +9,15 @@ import webbrowser
 import uvicorn
 
 if __name__ == "__main__":
+    # 启动前 import 冒烟（v2.0）：NSSM 服务模式不走 start.bat，
+    # 这里兜底给出中文指引写入服务日志，不静默崩溃。
+    try:
+        import app.main  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        print(f"[错误] 程序代码导入失败，服务未启动：{exc}")
+        print("处理：运行 scripts/upgrade.bat 可自动回滚到升级前版本"
+              "与数据快照；或删除 .venv 后重新双击 start.bat 重装依赖。")
+        raise SystemExit(1) from exc
     port = int(os.environ.get("NETOPS_PORT", "8765"))
     url = f"http://127.0.0.1:{port}"
     print(f"单机版网络智能运维助手已启动：{url}")

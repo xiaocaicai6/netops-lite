@@ -109,6 +109,56 @@ VIEW_LABELS = {
 }
 
 
+# ------------------------------------------------------------------ 超时分级
+# v1.8 统一 SSH/Console 两通道口径（此前散落在两处且不一致）：
+#   完整配置 180s：高于方案的 120s——9600 波特率下完整配置可达上百 KB，
+#     保留真机经验值；保存类（save/write/copy running-config）120s；
+#   大输出类 120s：接口详情/路由表/MAC/ARP/光模块诊断/LLDP 等；
+#   日志类 90s：logbuffer/logging；tracert/traceroute 90s；
+#   ping 按计数：clamp(15+3*count, 45, 300)，默认 5 个包即方案的 45s
+#     （此前 SSH 固定 120s，默认 ping 白等近两分钟，故下调；大计数自动放大）；
+#   其他命令用调用方 base（默认 60s）。分级只放大不缩小（ping 除外，
+#   其时长由计数决定）。
+
+
+def _ping_count(command: str) -> int:
+    """解析 ping 包数：-c/-n/count/repeat 后跟数字，默认 5。"""
+    match = re.search(r"(?:-c|-n|count|repeat)\s*=?\s*(\d+)", command, re.I)
+    if match:
+        return min(max(int(match.group(1)), 1), 1000)
+    return 5
+
+
+def command_timeout(command: str | None, base: float = 60.0) -> float:
+    """按命令类型返回读超时秒数（SSH/Console 共用）。"""
+    cmd = str(command or "").strip()
+    low = cmd.lower()
+    base = float(base or 60.0)
+    if re.match(r"ping\b", low):
+        return float(min(max(15 + 3 * _ping_count(low), 45), 300))
+    if re.match(r"(tracert|traceroute)\b", low):
+        return max(base, 90.0)
+    if re.match(r"(save|write)\b", low) \
+            or re.match(r"copy\s+running-config\b", low):
+        return max(base, 120.0)
+    if re.search(r"(current-configuration|running-config|startup-config)",
+                 low):
+        return max(base, 180.0)
+    if re.search(r"\blogbuffer\b", low) \
+            or re.match(r"(display|show)\b.*\blogging\b", low):
+        return max(base, 90.0)
+    if re.match(r"(display|show)\b", low):
+        # 接口简表输出小，不放大；接口详情/路由/MAC/ARP 等大输出放大
+        if re.search(r"\binterface\b", low) \
+                and not re.search(r"\b(brief|status|description)\b", low):
+            return max(base, 120.0)
+        if re.search(r"(routing-table|\bip\s+route\b|mac-address"
+                     r"|\barp\b|transceiver|lldp|spanning-tree|\bstp\b"
+                     r"|dhcp)", low):
+            return max(base, 120.0)
+    return base
+
+
 def normalize_vendor(vendor: str | None) -> str:
     vendor = str(vendor or "unknown").strip().lower()
     return vendor if vendor in CN_VENDORS | IOS_VENDORS else "unknown"

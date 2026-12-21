@@ -18,13 +18,17 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
    ├── app/scheduler.py ─── 进程内定时调度（巡检/备份/报表计划，30 秒轮询）
    ├── app/discovery.py ─── 网段扫描发现（TCP 探测 + SSH banner 识别厂商）
    ├── app/devices_io.py ── CSV 批量导入 + 定时探活（离线/恢复触发告警）
-   ├── app/alerts.py ────── 告警中心（去重/确认/恢复/静默）+ 邮件/Webhook 通知
+   ├── app/alerts.py ────── 告警中心（去重/收敛/确认/恢复闭环/趋势）+ 邮件/Webhook 通知
+   ├── app/config_drift.py 配置漂移（归一化哈希/基线/diff/平台变更判定）
    ├── app/compliance.py ── 配置合规基线检查（正则规则库 + 加权得分）
    ├── app/deploy.py ────── 配置下发门禁（回滚点/二次确认/校验/一键回滚）
-   ├── app/playbooks.py ─── 6 个故障剧本（只读检查 + 判定 + 处置建议）
-   ├── app/kb.py ────────── 知识库（PDF/TXT/MD 切块，向量/BM25 检索）
+   ├── app/playbooks.py ─── 6 个内置剧本 + 自定义剧本（只读步直达/提案步不执行）+ 剧本对话上下文
+   ├── app/knowledge.py ─── 知识沉淀（巡检草稿/对话笔记/结构化条目/升级剧本）
+   ├── app/followups.py ─── Agent 后续命令建议（场景规则/模型建议校验）
+   ├── app/kb.py ────────── 知识库（手册切块向量/BM25 + 结构化条目合并检索）
    ├── app/reports.py ───── 周报/月报汇总与导出
-   ├── app/monitor.py ───── 流量（CLI 计数器差值）/光功率监控
+   ├── app/monitor.py ───── 流量（计数器差值）/光功率监控（SNMP/CLI 双通道）
+   ├── app/snmp.py ──────── SNMP v2c/v3 采集通道（pysnmp，失败回退 CLI）
    ├── app/agent.py ─────── 对话 Agent（只读工具 + propose_command 变更提案 + 白名单 + 知识库引用）
    ├── app/approvals.py ─── 命令分级与审批（只读直达/变更待批/高风险二次确认/灾难级硬拦截，工作台与 Agent 共用）
    ├── app/console_service.py Console 捕获/开局/密码恢复/终端会话与审计
@@ -37,9 +41,11 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
         ├── console_protocol.py 四厂商登录状态机/提示符/波特率探测/开局命令/恢复引导/开机日志规则
         ├── templates.py   各厂商只读命令模板 + netmiko 驱动类型
         ├── parsers.py     回显文本 → 结构化字段的正则解析器
-        └── mock_data.py   演示设备回显数据
+        ├── snmp_oids.py   四厂商 SNMP OID 映射 + 纯解析（聚合/光功率换算/LLDP）
+        ├── mock_syntax.py 四厂商配置命令语法判定（dry-run 预演）
+        └── mock_data.py   演示设备回显数据（含思科预演模拟）
         │
-        ├── SSH / Console 串口 ──► 交换机 / 路由器（华为/华三/锐捷/思科）
+        ├── SSH / Console 串口 / SNMP(UDP 161) ──► 交换机 / 路由器（华为/华三/锐捷/思科）
         └── HTTP ─► Ollama 本地 / OpenAI / Anthropic / 自定义兼容 API
 ```
 
@@ -50,25 +56,36 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 | `run.py` | 启动入口：端口（`NETOPS_PORT`）、监听 127.0.0.1、开浏览器 | 监听地址是安全决定，不要改 0.0.0.0 |
 | `app/main.py` | 全部 HTTP 接口、双角色鉴权/登录锁定/session、设置读写、整站备份恢复 | 新接口加在这里；写操作走 require_admin 并写审计 |
 | `app/db.py` | 建表与数据访问（含 Console 会话/捕获表、`command_approvals` 审批单表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单，新表用 `CREATE TABLE IF NOT EXISTS` 老库自动建 |
-| `app/scheduler.py` | 定时计划计算与到期执行（防重复、无密钥跳过留痕） | 凭证密钥由管理员登录后驻留内存传入 |
-| `app/alerts.py` | 告警产生/去重/恢复、SMTP 与四种 Webhook 通知 | 通知失败不抛异常；内网地址不走代理 |
+| `app/scheduler.py` | 定时计划计算与到期执行（防重复、无密钥跳过留痕）；每轮顺带拓扑刷新、变更窗口提醒、每日快照与心跳更新 | 凭证密钥由管理员登录后驻留内存传入；拓扑刷新独立线程不阻塞调度；快照不需密钥 |
+| `app/alerts.py` | 告警产生/去重/5 分钟收敛（呈现分组+通知抑制、升级突破）/恢复闭环（[已恢复] 同渠道含时长、仅已通知才发）/趋势点名、SMTP 与四种 Webhook 通知 | 通知失败不抛异常；内网地址不走代理；恢复判定只认已评估类别 |
+| `app/config_drift.py` | 配置归一化（易变行剥离）+ SHA256、config_baselines 基线、漂移事件/diff 掩码、平台变更解释（显式标记或 72h 记录兜底） | 挂全部配置拉取路径；巡检不拉配置，靠定时备份触发 |
 | `app/compliance.py` | 合规规则种子与判定（剔除否定/注释行防误判） | seed 不覆盖用户改过的规则 |
 | `app/deploy.py` | 下发门禁全流程 + 危险命令清单（`dangerous_command_label`） | **批量变更红线所在**：大模型只有 draft_config，无执行权；危险清单与 approvals 共用同一份 |
 | `app/playbooks.py` | 剧本定义与判定 | 参数白名单校验防命令注入；判定不了降级 info 不误报 |
-| `app/kb.py` | 文档切块、Ollama embedding / BM25 双路检索 | 无 Ollama 自动降级并标记 embed_status |
-| `app/monitor.py` | 流量差值采样、光功率采集与告警 | 计数器回绕记 0 并注明 |
+| `app/kb.py` | 文档切块、Ollama embedding / BM25 双路检索 | 当前通道为 Ollama 才向量化，否则降级 BM25 并标记 embed_status |
+| `app/monitor.py` | 流量差值采样、光功率采集与告警（SNMP 优先、失败回退 CLI，via 标注） | 计数器回绕记 0 并注明 |
+| `app/snmp.py` | SNMP v2c/v3 authPriv 同步封装（专用线程独立 event loop 桥接 pysnmp asyncio）、配置解析、巡检/流量/光功率/探活/LLDP 高层采集 | 失败抛中文 SnmpError 供上层回退；单台总时长上限防阻塞；凭证解密需管理员已登录 |
+| `app/devices/snmp_oids.py` | 标准 MIB 与四厂商私有 OID 映射、纯函数解析（多实体聚合、光功率换算、LLDP 行解析） | 未核实 OID 不编造（锐捷光功率/内存当前值），注释标注可信度与待真机核实项 |
 | `app/crypto.py` | PBKDF2 主密码哈希、主密码派生 Fernet 密钥、凭证加解密 | 改派生参数会让已存凭证解不开，慎改 |
-| `app/inspection.py` | 线程池并发巡检、规则判定（阈值/异常分级）、LLDP 拓扑构建 | 阈值默认值与设置页联动 |
+| `app/inspection.py` | 线程池并发巡检、静态阈值规则判定、趋势/导出/批量备份；拓扑入口委托 topology.py | 阈值默认值与设置页联动；基线判定在 metrics.py 叠加，不改静态规则 |
+| `app/metrics.py` | 采集数据历史化（metric_samples 逐点入库/30 天清理/趋势序列）+ 自基线画像（mean+3σ 偏离、光功率斜率回归） | 当前值不计入基线样本（先判定后入库）；接口错包为累计值只记录不参与偏离判定 |
+| `app/topology.py` | 拓扑自动化：LLDP 定时/手动刷新、topology_links 持久化与 stale、邻居自动匹配/认领、变化事件 | 刷新失败不标 stale；事件只在状态跃迁产生 + 1 小时冷却防刷屏 |
 | `app/agent.py` | 工具定义与实现、白名单校验、Agent 工具调用循环、`tool_calls` 明细组装 | **只读红线所在**，见下；变更只能经 `propose_command` 建审批单 |
-| `app/approvals.py` | 命令三级分级、审批单建单/批准执行/拒绝/惰性过期、工作台设备状态摘要 | **单条变更红线所在**：分级口径单一事实源（复用 agent 白名单 + deploy 危险清单，不复制清单）；全部动作写审计 |
-| `app/llm.py` | 提供方配置解析、双协议请求/响应转换、测试连接、Key 掩码 | 新提供方优先走 OpenAI 兼容协议 |
+| `app/approvals.py` | 命令三级分级、审批单建单/批准执行（执行后备份更新漂移基线）/拒绝/惰性过期（窗口单除外）、dry-run 预演、变更窗口设置/改期/到点提醒、工作台设备状态摘要 | **单条变更红线所在**：分级口径单一事实源；窗外批准拒绝保留挂单；全部动作写审计 |
+| `app/change_window.py` | 变更窗口纯时间逻辑：HH:MM 校验、跨零点区间、下个窗口、错过判定（本机本地时间） | 无 DB 依赖，approvals/scheduler/测试共用 |
+| `app/snapshots.py` | 数据快照：VACUUM INTO + configs zip、按原因轮转、每日调度判定、一键恢复（恢复前自动快照） | 路径动态读 db.DATA_DIR；失败留痕 snapshot_last_error |
+| `app/health.py` | 健康自检分项（DB 可写/磁盘/调度心跳/串口/LLM 通道/快照）与未登录基础存活 | 不回凭证/Key/BaseURL；详情需登录（main 分级） |
+| `app/reports.py` | 周报/月报汇总（变更/漂移/拓扑/基线/知识/告警趋势/环比）+ md/html 导出 | 趋势消费 alerts.alert_trends；上期无数据不编造 |
+| `scripts/upgrade.py` | 升级核心：记录版本/提交→自带快照→pull→pip→冒烟→启动自检→失败回滚 | 自带快照实现不依赖 app 新模块（旧版可升级）；bat 仅转发 |
+| `app/llm.py` | 多通道档案（`llm_channels`）与当前通道解析、双协议请求/响应转换、测试连接与健康落库、Key 掩码 | 新提供方优先走 OpenAI 兼容协议；所有 LLM 用途统一走当前通道 |
 | `app/devices/transport.py` | Transport 抽象：run_command（只读）/ send_config（变更，仅下发流程） | 上层只依赖接口；按 connection_type 选 SSH/Serial/Mock |
 | `app/console_service.py` | Console 捕获、开局向导、密码恢复、终端录制与审计 | 最高权限通道：仅管理员、独占锁、空闲超时、密码脱敏 |
 | `app/devices/console_protocol.py` | 登录状态机、提示符、波特率探测、开局命令、恢复步骤、开机日志规则 | 改提示符/登录流程必须配模拟回显测试 |
 | `app/devices/serial_transport.py` | pyserial 真串口与 Mock 串口、独占锁、raw 会话 | Mock 与真串口共用状态机代码路径 |
 | `app/devices/templates.py` | 厂商 → netmiko 类型 + 各采集项只读命令 | 新厂商从这里加 |
 | `app/devices/parsers.py` | CPU/内存/接口/路由/日志/LLDP/环境回显解析 | 改解析必须配测试用例 |
-| `app/devices/mock_data.py` | 3 台 SSH 演示设备 + 1 台 Console 演示机的回显与预置异常 | 演示与真机同路径，改采集逻辑要同步 |
+| `app/devices/mock_data.py` | 3 台 SSH 演示设备 + 1 台 Console 演示机的回显与预置异常；思科数据仅供预演不进演示清单 | 演示与真机同路径，改采集逻辑要同步 |
+| `app/devices/mock_syntax.py` | 四厂商常见配置命令语法判定（ok/可疑/模拟未覆盖），只管语法不管视图顺序 | 未知命令绝不判 ok；错厂商语法给正确写法提示 |
 | `app/static/index.html` | 前端单页：7 分组导航 + 组内子页签（见下「前端结构」），原 14 视图中对话并入智能运维工作台 | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
 
 ## 前端结构（v1.2.0）
@@ -115,12 +132,19 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 ```
 前端点「一键巡检」
   → main.py 校验登录，取台账设备（凭证用会话内密钥解密）
-  → inspection.py 线程池并发，每台设备一个 Transport
+  → inspection.py 线程池并发；配了 SNMP 的设备先经 snmp.py 采
+      version/cpu/memory/interfaces/lldp/optical/traffic（失败整台回退），
+      剩余项（routes/log/environment 等）再走 CLI Transport；
+      全部被 SNMP 覆盖时不打开 CLI 会话。data.via 逐项标注通道
   → transport.collect() 按 templates.py 模板逐项跑只读命令
       （version/cpu/memory/interfaces/routes/log/lldp/environment，
         单项失败不中断，错误写进该项回显）
   → parsers.py 把回显解析成结构化字段
   → 规则判定：CPU/内存超阈值、接口 down、错包、日志 error 关键词等 → 异常清单（分级）
+  → 自基线判定（metrics.py，静态阈值之外叠加）：14 天 mean+3σ 偏离、
+      光功率 7 天斜率劣化 → 同构异常并入清单，基线摘要进 data.baseline
+  → 指标逐点入 metric_samples（cpu/mem/光功率/接口错包，保留 30 天）；
+      LLDP 邻居同步 topology_links（变化事件信息级进告警中心）
   → 原始回显 + 结构化结果 + 异常落库（inspections / inspection_results）
   → 前端渲染报告（总览 / 每台详情 / 异常 / 原始回显）
 ```
@@ -136,13 +160,28 @@ Agent 与巡检经 Console 时仍只走 run_command 白名单与模板命令，
 配置备份是独立流程：拉 `config` 模板命令回显 → 存
 `data/configs/<设备>/时间戳` 文件 → `config_backups` 表记索引；
 diff 由 `difflib` 生成，前端高亮增删行。
-拓扑由最近巡检的 LLDP 解析结果构建节点/链路，邻居名与台账设备名匹配则合并节点。
+配置漂移（v1.9.1，`app/config_drift.py`）：每次配置拉取入库算
+归一化 SHA256（剥思科/锐捷 running-config 头部、注释时间戳、
+uptime 等易变行）与 `config_baselines` 基线比较；变化且近 72h
+无平台审批/下发记录 → 漂移告警（diff 摘要、敏感行掩码）+ 事件
+落 `config_drift_events` + 漂移后配置自动备份为新基线，24h 去重。
+平台内变更（审批执行/下发/回滚/开局）完成后立即备份变更后配置
+更新基线，备份失败时 72h 内平台记录兜底解释。巡检模板不含
+config 项，漂移靠定时备份/合规拉取触发。
+拓扑（v1.9）由 topology_links 持久化链路构建：定时刷新（默认 30 分钟，
+设置 topology_refresh_min，0=关闭）与巡检同步共同维护，SNMP LLDP-MIB
+优先、CLI 回退；邻居按认领映射 → 精确管理 IP → 主机名 → 编辑距离
+（自实现，短名 ≤1/长名 ≤2 且唯一最优）自动匹配台账，未匹配的可在
+拓扑页认领（neighbor_claims 持久化）。刷新未再见到的链路标 stale
+保留 30 天（历史可用），新邻居/链路消失/端口变化以信息级事件进
+告警中心（状态跃迁触发 + 首次同步只建基线 + 同链路同类 1 小时冷却）。
+老库链路表为空时首次打开拓扑页自动用最近巡检 LLDP 静默建基线。
 
 ### 对话排障
 
 ```
 用户在工作台提问（自动带当前设备上下文） → main.py → agent.run_agent()
-  → llm.py 按设置页提供方组装请求（带 9 个工具的 schema）
+  → llm.py 按当前大模型通道组装请求（带 9 个工具的 schema；配置在请求发起时取定快照，中途切换只影响后续对话）
   → 模型返回 tool_call → agent.py 执行对应工具 → 结果回喂模型 → 循环至最终回答
   → 回答连同 tool_calls 明细返回前端，渲染为紧凑活动流并在终端转录流留痕
 ```
@@ -158,7 +197,9 @@ target_interface/target_context, verification_commands)`——它不执行变更
 批准前不得声称已执行。
 设备为 Console 连接时 run_readonly_command 自动走串口，白名单不变。
 
-返回结构：`{reply, tool_trace, tool_calls, llm_available, citations}`。
+返回结构：`{reply, tool_trace, tool_calls, llm_available, citations, channel, llm_error, channels}`。
+通道调用失败时 `llm_error` 带失败原因与通道、`channels` 带全部通道摘要，
+前端渲染可选框「切换并重试」；服务端不自动切换（费用/数据去向须用户确认）。
 `tool_calls` 与旧字段 `tool_trace` 同内容，每条明细除旧字段
 `{tool/name, args, status, result_preview/output_summary, approval_id}` 外，
 还含 `classification/key_fields/error_classification/parse_status/attention`
@@ -190,7 +231,9 @@ target_interface/target_context, verification_commands)`——它不执行变更
 管理员批准 → transport.execute_sequence（Console/SSH/Mock 同一接口）
   → 每行发送前核对提示符视图；失败立即停，后续行 skipped
   → 成功后跑只读 verification_commands；逐行结果落库
-回退 → POST /api/approvals/{id}/rollback-proposal 只生成新 pending 单
+回退 → 执行失败自动生成回退 pending 单（含失败行号，不自动执行；
+       首个变更行生效前失败不建单）；手动入口
+       POST /api/approvals/{id}/rollback-proposal 同样只生成新 pending 单
 ```
 
 提示符判定只把已知子视图后缀当子视图，主机名含连字符（如
@@ -208,7 +251,40 @@ target_interface/target_context, verification_commands)`——它不执行变更
 屏幕状态机处理退格回显、ANSI 光标与清行；退格模式华为/华三默认 BS
 `0x08`、思科/锐捷默认 DEL `0x7F`，可切换并持久化，多行粘贴逐行节流。
 
-### 配置下发（批量变更通道）
+#### 命令超时分级与瞬断自愈（v1.8）
+
+`command_policy.command_timeout(command, base)` 为 SSH/Console 共用口径：
+完整配置 180 秒（9600 波特率大配置，高于方案 120 秒）、大输出 120 秒、
+日志 90 秒、tracert 90 秒、保存 120 秒、ping 按计数
+`clamp(15+3×count, 45, 300)`（默认 45 秒）、其他用 base（默认 60 秒）。
+SSH `run_command`/序列逐行/`send_config`（取各行最大值且不低于 120 秒）、
+Console `_effective_command_timeout`/序列/`send_config` 逐行应用。
+
+瞬断自愈：单条只读命令会话内重连重发一次（原已有）；整段只读/导航序列
+传输瞬断时 `approvals._execute_sequence_on_device` 重连整段重发一次；
+含任何变更行绝不重发。序列失败自动回退单见上。
+
+串口占用：`serial_transport` 锁注册表带占用标签/开始时间/closer，
+`console_service` 注册表带会话类型/用户/开始时间，终端另注册 stop_event。
+`POST /api/console/force-release`（管理员）依次停捕获、停终端、调用
+closer 真关串口会话、清注册表，写审计与平台日志；同步型在途操作
+（识别/探测/向导/恢复）无可停句柄时只清登记并注明可能报错。
+
+### SNMP 采集通道（v1.8）
+
+`app/snmp.py` 同步封装 pysnmp 7 asyncio API：每次采集在专用线程新建
+event loop 与 SnmpEngine，不阻塞 FastAPI 事件循环；单请求超时/重试/
+单台总时长上限来自设置（默认 2 秒/1 次/15 秒），超限抛 SnmpError
+由 monitor/inspection/devices_io 回退 CLI。OID 映射与纯解析在
+`app/devices/snmp_oids.py`（标准 MIB 优先、厂商私有 CPU/内存/光功率、
+HOST-RESOURCES 回退、LLDP-MIB 为 1.2 预留 `collect_lldp`）。
+设备 SNMP 凭证与 SSH 密码同为 Fernet 加密列，未解锁时明确报错回退。
+pysnmp 为纯 Python wheel（仅依赖 pyasn1），v3 DES/AES 复用
+cryptography>=47 的 decrepit 模块，无需 pysnmpcrypto，Windows ARM64 可装。
+验收替身为子进程假 Agent + 管道传输（沙箱禁 UDP、同进程 Agent/Manager
+干扰 USM 发现）；真机与两通道偏差未验证。
+
+## 配置下发（批量变更通道）
 
 ```
 前端创建任务（标题+配置片段+目标设备）
@@ -224,8 +300,91 @@ target_interface/target_context, verification_commands)`——它不执行变更
 
 调度线程每 30 秒查到期计划（执行前先推进 next_run_at 防重复），
 凭证密钥取自管理员登录后驻留内存的副本；无人登录则跳过并记录原因。
-巡检异常/探活离线/光功率超阈/合规高危统一进 alerts.raise_alert
-（dedup_key 去重），再按级别门槛与静默时段发邮件/Webhook。
+每轮顺带检查拓扑定时刷新到期（独立线程执行）、变更窗口到点提醒、
+每日数据快照到期（03:30，错过补跑、不需密钥）与每日清理
+（metric_samples/stale 链路 30 天保留），并更新心跳供健康自检。
+巡检异常（含自基线）/探活离线/光功率超阈/合规高危/配置漂移统一进
+alerts.raise_alert（dedup_key 去重），再按级别门槛与静默时段发
+邮件/Webhook；拓扑变化为信息级（info），只进告警中心与工作台，
+默认不发通知。收敛与恢复闭环（v1.9.1）：同设备 5 分钟窗口事件
+合并呈现（主事件最严重、子事件折叠），通知侧同级抑制、升级突破；
+恢复判定（探活上线/巡检已评估无异常/光功率正常/合规转通过）
+触发后同渠道发 [已恢复] 含持续时长，仅当初已通知的告警才发；
+`alert_trends` 提供每类周/月计数与重复高发点名供报表消费。
+审批 dry-run（v1.9.1）：批准前在同厂商 Mock（隔离状态）逐行
+预演，`mock_syntax` 判定语法（ok/可疑/模拟未覆盖），与
+command_policy 视图校验分开呈现，不改审批状态、写平台日志。
+
+## Agent 可操作性与知识沉淀（v1.9.2，升级方案第四阶段）
+
+后续命令建议（`app/followups.py`）：回答附带 `followup_commands`，
+内置场景（CPU/内存/光衰本端+对端/DHCP/接口/路由/LLDP 未开启）
+按厂商给命令，模型建议以回答末尾代码块给出；两路统一服务端校验
+（`classify_command_detail` 分类、display/show 厂商适配、灾难级
+丢弃、去重限量 ≤4），不合规不展示。点击不走新通道：只读与变更
+都进既有 `/api/workbench/exec`（`approvals.submit_command` 再次
+分级，只读直达、变更建 pending 单），前端篡改也绕不过分级。
+剧本联动：`run_playbook` 返回 `context`（结论+关键回显，脱敏、
+步数/摘录/总长上限），前端一键带入随下一条 `/api/chat` 的
+`context` 字段注入，服务端 `sanitize_playbook_context` 重建不
+信任前端原文，回答以 `context_used` 明示，剧本已跑命令进入
+建议去重信号。引用巡检数据取舍：当前设备「最近状态」类问题
+上下文注入最近巡检结构化字段（确定性、零工具往返、保证带
+inspected_at/via/channel 与同特征知识引用），跨设备走
+`get_device_status`/`search_inspection` 工具同口径；>24h 标
+stale 必须明示并建议重巡，两路都不重新采集。
+
+知识沉淀（`app/knowledge.py`，表 `kb_entries`）：巡检完成钩子把
+异常生成草稿（现象/设备/回显摘要脱敏/特征签名=类别+归一化现象
+哈希，跨设备/接口/数值同签名），同特征已有草稿/已入库/已忽略
+只累计 occurrences 不重复生成；草稿补处置方法（必填）一键入库，
+对话笔记保存即入库，四字段（特征/影响/处置/验证）+来源+关联
+设备/类型。`kb.search` 合并手册片段与已入库条目（条目归一分
+加权优先，草稿/忽略不参与），结果带 source_type/source_label
+明示来源，老手册兼容。`match_published` 按签名给巡检引用与工具
+结果挂 knowledge_ref，下次同特征自动引用。条目升级剧本：预览
+提取处置/验证中的命令候选（只读默认勾、变更标提案、灾难级
+剔除），用户确认后落 `custom_playbooks`；剧本引擎运行只读步
+直达判定、提案步只展示不执行（另建审批单），与内置剧本同一
+`list_playbooks`/`run_playbook` 入口（key=`custom-<id>`）。
+
+## 变更窗口、报表、快照与健康自检（v2.0，升级方案第五阶段收官）
+
+变更窗口（`app/change_window.py` + approvals 列
+window_start/end/set_at/reminded_for）：每日重复时段、本机本地
+时间、可跨零点；提案（手动/Agent）或审批卡设置/改期/清除。
+批准时窗外抛 409 拒绝并告知下个窗口（单保留 pending），窗内
+走原批准流程（高风险二次确认不变，窗口检查在前避免无谓弹
+确认）；窗口单不走普通过期。scheduler 每轮
+`check_window_reminders`：窗口开启/错过各每周期提醒一次
+（reminded_for 去重），平台日志逐单留痕，外部通知仅告警通知
+启用且未被级别/静默抑制时汇总发一条；到点不自动执行。
+
+报表增强（`app/reports.py`）：`_collect` 增变更统计（提案/
+批准/执行/失败/拒绝/过期/回退/窗口单）、漂移事件（真实/抑制
+分开）、拓扑变化（alerts source=topology）、基线偏离设备清单
+（巡检异常 category=基线/光功率劣化聚合）、知识新建按状态/
+来源与入库数；告警趋势直接消费 `alerts.alert_trends()` 对应
+周/月段与 repeat_offenders；环比用等长上期同口径 collect，
+上期全零标「上期无数据」不编造百分比。导出沿用 md/html。
+
+快照与升级回滚（`app/snapshots.py`、`scripts/upgrade.py`）：
+快照目录 `data/snapshots/<时间-原因>/`（netops.db VACUUM INTO
++ configs.zip + manifest.json），daily 保留 7（可配）、manual/
+pre_restore/pre_upgrade 各保留 7 不被日常轮转冲掉；恢复带强
+确认+恢复前自动快照+旧 configs 留档+会话失效。整站备份排除
+snapshots 防膨胀。upgrade.py 自带快照/恢复实现（从无快照功能
+的旧版升级也能先留回滚点），流程为记录版本/提交→快照→pull→
+pip→import 冒烟→临时端口启动自检查 /api/health→失败 git
+回退+快照恢复；start.bat 与 run.py 均做 import 冒烟中文指引
+（NSSM 不走 start.bat 由 run.py 兜底，NETOPS_NO_BROWSER 不变）。
+
+健康自检（`app/health.py`）：分项 ok/warn/error+说明+处置
+指引，DB 写锁探测（BEGIN IMMEDIATE 回滚不改数据）、磁盘、
+scheduler 心跳（heartbeat_status）、串口枚举、当前 LLM 通道
+完整性（只报提供方/模型/缺项，不回 Key/BaseURL）、最近快照。
+`/api/health` 未登录只回基础存活（异常 503），登录后详情——
+探活可判活又不泄信息。
 
 ## 只读红线如何落地
 
@@ -257,17 +416,31 @@ target_interface/target_context, verification_commands)`——它不执行变更
 - **Anthropic**：`POST {base_url}/v1/messages`，`x-api-key` 头，
   `tool_use` / `tool_result` 内容块与内部统一格式互转。
 
-提供方配置解析顺序：设置页保存值 > 环境变量 `NETOPS_LLM_*` > 内置默认值。
+多通道（v1.8.1）：通道档案存 `llm_channels` 表（名称/提供方/BaseURL/
+Key 密文/温度/超时/健康状态），`is_current` 恰好一条；`get_llm_config()`
+默认返回当前通道，Agent/配置草案/Console 分析/知识库向量化全部经此
+统一入口，无硬编码旧配置。旧单通道 settings 首次访问由
+`ensure_channels()` 迁移为「默认通道」（其余提供方原配置一并迁移，
+Key 密文原样搬移），当前通道同步回旧 settings 键兼容降级。
+配置解析顺序：通道保存值 > 环境变量 `NETOPS_LLM_*`（仅当前通道）>
+内置默认值。通道 CRUD/复制/切换走 `/api/llm/channels*`（写操作管理员
+专用，只读不见 Key 掩码）；删除当前通道自动回退剩余第一个并提示，
+至少保留一个。切换写审计 + 平台日志（通道名/提供方/模型，不记 Key）。
+前端通道选择统一为紧凑可选框：工作台对话输入区工具行 + 设置页
+「当前通道/编辑通道」可选框，顶栏不展示通道信息。
 模型不支持工具调用时，Agent 降级为普通对话并在回答中明确说明，
 不会编造设备数据。错误（超时/鉴权/模型不存在）统一转中文提示。
 
-模型自助拉取（v1.4.0）：设置页「获取模型列表」走管理员接口
-`POST /api/llm/models`，用页面当前 BaseURL 与 Key（留空用已保存 Key，
-不回传明文）实时请求提供方：Ollama `GET /api/tags`、OpenAI/自定义
+模型自助拉取（v1.4.0，v1.8.1 按通道）：设置页「获取模型列表」走管理员
+接口 `POST /api/llm/channels/{id}/models`（旧 `POST /api/llm/models`
+兼容保留），用所选通道页面当前 BaseURL 与 Key（留空用该通道已保存
+Key；改了提供方时绝不把原提供方 Key 发给新提供方）实时请求提供方：Ollama `GET /api/tags`、OpenAI/自定义
 `GET {base}/models`（Bearer）、Anthropic `GET /v1/models`
 （`x-api-key` + `anthropic-version`，自动分页）；结果在页面可搜索点选，
 失败按鉴权/地址或接口不支持/超时/连接等分类给中文提示且不阻塞手动填写。
-Ollama 下载走后台任务 + 轮询：`POST /api/llm/ollama/pull` 启动守护线程
+测试连接走 `POST /api/llm/channels/{id}/test`，结果落库为通道健康
+标识（最近成功/失败与时间）。Ollama 下载按所选通道地址走
+`POST /api/llm/channels/{id}/ollama/pull`（旧入口兼容），后台任务 + 轮询：启动守护线程
 流式读取 `/api/pull` NDJSON 进度并汇总各层字节，`GET .../pull/{id}`
 查百分比/状态，`POST .../pull/{id}/cancel` 取消；同一时间只跑一个下载，
 完成后前端自动刷新本地列表并选中。模型列表获取与下载开始/完成/失败/取消
@@ -304,7 +477,7 @@ Ollama 下载走后台任务 + 轮询：`POST /api/llm/ollama/pull` 启动守护
 python -m unittest discover -s tests -v
 ```
 
-覆盖（220 个用例）：回显解析器、白名单、加密、巡检规则与模板、
+覆盖（407 个用例）：回显解析器、白名单、加密、巡检规则与模板、
 调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
 6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
 Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，socat 虚拟串口对上的真实 pyserial 通道；以及命令分级与审批全流程
@@ -312,6 +485,21 @@ Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、�
 `tests/test_v150_regression.py` 14 个：S5700 三个真机失败夹具、模拟改 IP
 序列审批/校验/回退、失败停行、老单兼容、终端字节流、Agent 质量与 DOM 冒烟）。改解析器、白名单、协议适配、
 下发/合规/剧本/审批分级判定逻辑时必须同步补/改用例。
+`tests/test_v180_snmp_robustness.py` 32 个：SNMP 假 Agent（子进程+管道）
+v2c/v3 authPriv 编解码、四厂商 OID 映射、双通道回退与 via 标注、探活优先、
+设备 SNMP 凭证掩码/迁移、超时分级、只读序列重发/变更不重发、失败自动
+回退单、串口占用详情与强制释放真停会话、NSSM 脚本关键参数。
+`tests/test_v192_agent_knowledge.py` 36 个：后续建议场景/校验/
+点击三路径、剧本上下文注入、巡检引用时效、草稿去重入库、笔记
+与结构化优先检索、条目升级剧本只读约束、脱敏与权限。
+`tests/test_v200_window_reports_snapshot_health.py` 34 个：窗口
+跨零点/错过/窗外拒绝/改期/提醒去重、报表新章节与环比、快照
+轮转/恢复/失败留痕、健康分级不泄密、升级脚本快照冒烟回滚决策。
+`tests/test_v190_history_topology_baseline.py` 31 个：metric_samples
+入库/命名/via/30 天清理/趋势与老数据回退/老库迁移、拓扑匹配优先级
+与编辑距离、认领/解除、stale 保留与清理、变化事件与冷却、定时刷新
+到期/关闭/无人登录跳过、自基线偏离与光功率斜率触发及不触发边界
+（样本不足/斜率临界/跨度不足）、静态阈值回归与两者并存、API 权限。
 
 
 ## 平台日志（v1.7）

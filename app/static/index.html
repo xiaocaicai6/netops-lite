@@ -92,6 +92,21 @@
   .llm-model-item.selected { background: #e6f4ff; color: #0958d9; font-weight: 600; }
   .llm-model-meta { color: #8c8c8c; font-size: 12px; white-space: nowrap; }
   .llm-model-empty { padding: 10px; color: #888; font-size: 13px; }
+  /* 大模型通道可选框：与全站控件统一（边框/圆角/字号），长名截断不撑布局 */
+  .llm-channel-select { width: auto; max-width: 220px; height: 28px; padding: 2px 24px 2px 8px;
+    font-size: 12.5px; line-height: 1.4; color: #333; background: #fff;
+    border: 1px solid #d9d9d9; border-radius: 6px; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+  .llm-channel-select:focus { outline: none; border-color: #1668dc;
+    box-shadow: 0 0 0 2px rgba(22,104,220,.15); }
+  .llm-channel-select:disabled { cursor: not-allowed; color: #999; background: #fafafa; }
+  .llm-channel-toolbar { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+  .llm-channel-field { flex: 1; min-width: 200px; max-width: 340px; }
+  .llm-channel-field label { margin-top: 0; }
+  .llm-channel-field .llm-channel-select { width: 100%; max-width: none; height: 34px;
+    font-size: 13.5px; padding-left: 10px; }
+  .llm-channel-actions { margin: 0; padding-bottom: 2px; }
+  .llm-fail-switch { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .ollama-pull-panel { display: none; margin-top: 12px; padding: 12px;
     border: 1px solid #e8e8e8; border-radius: 8px; background: #fafafa; }
   .ollama-pull-panel.show { display: block; }
@@ -109,6 +124,16 @@
   .playbook-card { cursor: pointer; border: 2px solid transparent; }
   .playbook-card:hover { border-color: #adc6ff; }
   .playbook-card.selected { border-color: #1668dc; }
+  .followup-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .followup-btn { font-size: 12px; }
+  .followup-result { margin-top: 6px; font-size: 12px; white-space: pre-wrap;
+    background: #f6f8fa; border: 1px solid #e5e7eb; border-radius: 6px;
+    padding: 6px 8px; max-height: 220px; overflow: auto; }
+  .context-chip { display: inline-block; margin-top: 6px; font-size: 12px;
+    color: #1668dc; background: #eaf2ff; border-radius: 10px; padding: 2px 9px; }
+  .kb-entry { border: 1px solid #f0f0f0; border-radius: 8px; padding: 10px 12px; margin-top: 10px; }
+  .kb-entry textarea { min-height: 54px; }
+  .kb-entry .row { flex-wrap: wrap; }
   .md-body { line-height: 1.7; font-size: 14px; }
   .bubble p { margin: 5px 0; }
   .bubble h1, .bubble h2, .bubble h3, .bubble h4 { margin: 12px 0 6px; line-height: 1.35; }
@@ -127,6 +152,12 @@
   .md-body code { background: #f5f5f5; padding: 1px 5px; border-radius: 4px; font-family: Consolas, monospace; }
   .md-body table { margin: 8px 0; }
   #topology-wrap { display: flex; gap: 14px; align-items: flex-start; }
+  .wb-trends { margin-top: 8px; }
+  .wb-trends summary { cursor: pointer; font-size: 13px; color: #595959; }
+  .wb-trends-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+  .wb-trend-box { min-width: 0; }
+  .wb-trend-empty { color: #999; font-size: 12.5px; padding: 18px 10px; text-align: center;
+    background: #fafcff; border: 1px solid #e8eef5; border-radius: 8px; }
   #topology-svg-box { flex: 1; min-width: 0; }
   #topology-side { width: 280px; flex-shrink: 0; display: none; }
   #toast { position: fixed; top: 18px; left: 50%; transform: translateX(-50%); background: #262626; color: #fff;
@@ -689,7 +720,8 @@
         <h2>拓扑图（LLDP 自动发现 + 手动修正）</h2>
         <div class="card">
           <div class="row" style="margin-bottom:10px">
-            <button class="btn-ghost" onclick="loadTopology()">刷新拓扑</button>
+            <button class="btn write-only" onclick="refreshTopologyNow(this)">立即采集刷新</button>
+            <button class="btn-ghost" onclick="loadTopology()">重新加载视图</button>
             <button class="btn-ghost" onclick="topoZoom(1.2)">放大 +</button>
             <button class="btn-ghost" onclick="topoZoom(1/1.2)">缩小 −</button>
             <button class="btn-ghost" onclick="topoResetView()">重置视图</button>
@@ -698,13 +730,18 @@
             <button class="btn-ghost" onclick="exportTopologyPng()">导出 PNG</button>
             <span class="muted" id="topology-hint"></span>
           </div>
-          <p class="muted" style="margin-bottom:8px">滚轮缩放、拖拽节点移动、点击节点看详情。链路颜色：<span style="color:#389e0d">绿=up</span> / <span style="color:#cf1322">红=down</span> / <span style="color:#888">灰=unknown</span>。</p>
+          <p class="muted" style="margin-bottom:8px">滚轮缩放、拖拽节点移动、点击节点看详情（未纳管邻居可在详情里认领到台账设备）。链路颜色：<span style="color:#389e0d">绿=up</span> / <span style="color:#cf1322">红=down</span> / <span style="color:#888">灰=unknown</span> / 灰虚线=历史链路（stale，最近刷新未见到，保留 30 天）。拓扑按设置间隔自动刷新（SNMP LLDP 优先、CLI 回退），变化事件进告警中心（信息级）。</p>
           <div id="topology-warnings"></div>
           <div id="topology-wrap">
             <div id="topology-svg-box"></div>
             <div id="topology-side" class="card"></div>
           </div>
           <div id="topology-links"></div>
+        </div>
+        <div class="card">
+          <div class="row"><h3 style="margin:0;flex:1">邻居认领记录</h3>
+            <button class="btn-ghost btn-sm" onclick="loadTopology()">刷新</button></div>
+          <div id="claim-list" style="margin-top:10px"></div>
         </div>
         <div class="card">
           <div class="row"><h3 style="margin:0;flex:1">拓扑修正记录（overrides）</h3>
@@ -774,6 +811,15 @@
             <button class="btn-ghost btn-sm" onclick="loadWorkbench(this)">刷新</button>
             <button class="btn-ghost btn-sm" onclick="openWbHelp()" title="工作台帮助" aria-label="工作台帮助">?</button>
           </div>
+          <details class="wb-trends" id="wb-trends-wrap" open>
+            <summary>设备详情 · 近 7 天趋势（CPU / 内存 / 光功率）<span class="muted" id="wb-baseline-summary"></span></summary>
+            <div class="wb-trends-grid">
+              <div class="wb-trend-box" id="wb-trend-cpu"></div>
+              <div class="wb-trend-box" id="wb-trend-mem"></div>
+              <div class="wb-trend-box" id="wb-trend-optical"></div>
+            </div>
+            <div class="muted" id="wb-topo-events" style="margin-top:6px;font-size:12.5px"></div>
+          </details>
           <div id="wb-no-device" style="display:none;margin-top:10px">
             <div class="info-banner" style="margin:0">暂无设备。
               <button class="btn btn-sm write-only" onclick="loadDemo(this)">载入演示设备</button>
@@ -814,6 +860,8 @@
               <span id="chat-input-count">0 字 · 1 行</span>
               <span id="chat-input-seq-hint" style="display:none"></span>
               <span style="flex:1"></span>
+              <select id="wb-llm-channel" class="llm-channel-select" onchange="switchWbLlmChannel(this)"
+                      aria-label="当前大模型通道" title="大模型通道：选中即切换，立即对后续对话生效，不打断进行中的请求"></select>
               <span class="wb-layout-modes" role="group" aria-label="粘贴模式"
                     title="智能格式：富文本/表格/JSON/配置粘贴自动识别转换；纯文本：原样粘贴不转换（截图与文件仍作附件）">
                 <button type="button" data-chat-paste-mode="smart" onclick="setChatPasteMode('smart')">智能格式</button>
@@ -862,6 +910,13 @@
                 <input id="wb-target-interface" placeholder="目标接口，如 Vlanif1" title="裸 ip address/shutdown 等接口命令必填；完整序列已含 interface 时可留空" style="width:150px">
                 <button class="btn" id="btn-wb-exec" onclick="execWorkbenchCommand()">执行</button>
               </div>
+              <div class="row write-only" style="margin-top:6px;font-size:13px">
+                <span class="muted">变更窗口（可选，本机本地时间，可跨零点；窗外批准将被拒绝、挂单保留）：</span>
+                <input id="wb-window-start" type="time" style="width:120px" aria-label="变更窗口起">
+                <span>至</span>
+                <input id="wb-window-end" type="time" style="width:120px" aria-label="变更窗口止">
+                <span class="muted">留空=不限窗口，只读命令不受影响</span>
+              </div>
             </div>
 
             <div class="wb-divider wb-divider-h" id="wb-divider-h" role="separator" aria-orientation="horizontal"
@@ -899,6 +954,27 @@
             <span class="muted">每步真实执行只读命令并给出判定，不做任何配置变更。</span>
           </div>
         </div>
+        <div class="card write-only" id="custom-playbook-card" style="display:none">
+          <h3 id="custom-playbook-title">自定义剧本</h3>
+          <label>名称 *</label><input id="cp-name" style="max-width:420px">
+          <label>说明</label><input id="cp-desc" style="max-width:640px">
+          <label>适用厂商</label>
+          <select id="cp-vendor" style="max-width:220px">
+            <option value="">通用</option><option value="huawei">华为</option>
+            <option value="h3c">华三</option><option value="ruijie">锐捷</option>
+            <option value="cisco">思科</option>
+          </select>
+          <label>步骤命令（每行一条；只读步直达执行，变更步自动标为提案步不执行）</label>
+          <textarea id="cp-steps" rows="6" style="font-family:Consolas,monospace"
+            placeholder="display cpu-usage&#10;display logbuffer | include CPU"></textarea>
+          <div class="row" style="margin-top:12px">
+            <button class="btn" onclick="saveCustomPlaybook(this)">保存剧本</button>
+            <button class="btn-ghost" onclick="$('custom-playbook-card').style.display='none'">取消</button>
+          </div>
+        </div>
+        <div class="row write-only" style="margin:10px 0">
+          <button class="btn-ghost btn-sm" onclick="openCustomPlaybookEditor()">新建自定义剧本</button>
+        </div>
         <div id="playbook-result"></div>
       </div>
 
@@ -917,6 +993,19 @@
           <div class="row"><h3 style="margin:0;flex:1">文档列表</h3>
             <button class="btn-ghost btn-sm" onclick="loadKbDocs()">刷新</button></div>
           <div id="kb-docs" style="margin-top:10px"></div>
+        </div>
+        <div class="card" id="kb-drafts-card">
+          <div class="row"><h3 style="margin:0;flex:1">巡检异常草稿 <span class="muted" id="kb-draft-count"></span></h3>
+            <button class="btn-ghost btn-sm" onclick="loadKbEntries()">刷新</button></div>
+          <div id="kb-drafts"></div>
+        </div>
+        <div class="card">
+          <div class="row"><h3 style="margin:0;flex:1">已入库经验条目</h3></div>
+          <div id="kb-entries"></div>
+          <details id="kb-ignored-wrap" style="margin-top:10px;display:none">
+            <summary class="muted">已忽略草稿</summary>
+            <div id="kb-ignored"></div>
+          </details>
         </div>
         <div class="card">
           <h3>检索测试</h3>
@@ -941,12 +1030,13 @@
             </select>
             <label style="margin:0">级别</label>
             <select id="alert-level-filter" style="width:140px" onchange="loadAlerts()">
-              <option value="">全部</option><option value="crit">严重</option><option value="warn">警告</option>
+              <option value="">全部</option><option value="crit">严重</option><option value="warn">警告</option><option value="info">信息</option>
             </select>
             <button class="btn-ghost" onclick="loadAlerts()">刷新</button>
             <button class="btn write-only" onclick="ackAllAlerts(this)">全部确认</button>
             <span class="muted" id="alert-count-hint"></span>
           </div>
+          <div id="alert-trends" style="margin-bottom:12px"></div>
           <div id="alert-list"></div>
         </div>
       </div>
@@ -1030,7 +1120,27 @@
       <div class="view" id="view-settings">
         <h2>系统设置</h2>
         <div class="card">
-          <h3>大模型（对话助手 / 配置草案）</h3>
+          <h3>大模型通道（对话助手 / 配置草案 / 知识库向量化）</h3>
+          <p class="muted" style="margin-top:0">可保存多个通道（如本地 Ollama + 云端 API），所有大模型用途统一走当前通道；切换立即对后续对话生效、不打断进行中的请求，调用失败不会自动切换。</p>
+          <div class="llm-channel-toolbar">
+            <div class="llm-channel-field">
+              <label for="llm-current-channel">当前通道</label>
+              <select id="llm-current-channel" class="llm-channel-select" onchange="activateLlmChannel(this.value)" aria-label="当前大模型通道"></select>
+            </div>
+            <div class="llm-channel-field">
+              <label for="llm-edit-channel">编辑通道</label>
+              <select id="llm-edit-channel" class="llm-channel-select" onchange="editLlmChannel(this.value)" aria-label="选择要编辑的大模型通道"></select>
+            </div>
+            <span class="row write-only llm-channel-actions">
+              <button class="btn-ghost btn-sm" onclick="newLlmChannel()">新增</button>
+              <button class="btn-ghost btn-sm" onclick="duplicateLlmChannel(editingChannelId, this)">复制</button>
+              <button class="btn-danger btn-sm" onclick="deleteLlmChannel(editingChannelId, this)">删除</button>
+            </span>
+          </div>
+          <p class="muted" id="llm-channel-summary" style="margin-top:8px"></p>
+          <hr style="border:none;border-top:1px solid #f0f0f0;margin:16px 0">
+          <label>通道名称</label>
+          <input id="set-llm_name" placeholder="如 本地 Ollama / 云端备用">
           <label>提供方</label>
           <div class="row" id="llm-provider-radios">
             <label style="margin:0"><input type="radio" name="llm-provider" value="ollama" onchange="onProviderChange()"> Ollama 本地（推荐，数据不出本机）</label>
@@ -1043,6 +1153,7 @@
           <label>API Key（加密存储，页面只显示掩码；留空表示不修改已保存的 Key）</label>
           <input id="set-llm_api_key" type="password" placeholder="">
           <p class="muted" id="llm-key-hint" style="margin-top:6px"></p>
+          <label class="write-only" style="margin-top:2px"><input type="checkbox" id="set-llm_clear_key"> 清除已保存的 API Key（保存通道时生效）</label>
           <label>模型名（可手动填写，也可获取模型列表后点选）</label>
           <div class="row">
             <input id="set-llm_model" placeholder="" list="llm-model-datalist" style="flex:1" oninput="onLlmModelInput()">
@@ -1056,7 +1167,7 @@
               <div id="llm-model-list" class="llm-model-list" role="listbox" aria-label="模型列表"></div>
             </div>
             <div id="ollama-pull-panel" class="ollama-pull-panel">
-              <label style="margin-top:0">下载 Ollama 模型</label>
+              <label style="margin-top:0">下载 Ollama 模型（下载到本通道的 Ollama 地址）</label>
               <div class="row">
                 <input id="ollama-pull-model" placeholder="如 qwen3:14b" style="flex:1">
                 <button class="btn-ghost" id="btn-ollama-pull" onclick="startOllamaPull(this)">下载模型</button>
@@ -1073,11 +1184,16 @@
               </div>
             </div>
           </div>
+          <div class="grid">
+            <div><label>温度（0–2，运维问答建议 0.2）</label><input id="set-llm_temperature" type="number" min="0" max="2" step="0.1"></div>
+            <div><label>超时（秒，5–1800，本地大模型建议 300）</label><input id="set-llm_timeout" type="number" min="5" max="1800" step="10"></div>
+          </div>
           <div class="row" style="margin-top:14px">
+            <button class="btn write-only" id="btn-llm-save-channel" onclick="saveLlmChannel(this)">保存通道</button>
             <button class="btn-ghost write-only" onclick="testLLM()">测试连接</button>
             <span id="llm-test-result" class="muted"></span>
           </div>
-          <p class="muted" style="margin-top:10px">保存后立即生效、无需重启。每种提供方的配置独立保存，切换不丢失。云端模式下设备回显数据将发送到云端，请知悉。</p>
+          <p class="muted" style="margin-top:10px">保存后立即生效、无需重启；测试连接按本通道的 BaseURL/Key 进行，结果记为通道健康标识。知识库向量化走当前通道：当前通道为 Ollama 时向量化，否则自动降级关键词检索。云端通道下设备回显数据将发送到云端，请知悉。</p>
         </div>
         <div class="card">
           <h3>巡检异常阈值</h3>
@@ -1137,7 +1253,27 @@
             <div><label>审批单过期时间（分钟，默认 30）</label><input id="set-approval-expire" type="number" min="1" max="1440"></div>
             <div><label>日志保留天数（默认 90）</label><input id="set-log-retention-days" type="number" min="1" max="3650"></div>
             <div><label>日志条数上限（默认 50000）</label><input id="set-log-max-rows" type="number" min="100" max="1000000"></div>
+            <div><label>SNMP 单请求超时（秒，默认 2）</label><input id="set-snmp-timeout" type="number" min="0.5" max="10" step="0.5"></div>
+            <div><label>SNMP 重试次数（默认 1）</label><input id="set-snmp-retries" type="number" min="0" max="3"></div>
+            <div><label>SNMP 单台采集总时长上限（秒，默认 15，超限回退 CLI）</label><input id="set-snmp-total-timeout" type="number" min="3" max="60"></div>
+            <div><label>拓扑定时刷新间隔（分钟，默认 30，0=关闭；SNMP LLDP 优先、CLI 回退）</label><input id="set-topology-refresh" type="number" min="0" max="1440"></div>
+            <div><label>每日数据快照时刻（本机本地时间，默认 03:30；错过当天补跑）</label><input id="set-snapshot-time" type="time"></div>
+            <div><label>每日快照保留份数（默认 7；手动/恢复前/升级前快照另保留）</label><input id="set-snapshot-keep" type="number" min="1" max="60"></div>
+            <div><label style="margin-top:22px"><input type="checkbox" id="set-snapshot-enabled"> 启用每日自动快照</label></div>
           </div>
+        </div>
+        <div class="card">
+          <div class="row"><h3 style="margin:0;flex:1">健康自检</h3>
+            <button class="btn-ghost btn-sm" onclick="loadHealthPanel(this)">重新自检</button></div>
+          <p class="muted" style="margin-top:6px">数据库/磁盘/调度器/串口/大模型通道/快照分项状态。未登录的 /api/health 只回基础存活，详情需登录。</p>
+          <div id="health-panel"><p class="muted">加载中…</p></div>
+        </div>
+        <div class="card write-only">
+          <div class="row"><h3 style="margin:0;flex:1">数据快照</h3>
+            <button class="btn-ghost btn-sm" onclick="createSnapshotNow(this)">立即快照</button>
+            <button class="btn-ghost btn-sm" onclick="loadSnapshots(this)">刷新</button></div>
+          <p class="muted" style="margin-top:6px" id="snapshot-summary">每日自动快照（数据库一致性副本 + configs 打包）保留最近若干份；手动/恢复前/升级前快照不被每日轮转删除。恢复为高危操作：需输入「确认恢复」，恢复前自动再快照当前数据，恢复后需重新登录。升级请用 scripts\upgrade.bat（先快照、失败自动回滚）。</p>
+          <div id="snapshot-list"><p class="muted">加载中…</p></div>
         </div>
         <button class="btn write-only" onclick="saveSettings(this)">保存以上设置</button>
         <div class="card admin-only" style="margin-top:16px">
@@ -1246,6 +1382,42 @@
     <label>登录密码（加密存储；编辑时留空表示不修改）</label><input id="dev-password" type="password">
     <label>分组</label><input id="dev-group" value="默认分组">
     <label>标签（逗号分隔，如：核心,机房A）</label><input id="dev-tags" placeholder="核心,机房A">
+    <label>SNMP 采集（可选，巡检/流量/光功率/探活优先 SNMP，失败回退 CLI）</label>
+    <select id="dev-snmp-version" onchange="onSnmpVersionChange()">
+      <option value="">未启用（仅 CLI 采集）</option>
+      <option value="v2c">SNMP v2c（community）</option>
+      <option value="v3">SNMP v3 authPriv（认证+加密）</option>
+    </select>
+    <div id="dev-snmp-fields" style="display:none">
+      <label>SNMP 端口（默认 161/UDP）</label><input id="dev-snmp-port" type="number" value="161">
+      <div id="dev-snmp-v2c-fields">
+        <label>Community（只读团体名，加密存储；编辑时留空表示不修改）</label>
+        <input id="dev-snmp-community" type="password" placeholder="如 public（建议设备侧改只读团体名并限源 IP）">
+        <p class="muted" id="dev-snmp-community-hint" style="margin-top:4px"></p>
+      </div>
+      <div id="dev-snmp-v3-fields" style="display:none">
+        <label>v3 用户名</label><input id="dev-snmp-v3-username" placeholder="设备侧 SNMPv3 用户（authPriv）">
+        <div class="grid">
+          <div><label>认证协议</label>
+            <select id="dev-snmp-auth-protocol">
+              <option value="sha" selected>SHA（推荐）</option><option value="md5">MD5</option>
+            </select></div>
+          <div><label>加密协议</label>
+            <select id="dev-snmp-priv-protocol">
+              <option value="aes" selected>AES（推荐）</option><option value="des">DES</option>
+            </select></div>
+        </div>
+        <label>认证口令（至少 8 位，加密存储；编辑时留空不修改）</label>
+        <input id="dev-snmp-auth-key" type="password">
+        <p class="muted" id="dev-snmp-auth-hint" style="margin-top:4px"></p>
+        <label>加密口令（至少 8 位，加密存储；编辑时留空不修改）</label>
+        <input id="dev-snmp-priv-key" type="password">
+        <p class="muted" id="dev-snmp-priv-hint" style="margin-top:4px"></p>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:8px">
+        <input type="checkbox" id="dev-snmp-clear" style="width:auto">清除已保存的 SNMP 凭证</label>
+      <p class="muted" style="margin-top:4px">启用 SNMP 需填写管理 IP，且设备侧已开启 SNMP 并放行 UDP 161；凭证加密存储、永不回显。Console 设备开局后补填管理 IP 再启用。</p>
+    </div>
     <label>备注</label><input id="dev-remark">
     <div class="row" style="margin-top:18px; justify-content:flex-end">
       <button class="btn-ghost" onclick="closeModal('device-modal')">取消</button>
@@ -1391,6 +1563,7 @@
       <div>Console 设备点「连接终端」后在终端区键盘输入（退格 BS/DEL 可切换）；串口被终端占用时手动命令与审批执行需先断开。SSH 设备终端区为命令转录。</div>
       <h4>日志</h4>
       <div>执行、审批、报错、模型调用都在「系统 → 日志」可筛选、导出，供后期调优。</div>
+      <div>变更窗口：手动命令区或审批卡「窗口」可设每日执行窗口（本机本地时间，可跨零点，如 00:00–06:00）；窗外批准会被拒绝且挂单保留，窗口开启时平台日志/工作台提醒（到点不自动执行，仍需批准），错过窗口保留挂单提示改期。</div>
     </div>
     <div class="row" style="margin-top:16px; justify-content:flex-end">
       <button class="btn" onclick="closeModal('wb-help-modal')">知道了</button>
@@ -1427,6 +1600,39 @@
   </div>
 </div>
 
+<div class="modal-mask" id="note-modal">
+  <div class="modal wide">
+    <h3>保存为排障笔记</h3>
+    <label>标题</label><input id="note-title">
+    <div class="row" style="gap:12px">
+      <span style="flex:1"><label>告警类型</label><input id="note-category" placeholder="如 CPU / 光功率 / DHCP"></span>
+      <span style="flex:1"><label>关联设备</label><select id="note-device"></select></span>
+    </div>
+    <label>故障特征</label><textarea id="note-feature" rows="2"></textarea>
+    <label>影响范围</label><textarea id="note-impact" rows="2"></textarea>
+    <label>处置步骤</label><textarea id="note-resolution" rows="6"></textarea>
+    <label>验证方法</label><textarea id="note-verification" rows="2"></textarea>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeModal('note-modal')">取消</button>
+      <button class="btn" onclick="saveChatNote(this)">保存入库</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="entry-playbook-modal">
+  <div class="modal wide">
+    <h3>知识条目升级为剧本</h3>
+    <label>剧本名称</label><input id="ep-name">
+    <label>说明</label><input id="ep-desc">
+    <label>勾选命令（只读步运行直达；变更步标为提案步，运行不执行、需另建审批单）</label>
+    <div id="ep-candidates"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeModal('entry-playbook-modal')">取消</button>
+      <button class="btn" onclick="confirmEntryToPlaybook(this)">确认生成剧本</button>
+    </div>
+  </div>
+</div>
+
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -1446,6 +1652,14 @@ let scheduleCache = [];
 let ruleCache = [];
 let deployJobCache = [];
 let playbookCache = [];
+let chatTurnStore = {};          // turnId -> {question, answer, followups, device_id}
+let chatTurnSeq = 0;
+let pendingPlaybookContext = null;  // 剧本结果带入对话（下一条消息注入）
+let lastPlaybookResult = null;
+let kbEntryCache = [];
+let editingCustomPlaybookId = null;
+let entryPlaybookEntryId = null;
+let currentNoteTurnId = null;
 let selectedPlaybook = null;
 let scanCandidates = [];
 let pendingDeployJobId = null;
@@ -1748,10 +1962,33 @@ async function loadDevices() {
   } catch (e) { toast(e.message); }
 }
 function connTypeTag(d) {
+  let tag;
   if (d && d.connection_type === 'console') {
-    return `<span class="tag tag-console">Console${d.serial_port ? ' · ' + esc(d.serial_port) : ''}</span>`;
+    tag = `<span class="tag tag-console">Console${d.serial_port ? ' · ' + esc(d.serial_port) : ''}</span>`;
+  } else {
+    tag = '<span class="tag tag-ssh">SSH</span>';
   }
-  return '<span class="tag tag-ssh">SSH</span>';
+  if (d && d.snmp_configured) {
+    tag += ` <span class="tag tag-info">SNMP ${esc(d.snmp_version || '')}</span>`;
+  }
+  return tag;
+}
+function serialOccupancyHtml(d) {
+  const occ = d && d.serial_occupancy;
+  if (!occ || !occ.occupied) return '';
+  const o = occ.occupant || {};
+  const who = [o.label || o.kind || '会话', o.username || '', o.started_at ? '始于 ' + o.started_at : '']
+    .filter(Boolean).join(' · ');
+  return `<div class="muted" style="color:#ad6800">串口占用中：${esc(who)}</div>`;
+}
+async function forceReleaseSerial(id, btn) {
+  const d = deviceCache.find(x => x.id === id);
+  if (!confirm(`强制释放设备「${d ? d.name : id}」的串口占用？\n将真停正在使用串口的终端/捕获/巡检会话，在途操作可能报错。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/force-release', {device_id: id});
+    toast(r.message || '已释放');
+    await loadDevices();
+  }, '释放中…');
 }
 function renderDevices() {
   const group = $('device-group-filter').value;
@@ -1766,16 +2003,23 @@ function renderDevices() {
     <td>${connTypeTag(d)}</td>
     <td>${d.ip ? esc(d.ip) + (d.connection_type === 'console' ? '' : ':' + esc(d.port)) : '<span class="muted">—（Console 可空）</span>'}</td><td>${esc(d.group_name)}</td>
     <td>${String(d.tags || '').split(/[,，]/).filter(t => t.trim()).map(t => `<span class="tag tag-gray">${esc(t.trim())}</span>`).join('') || '<span class="muted">—</span>'}</td>
-    <td>${esc(d.last_seen || '—')}${d.last_check ? `<div class="muted">探活 ${esc(d.last_check)}</div>` : ''}</td>
+    <td>${esc(d.last_seen || '—')}${d.last_check ? `<div class="muted">探活 ${esc(d.last_check)}</div>` : ''}${serialOccupancyHtml(d)}</td>
     <td><div class="row">
       <button class="btn-ghost btn-sm" onclick="gotoWorkbench(${d.id})">工作台</button>
       ${d.connection_type === 'console' ? `<button class="btn-ghost btn-sm" onclick="gotoConsole(${d.id})">去 Console</button>` : ''}
+      ${d.serial_occupancy && d.serial_occupancy.occupied ? `<button class="btn-danger btn-sm write-only" onclick="forceReleaseSerial(${d.id},this)">强制释放串口</button>` : ''}
       <button class="btn-ghost btn-sm write-only" onclick="testDevice(${d.id},this)">连通性测试</button>
       <button class="btn-ghost btn-sm write-only" onclick="backupDevice(${d.id},this)">备份</button>
       <button class="btn-ghost btn-sm write-only" onclick="openDeviceModal(${d.id})">编辑</button>
       <button class="btn-danger btn-sm write-only" onclick="deleteDevice(${d.id})">删除</button>
     </div></td></tr>`).join('')
     || '<tr><td colspan="10" class="muted">暂无符合条件的设备</td></tr>';
+}
+function onSnmpVersionChange() {
+  const v = $('dev-snmp-version').value;
+  $('dev-snmp-fields').style.display = v ? 'block' : 'none';
+  $('dev-snmp-v2c-fields').style.display = v === 'v2c' ? 'block' : 'none';
+  $('dev-snmp-v3-fields').style.display = v === 'v3' ? 'block' : 'none';
 }
 function onDeviceConnTypeChange() {
   const isConsole = $('dev-connection-type').value === 'console';
@@ -1827,6 +2071,19 @@ function openDeviceModal(id, presetConnType) {
   $('dev-enable-hint').textContent = d && d.has_enable_password ? '已保存 Enable / Super 密码，留空不修改。' : '';
   $('dev-console-new-password').value = '';
   $('dev-console-new-hint').textContent = d && d.has_console_new_password ? '已保存首次登录新密码，留空不修改。' : '';
+  $('dev-snmp-version').value = d ? (d.snmp_version || '') : '';
+  $('dev-snmp-port').value = d && d.snmp_port ? d.snmp_port : 161;
+  $('dev-snmp-community').value = '';
+  $('dev-snmp-community-hint').textContent = d && d.has_snmp_community ? '已保存 community，留空不修改。' : '';
+  $('dev-snmp-v3-username').value = d ? (d.snmp_v3_username || '') : '';
+  $('dev-snmp-auth-protocol').value = (d && d.snmp_v3_auth_protocol) || 'sha';
+  $('dev-snmp-priv-protocol').value = (d && d.snmp_v3_priv_protocol) || 'aes';
+  $('dev-snmp-auth-key').value = '';
+  $('dev-snmp-auth-hint').textContent = d && d.has_snmp_v3_auth_key ? '已保存认证口令，留空不修改。' : '';
+  $('dev-snmp-priv-key').value = '';
+  $('dev-snmp-priv-hint').textContent = d && d.has_snmp_v3_priv_key ? '已保存加密口令，留空不修改。' : '';
+  $('dev-snmp-clear').checked = false;
+  onSnmpVersionChange();
   $('dev-username').value = d ? (d.username || '') : '';
   $('dev-password').value = '';
   $('dev-group').value = d ? (d.group_name || '默认分组') : '默认分组';
@@ -1849,6 +2106,15 @@ async function saveDevice(btn) {
     stop_bits: parseInt($('dev-stop-bits').value) || 1,
     enable_password: $('dev-enable-password').value,
     console_new_password: $('dev-console-new-password').value,
+    snmp_version: $('dev-snmp-version').value,
+    snmp_port: parseInt($('dev-snmp-port').value) || 161,
+    snmp_community: $('dev-snmp-community').value,
+    snmp_v3_username: $('dev-snmp-v3-username').value.trim(),
+    snmp_v3_auth_protocol: $('dev-snmp-auth-protocol').value,
+    snmp_v3_auth_key: $('dev-snmp-auth-key').value,
+    snmp_v3_priv_protocol: $('dev-snmp-priv-protocol').value,
+    snmp_v3_priv_key: $('dev-snmp-priv-key').value,
+    snmp_clear_credentials: $('dev-snmp-clear').checked,
     username: $('dev-username').value.trim(), password: $('dev-password').value,
     group_name: $('dev-group').value.trim() || '默认分组', tags: $('dev-tags').value.trim(),
     remark: $('dev-remark').value.trim(),
@@ -1948,7 +2214,9 @@ async function addScanned(btn) {
 async function runInspectionQuick(btn) {
   await busy(btn, async () => {
     const r = await postJson('/api/inspections/run', {});
-    toast(`巡检完成：${r.summary.device_count} 台，异常 ${r.summary.anomaly_count} 条`);
+    toast(`巡检完成：${r.summary.device_count} 台，异常 ${r.summary.anomaly_count} 条`
+      + (r.knowledge_drafts && r.knowledge_drafts.created
+        ? `，生成知识草稿 ${r.knowledge_drafts.created} 条（知识库页处理）` : ''));
     switchView('inspection');
     await loadInspections(); await showReport(r.inspection_id);
     loadDashboard(); loadTopology(); refreshAlertBadge();
@@ -1962,7 +2230,9 @@ async function runInspection(btn) {
   if (tpl) body.template_id = parseInt(tpl);
   await busy(btn, async () => {
     const r = await postJson('/api/inspections/run', body);
-    toast(`巡检完成：${r.summary.device_count} 台，异常 ${r.summary.anomaly_count} 条`);
+    toast(`巡检完成：${r.summary.device_count} 台，异常 ${r.summary.anomaly_count} 条`
+      + (r.knowledge_drafts && r.knowledge_drafts.created
+        ? `，生成知识草稿 ${r.knowledge_drafts.created} 条（知识库页处理）` : ''));
     await loadInspections(); await showReport(r.inspection_id);
     loadDashboard(); loadTopology(); refreshAlertBadge();
   }, '巡检中…');
@@ -2020,7 +2290,13 @@ async function showReport(id) {
           <div>路由：<b>${data.routes?.total ?? '—'} 条</b>${data.routes?.has_default ? '（含默认路由）' : ''}</div>
           <div>温度：<b>${data.environment?.temperature_c ?? '—'}${data.environment?.temperature_c != null ? '°C' : ''}</b></div>
           <div>运行时长：<b>${esc(data.version?.uptime || '—')}</b></div>
+          <div>采集通道：<b>${esc({snmp: 'SNMP', mixed: 'SNMP+CLI 混合', cli: 'CLI'}[data.channel] || 'CLI')}</b>${data.snmp_error ? `<span class="muted">（SNMP 失败回退：${esc(data.snmp_error)}）</span>` : ''}</div>
           ${optical.length ? `<div>光模块：<b>${optical.length} 个</b>（最低收光 ${Math.min(...optical.map(o => o.rx_dbm ?? 0)).toFixed(1)} dBm）</div>` : ''}
+          ${(() => { const b = data.baseline || {}; const parts = [];
+            ['cpu_percent', 'memory_percent'].forEach(k => { const e = (b.metrics || {})[k];
+              if (e) parts.push(e.samples ? `${e.label} 正常区间 ${e.normal_low}~${e.normal_high}%（样本 ${e.samples}${e.deviation_sigma != null ? `，偏离 ${e.deviation_sigma}σ` : ''}）` : `${e.label} 基线样本不足（${e.samples}/20）`); });
+            (b.optical || []).forEach(o => { if (o.enough_samples && o.slope_db_per_week != null) parts.push(`${o.interface} 收光斜率 ${o.slope_db_per_week} dB/周`); });
+            return parts.length ? `<div>自基线：<b>${esc(parts.join('；'))}</b></div>` : ''; })()}
         </div>`;
       if ((d.anomalies || []).length) {
         html += '<div style="margin-top:10px">' + d.anomalies.map(a =>
@@ -2252,6 +2528,85 @@ function drawTrendChart(elId, points, title, unit) {
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;background:#fafcff;border:1px solid #e8eef5;border-radius:8px">
     <text x="${padL}" y="18" font-size="13" font-weight="600" fill="#333">${esc(title)}（${pts.length} 个数据点，最新 ${pts[pts.length - 1].value}${unit}）</text>
     ${grid}<path d="${line}" fill="none" stroke="#1668dc" stroke-width="2"/>${dots}${xLabels}</svg>`;
+}
+/* 迷你趋势图（工作台设备详情，SVG 自绘，风格与趋势曲线一致） */
+function drawMiniTrend(elId, seriesList, title, unit) {
+  const el = $(elId); if (!el) return;
+  const series = (seriesList || []).map(sr => ({
+    label: sr.label || '', color: sr.color || '#1668dc',
+    pts: (sr.points || []).filter(pt => pt && pt.value != null)
+      .map(pt => ({ts: pt.ts, value: Number(pt.value)})),
+  })).filter(sr => sr.pts.length);
+  if (!series.length) {
+    el.innerHTML = `<div class="wb-trend-empty">${esc(title)}：暂无数据（巡检/采集后自动积累）</div>`;
+    return;
+  }
+  const W = 460, H = 150, padL = 44, padR = 10, padT = 30, padB = 24;
+  const allPts = series.flatMap(sr => sr.pts);
+  const times = allPts.map(pt => Date.parse(String(pt.ts).replace(' ', 'T')) || 0);
+  let tMin = Math.min(...times), tMax = Math.max(...times);
+  if (tMax === tMin) { tMin -= 3600e3; tMax += 3600e3; }
+  const vals = allPts.map(pt => pt.value);
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if (unit === '%') { min = Math.min(min, 0); max = Math.max(max, 100); }
+  else { const pad = Math.max((max - min) * 0.15, 0.5); min -= pad; max += pad; }
+  if (max === min) { max += 1; min -= 1; }
+  const x = ts => padL + (W - padL - padR) *
+    ((Date.parse(String(ts).replace(' ', 'T')) || tMin) - tMin) / (tMax - tMin);
+  const y = v => padT + (H - padT - padB) * (1 - (v - min) / (max - min));
+  const grid = [0, 0.5, 1].map(f => {
+    const v = min + (max - min) * f, yy = y(v);
+    return `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="#eee"/>
+      <text x="${padL - 6}" y="${yy + 4}" font-size="10" fill="#888" text-anchor="end">${v.toFixed(unit === '%' ? 0 : 1)}${unit}</text>`;
+  }).join('');
+  const lines = series.map(sr => {
+    const d = sr.pts.map((pt, i) =>
+      `${i ? 'L' : 'M'}${x(pt.ts).toFixed(1)},${y(pt.value).toFixed(1)}`).join(' ');
+    const last = sr.pts[sr.pts.length - 1];
+    return `<path d="${d}" fill="none" stroke="${sr.color}" stroke-width="2"/>
+      <circle cx="${x(last.ts)}" cy="${y(last.value)}" r="3" fill="${sr.color}"><title>${esc(sr.label)} ${esc(last.ts)}：${last.value}${unit}</title></circle>`;
+  }).join('');
+  const legend = series.map((sr, i) => {
+    const last = sr.pts[sr.pts.length - 1];
+    return `<text x="${padL + i * 150}" y="${H - 6}" font-size="10.5" fill="${sr.color}">${esc(sr.label)} 最新 ${last.value}${unit}</text>`;
+  }).join('');
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;background:#fafcff;border:1px solid #e8eef5;border-radius:8px">
+    <text x="${padL}" y="17" font-size="12" font-weight="600" fill="#333">${esc(title)}（近 7 天，${allPts.length} 点）</text>
+    ${grid}${lines}${legend}</svg>`;
+}
+let wbTrendDeviceId = null;
+async function loadWbTrends(force) {
+  const dev = wbDevice();
+  if (!dev) {
+    ['wb-trend-cpu', 'wb-trend-mem', 'wb-trend-optical'].forEach(id => {
+      const el = $(id); if (el) el.innerHTML = '<div class="wb-trend-empty">暂无设备</div>';
+    });
+    wbTrendDeviceId = null;
+    return;
+  }
+  if (!force && String(wbTrendDeviceId) === String(dev.id)) return;
+  wbTrendDeviceId = dev.id;
+  try {
+    const t = await api(`/api/devices/${dev.id}/trends?days=7`);
+    if (String(wbTrendDeviceId) !== String(dev.id)) return;
+    drawMiniTrend('wb-trend-cpu', [{label: 'CPU', points: t.cpu || []}], 'CPU 使用率', '%');
+    drawMiniTrend('wb-trend-mem', [{label: '内存', color: '#722ed1', points: t.memory || []}], '内存使用率', '%');
+    const optical = (t.optical || []).slice()
+      .sort((a, b) => {
+        const av = a.points.length ? a.points[a.points.length - 1].value : 0;
+        const bv = b.points.length ? b.points[b.points.length - 1].value : 0;
+        return av - bv;
+      }).slice(0, 3);
+    const colors = ['#d48806', '#cf1322', '#389e0d'];
+    drawMiniTrend('wb-trend-optical',
+      optical.map((o, i) => ({label: o.interface, color: colors[i % 3], points: o.points})),
+      '光功率收光（最低 3 口）', 'dBm');
+  } catch (e) {
+    ['wb-trend-cpu', 'wb-trend-mem', 'wb-trend-optical'].forEach(id => {
+      const el = $(id);
+      if (el) el.innerHTML = `<div class="wb-trend-empty">趋势加载失败：${esc(e.message)}</div>`;
+    });
+  }
 }
 async function fetchTrend(deviceId, metric, days) {
   const r = await api(`/api/trends?device_id=${deviceId}&metric=${metric}&days=${days}`);
@@ -2515,17 +2870,68 @@ let topoPos = {};
 let topoView = {k: 1, tx: 0, ty: 0};
 let topoSelected = null;
 const TOPO_W = 980, TOPO_H = 560;
-const LINK_COLOR = {up: '#52c41a', down: '#f5222d', unknown: '#bfbfbf'};
+const LINK_COLOR = {up: '#52c41a', down: '#f5222d', unknown: '#bfbfbf', stale: '#d9d9d9'};
+const MATCH_KIND_LABEL = {ip: '自动匹配·管理IP', hostname: '自动匹配·主机名', fuzzy: '自动匹配·名称相近', claim: '已认领', manual: '手动添加', '': '未纳管'};
 function topoNodeById(id) { return topoData.nodes.find(n => String(n.id) === String(id)); }
 async function loadTopology() {
   try {
     const topo = await api('/api/topology');
-    topoData = {nodes: topo.nodes || [], links: topo.links || [], warnings: topo.warnings || []};
-    $('topology-hint').textContent = topo.based_on_inspection
-      ? `基于巡检 #${topo.based_on_inspection} 的 LLDP 数据` : '尚无巡检数据，先执行一键巡检';
+    topoData = {nodes: topo.nodes || [], links: topo.links || [], warnings: topo.warnings || [],
+      claims: topo.claims || [], last_refresh_at: topo.last_refresh_at || '',
+      refresh_interval_min: topo.refresh_interval_min ?? 30};
+    const intervalText = topoData.refresh_interval_min > 0
+      ? `每 ${topoData.refresh_interval_min} 分钟自动刷新` : '自动刷新已关闭（设置页可开启）';
+    $('topology-hint').textContent =
+      `最近采集刷新：${topoData.last_refresh_at || '尚未定时/手动刷新（链路来自巡检同步）'} · ${intervalText}`
+      + (topo.based_on_inspection ? ` · 接口状态基于巡检 #${topo.based_on_inspection}` : '');
     layoutTopology();
     renderTopology();
   } catch (e) { $('topology-hint').textContent = '拓扑加载失败：' + e.message; }
+}
+async function refreshTopologyNow(btn) {
+  await busy(btn, async () => {
+    const r = await postJson('/api/topology/refresh', {});
+    toast(r.message || '拓扑刷新完成');
+    if (r.events && r.events.length) toast('拓扑变化：' + r.events.join('；'));
+    await loadTopology(); loadOverrides(); refreshAlertBadge();
+  }, '采集刷新中…');
+}
+async function claimTopoNeighbor(btn) {
+  const n = topoNodeById(topoSelected);
+  const sel = $('claim-device');
+  if (!n || !sel || !sel.value) { toast('请先选择要认领到的台账设备'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/topology/claims', {
+      neighbor_name: n.neighbor_name || n.name,
+      neighbor_mgmt_ip: n.neighbor_mgmt_ip || n.ip || '',
+      device_id: Number(sel.value),
+    });
+    toast(`已认领为「${r.device_name}」，后续刷新自动关联`);
+    closeTopoSide();
+    await loadTopology();
+  }, '认领中…');
+}
+function renderClaimList() {
+  const el = $('claim-list');
+  if (!el) return;
+  const claims = topoData.claims || [];
+  el.innerHTML = claims.length
+    ? `<table><thead><tr><th>邻居系统名</th><th>管理地址</th><th>认领为台账设备</th><th>认领人/时间</th><th>操作</th></tr></thead><tbody>
+      ${claims.map(c => `<tr>
+        <td>${esc(c.neighbor_name || '—')}</td><td>${esc(c.neighbor_mgmt_ip || '—')}</td>
+        <td>${esc(c.device_name || ('#' + c.device_id))}</td>
+        <td class="muted">${esc(c.created_by || '')} ${esc(c.updated_at || c.created_at || '')}</td>
+        <td><button class="btn-danger btn-sm write-only" onclick="unclaimTopoNeighbor(${c.id})">解除认领</button></td>
+      </tr>`).join('')}</tbody></table>`
+    : '<p class="muted">暂无认领记录。未自动匹配的邻居在拓扑图上点击节点即可认领到台账设备。</p>';
+}
+async function unclaimTopoNeighbor(claimId) {
+  if (!confirm('确认解除这条认领？邻居将恢复自动匹配结果（可能变回未纳管）。')) return;
+  try {
+    await api('/api/topology/claims/' + claimId, {method: 'DELETE'});
+    toast('已解除认领');
+    await loadTopology();
+  } catch (e) { toast(e.message); }
 }
 function layoutTopology() {
   const nodes = topoData.nodes;
@@ -2601,6 +3007,7 @@ function renderTopology() {
   if (!topoData.nodes.length) {
     box.innerHTML = '<p class="muted">暂无设备，先添加设备并巡检一次</p>';
     $('topology-links').innerHTML = '';
+    renderClaimList();
     return;
   }
   const linkSvg = topoData.links.map((l, i) => {
@@ -2608,9 +3015,9 @@ function renderTopology() {
     if (!a || !b) return '';
     const color = LINK_COLOR[l.state] || LINK_COLOR.unknown;
     return `<line class="topo-link" data-idx="${i}" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"
-        stroke="${color}" stroke-width="2.5" ${l.manual ? 'stroke-dasharray="6,4"' : ''}/>
+        stroke="${color}" stroke-width="2.5" ${(l.manual || l.state === 'stale') ? 'stroke-dasharray="6,4"' : ''}/>
       <text class="topo-link-label" data-idx="${i}" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}"
-        font-size="11" fill="#666" text-anchor="middle">${esc(l.source_interface || '')} ↔ ${esc(l.target_interface || '')}${l.manual ? '（手动）' : ''}</text>`;
+        font-size="11" fill="#666" text-anchor="middle">${esc(l.source_interface || '')} ↔ ${esc(l.target_interface || '')}${l.manual ? '（手动）' : ''}${l.state === 'stale' ? '（历史）' : ''}</text>`;
   }).join('');
   const nodeSvg = topoData.nodes.map(n => {
     const p = topoPos[String(n.id)];
@@ -2622,7 +3029,7 @@ function renderTopology() {
       <text y="4" font-size="11" fill="#fff" text-anchor="middle">${esc(VENDOR_LABEL[n.vendor] || '未知')}</text>
       <circle cx="24" cy="-24" r="7" fill="${n.status === 'online' ? '#52c41a' : n.status === 'offline' ? '#f5222d' : '#bfbfbf'}" stroke="#fff" stroke-width="2"/>
       <text y="48" font-size="13" font-weight="600" text-anchor="middle" fill="#1f2329">${esc(n.name)}</text>
-      <text y="64" font-size="11" fill="#888" text-anchor="middle">${esc(n.model || '')} ${esc(n.ip || '')}</text>
+      <text y="64" font-size="11" fill="#888" text-anchor="middle">${esc(n.model || '')} ${esc(n.ip || '')}${n.match_status === 'unmatched' ? ' 未纳管' : ''}</text>
     </g>`;
   }).join('');
   box.innerHTML = `<svg id="topology-svg" viewBox="0 0 ${TOPO_W} ${TOPO_H}" xmlns="http://www.w3.org/2000/svg"
@@ -2632,15 +3039,18 @@ function renderTopology() {
     ${linkSvg}${nodeSvg}</g></svg>`;
   bindTopologyEvents();
   $('topology-links').innerHTML = topoData.links.length
-    ? `<table style="margin-top:12px"><thead><tr><th>本端设备</th><th>本端接口</th><th>对端设备</th><th>对端接口</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>
+    ? `<table style="margin-top:12px"><thead><tr><th>本端设备</th><th>本端接口</th><th>对端设备/邻居</th><th>对端接口</th><th>状态</th><th>匹配</th><th>来源 via</th><th>最近见到</th><th>操作</th></tr></thead><tbody>
       ${topoData.links.map((l, i) => `<tr>
         <td>${esc(topoNodeById(l.source)?.name || l.source)}</td><td>${esc(l.source_interface || '')}</td>
-        <td>${esc(topoNodeById(l.target)?.name || l.target)}</td><td>${esc(l.target_interface || '')}</td>
-        <td>${l.state === 'up' ? '<span class="tag tag-ok">up</span>' : l.state === 'down' ? '<span class="tag tag-crit">down</span>' : '<span class="tag tag-gray">unknown</span>'}</td>
-        <td>${l.manual ? '手动添加' : 'LLDP 发现'}</td>
+        <td>${esc(topoNodeById(l.target)?.name || l.target)}${l.neighbor_mgmt_ip ? `<div class="muted">${esc(l.neighbor_mgmt_ip)}</div>` : ''}</td><td>${esc(l.target_interface || '')}</td>
+        <td>${l.state === 'up' ? '<span class="tag tag-ok">up</span>' : l.state === 'down' ? '<span class="tag tag-crit">down</span>' : l.state === 'stale' ? '<span class="tag tag-gray">历史 stale</span>' : '<span class="tag tag-gray">unknown</span>'}</td>
+        <td>${esc(MATCH_KIND_LABEL[l.match_kind || ''] || l.match_kind || '未纳管')}</td>
+        <td>${esc({snmp: 'SNMP', cli: 'CLI', manual: '手动'}[l.via] || l.via || 'CLI')}</td>
+        <td class="muted">${esc(l.last_seen || '—')}${l.first_seen ? `<div>首次 ${esc(l.first_seen)}</div>` : ''}</td>
         <td><button class="btn-danger btn-sm write-only" onclick="removeTopoLink(${i})">删除链路</button></td>
       </tr>`).join('')}</tbody></table>`
-    : '<p class="muted" style="margin-top:10px">暂无链路（若上方提示 LLDP 未开启，空链路不代表无邻居；也可手动添加）</p>';
+    : '<p class="muted" style="margin-top:10px">暂无链路（若上方提示 LLDP 未开启，空链路不代表无邻居；也可手动添加或点「立即采集刷新」）</p>';
+  renderClaimList();
 }
 function bindTopologyEvents() {
   const svg = $('topology-svg');
@@ -2713,21 +3123,31 @@ function selectTopoNode(id) {
   const links = topoData.links.filter(l =>
     String(l.source) === String(id) || String(l.target) === String(id));
   side.style.display = 'block';
+  const unmatched = n.match_status === 'unmatched' || !dev;
   side.innerHTML = `<h3>${esc(n.name)}</h3>
     <p style="line-height:2">
       状态：${statusDot(n.status)}<br>
+      纳管状态：${unmatched ? '<span class="tag tag-gray">未纳管邻居</span>' : '<span class="tag tag-ok">台账设备</span>'}<br>
       厂商：${esc(VENDOR_LABEL[n.vendor] || n.vendor || '未知')}<br>
       型号：${esc(n.model || '—')}<br>
       连接方式：${dev ? connTypeTag(dev) : '—'}<br>
-      IP：${esc(n.ip || (dev && dev.ip) || '—')}<br>
+      IP：${esc(n.ip || n.neighbor_mgmt_ip || (dev && dev.ip) || '—')}<br>
       分组：${esc(n.group_name || (dev && dev.group_name) || '—')}<br>
       标签：${esc((dev && dev.tags) || '—')}<br>
       最后在线：${esc((dev && dev.last_seen) || '—')}<br>
       链路：${links.length} 条
     </p>
+    ${unmatched ? `<div class="write-only" style="margin-top:10px">
+      <label>认领到台账设备（持久化，后续刷新自动关联）</label>
+      <div class="row">
+        <select id="claim-device" style="flex:1">${deviceCache.map(d =>
+          `<option value="${d.id}">${esc(d.name)}（${esc(d.ip || '无IP')}）</option>`).join('')}</select>
+        <button class="btn btn-sm" onclick="claimTopoNeighbor(this)">认领</button>
+      </div>
+    </div>` : ''}
     <div class="row" style="margin-top:12px">
       ${dev ? `<button class="btn btn-sm write-only" onclick="inspectOneDevice(${dev.id},this)">快捷巡检</button>
-               <button class="btn-ghost btn-sm write-only" onclick="backupDevice(${dev.id},this)">备份配置</button>` : '<span class="muted">未纳管的邻居设备</span>'}
+               <button class="btn-ghost btn-sm write-only" onclick="backupDevice(${dev.id},this)">备份配置</button>` : ''}
       <button class="btn-danger btn-sm write-only" onclick="hideTopoNode()">隐藏此节点</button>
       <button class="btn-ghost btn-sm" onclick="closeTopoSide()">关闭</button>
     </div>`;
@@ -2869,10 +3289,11 @@ function trafficTable(rows, title) {
         <span style="width:230px">入 ${fmtBps(r.in_bps)} / 出 ${fmtBps(r.out_bps)}</span>
       </div>`;
     }).join('')}
-    <table style="margin-top:10px"><thead><tr><th>设备</th><th>接口</th><th>入速率</th><th>出速率</th><th>入错包</th><th>出错包</th></tr></thead><tbody>
+    <table style="margin-top:10px"><thead><tr><th>设备</th><th>接口</th><th>入速率</th><th>出速率</th><th>入错包</th><th>出错包</th><th>通道</th></tr></thead><tbody>
     ${rows.map(r => `<tr><td>${esc(r.device_name || '')}</td><td>${esc(r.interface || '')}</td>
       <td>${fmtBps(r.in_bps)}</td><td>${fmtBps(r.out_bps)}</td>
-      <td>${r.in_errors ?? '—'}</td><td>${r.out_errors ?? '—'}</td></tr>`).join('')}
+      <td>${r.in_errors ?? '—'}</td><td>${r.out_errors ?? '—'}</td>
+      <td>${r.via === 'snmp' ? '<span class="tag tag-info">SNMP</span>' : '<span class="tag tag-gray">CLI</span>'}</td></tr>`).join('')}
     </tbody></table>`;
 }
 async function collectTraffic(btn) {
@@ -3121,6 +3542,8 @@ function approvalActionsHtml(a) {
   const busy = approvalActionInFlight.has(id) || bulkApprovalInProgress;
   return `<span class="approval-actions" data-approval-actions="${id}">
     ${busy ? '<span class="activity-spinner" aria-label="处理中"></span>' : ''}
+    <button class="btn-ghost btn-xs" ${busy ? 'disabled' : ''} title="同厂商模拟逐行预演语法，不碰真机、不改审批状态" onclick="dryRunApproval(${id},this)">预演</button>
+    <button class="btn-ghost btn-xs" ${busy ? 'disabled' : ''} title="设置/改期变更窗口（本机本地时间，可跨零点；窗外批准将被拒绝）" onclick="editApprovalWindow(${id},this)">窗口</button>
     <button class="btn btn-xs" ${busy ? 'disabled' : ''} onclick="approveApproval(${id},this)">批准</button>
     <button class="btn-danger btn-xs" ${busy ? 'disabled' : ''} onclick="rejectApproval(${id},this)">拒绝</button>
   </span>`;
@@ -3169,6 +3592,7 @@ function approvalSequenceHtml(a) {
         `<div><code>${esc(maskCommandForDisplay(x.line || ''))}</code> <span class="muted">${esc(x.reason || '')}</span></div>`).join('')}</div>
     </details>` : ''}
     ${verification.length ? `<div class="muted" style="margin-top:5px">执行后校验：${verification.map(c => `<code>${esc(c)}</code>`).join(' · ')}</div>` : ''}
+    ${a.rollback_approval_id ? `<div class="approval-warning">已自动生成回退待审批单 #${esc(a.rollback_approval_id)}（未自动执行，请核对已执行行后审批）</div>` : ''}
     ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
       <summary>回退序列（${rollback.length} 行，需另行审批） <span class="activity-chevron">›</span></summary>
       <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code></div>`).join('')}
@@ -3185,12 +3609,82 @@ async function proposeRollbackApproval(id, btn) {
     await loadApprovals(true); loadWorkbenchStatus(true); refreshApprovalBadge();
   }, '生成中…');
 }
+function changeWindowHtml(a) {
+  const w = a.change_window || {};
+  if (!w.has_window) return '';
+  const tag = w.state === 'open' ? '<span class="tag tag-ok">窗口已开启</span>'
+    : w.state === 'missed' ? '<span class="tag tag-crit">已错过窗口·请改期或等下个窗口</span>'
+    : '<span class="tag tag-pending">等待窗口</span>';
+  return `<div class="approval-warning" style="padding-left:19px">${tag} ${esc(w.label || '')}</div>`;
+}
+async function editApprovalWindow(id, btn) {
+  const a = approvalStateCache.get(Number(id))
+    || wbPendingCache.find(x => Number(x.id) === Number(id));
+  const w = (a && a.change_window) || {};
+  const current = w.has_window ? `${w.window_start}-${w.window_end}` : '';
+  const input = prompt(
+    `审批单 #${id} 变更窗口（本机本地时间，每日重复，可跨零点）\n`
+    + '格式 HH:MM-HH:MM，如 00:00-06:00 或 22:00-06:00；\n'
+    + '留空确定=清除窗口（恢复普通过期）；取消=不改。\n'
+    + '窗外批准将被拒绝，挂单保留不自动执行。', current);
+  if (input === null) return;
+  const text = input.trim();
+  let body;
+  if (!text) {
+    body = {clear: true};
+  } else {
+    const m = text.match(/^(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})$/);
+    if (!m) { toast('窗口格式应为 HH:MM-HH:MM，如 00:00-06:00'); return; }
+    body = {window_start: m[1], window_end: m[2]};
+  }
+  await busy(btn, async () => {
+    const r = await postJson(`/api/approvals/${id}/change-window`, body);
+    toast(r.reason || '变更窗口已更新');
+    await loadApprovals(true); refreshApprovalBadge();
+  }, '保存中…');
+}
+async function dryRunApproval(id, btn) {
+  await busy(btn, async () => {
+    const r = await postJson(`/api/approvals/${id}/dry-run`, {});
+    const html = dryRunResultHtml(r);
+    document.querySelectorAll(`[data-dryrun-result="${id}"]`).forEach(el => { el.innerHTML = html; });
+    toast(`预演完成：模拟通过 ${r.summary.ok} / 可疑 ${r.summary.suspicious} / 未覆盖 ${r.summary.unknown}`);
+  }, '预演中…');
+}
+function dryRunResultHtml(r) {
+  const tag = v => v === 'ok' ? '<span class="tag tag-ok">模拟通过</span>'
+    : v === 'suspicious' ? '<span class="tag tag-crit">可疑语法</span>'
+    : '<span class="tag tag-gray">模拟未覆盖</span>';
+  const lineHtml = ln => `<div class="approval-seq-line">
+      <span class="approval-seq-index">${esc(ln.index || '')}</span>
+      <span class="approval-seq-view">${esc(ln.view_label || '')}</span>
+      <code>${esc(maskCommandForDisplay(ln.command || ''))}</code>
+      ${tag(ln.verdict)}
+    </div>${ln.verdict !== 'ok' ? `<div class="approval-warning">${esc(ln.reason || '')}；${esc(ln.expected_output || '')}</div>` : ''}`;
+  const lines = r.lines || [];
+  const visible = lines.slice(0, 12), folded = lines.slice(12);
+  const viewIssues = (r.view_validation && r.view_validation.issues) || [];
+  const viewWarnings = (r.view_validation && r.view_validation.warnings) || [];
+  return `<div class="approval-sequence">
+    <div class="approval-sequence-title">预演结果（${esc(r.vendor_label || r.vendor || '')}模拟 · ${lines.length} 行）</div>
+    <div class="muted">${esc(r.disclaimer || '预演基于模拟，真机可能不同')}</div>
+    <div style="margin:4px 0">语法：模拟通过 ${r.summary.ok} / 可疑 ${r.summary.suspicious} / 未覆盖 ${r.summary.unknown}
+      · 顺序/视图：${viewIssues.length ? `<span style="color:#cf1322">${viewIssues.length} 个问题</span>` : '无问题'}</div>
+    ${viewIssues.map(x => `<div class="approval-warning">顺序/视图问题：${esc(x)}</div>`).join('')}
+    ${viewWarnings.map(x => `<div class="approval-warning">视图提示：${esc(x)}</div>`).join('')}
+    ${visible.map(lineHtml).join('')}
+    ${folded.length ? `<details class="approval-meta" style="padding-left:0">
+      <summary>展开其余 ${folded.length} 行预演 <span class="activity-chevron">›</span></summary>
+      <div>${folded.map(lineHtml).join('')}</div></details>` : ''}
+  </div>`;
+}
 function approvalMetaHtml(a) {
   const sourceLabel = a.source === 'agent' ? 'Agent 提案' : '手动命令';
   const bits = [`#${a.id}`, sourceLabel];
   if (a.username) bits.push(`提出者 ${a.username}`);
   if (a.created_at) bits.push(`创建 ${a.created_at}`);
-  if (a.status === 'pending' && a.expires_at) {
+  if (a.status === 'pending' && a.expires_at
+      && !(a.change_window && a.change_window.has_window)) {
     bits.push(`过期 ${a.expires_at}（<span data-expires="${esc(a.expires_at)}">${esc(approvalCountdown(a.expires_at))}</span>）`);
   }
   if (a.approver) bits.push(`审批人 ${a.approver}`);
@@ -3225,6 +3719,8 @@ function approvalRowHtml(a, origin) {
       ${approvalActionsHtml(item)}
     </div>
     ${approvalSequenceHtml(item)}
+    ${changeWindowHtml(item)}
+    <div data-dryrun-result="${item.id}"></div>
     ${approvalMetaHtml(item)}
     <div class="muted" data-approval-note style="padding-left:19px"></div>
   </div>`;
@@ -3249,6 +3745,7 @@ function approvalToolHtml(t) {
     warnings: approval.warnings || parsed.warnings || [],
     risk_level: approval.risk_level || t.risk_level || parsed.risk_level || '',
     skipped_lines: approval.skipped_lines || t.skipped_lines || parsed.skipped_lines || [],
+    change_window: approval.change_window || parsed.change_window || {},
     status,
   };
   if (id) approvalStateCache.set(id, {...approvalStateCache.get(id), ...a});
@@ -4051,7 +4548,7 @@ closeChatExpand();
 }
 }
 
-function appendChat(role, text, trace, citations, toolCalls, llmAvailable, imageThumbs) {
+function appendChat(role, text, trace, citations, toolCalls, llmAvailable, imageThumbs, meta) {
   const box = $('chat-box');
   const wasPinned = chatPinnedBottom || isChatAtBottom(box);
   const div = document.createElement('div');
@@ -4066,12 +4563,48 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable, image
       if (typeof c === 'string') return `<div>· ${esc(c)}</div>`;
       const name = c.doc_name || c.name || c.source || '未知文档';
       const snippet = c.content || c.snippet || c.text || '';
-      return `<div>· 《${esc(name)}》${c.chunk_idx != null ? ` 第 ${c.chunk_idx} 块` : ''}${
+      return `<div>· ${c.source_label ? esc(c.source_label) + ' ' : ''}《${esc(name)}》${c.chunk_idx != null && c.source_type !== 'knowledge_entry' ? ` 第 ${c.chunk_idx} 块` : ''}${
         snippet ? `<div class="muted">${esc(String(snippet).slice(0, 200))}${String(snippet).length > 200 ? '…' : ''}</div>` : ''}</div>`;
     }).join('')}</details>`;
   }
-  if (role === 'assistant' && llmAvailable === false) {
+  if (role === 'assistant' && meta && meta.llm_error) {
+    /* 通道失败：不自动切换，给可选框选备用通道一键切换重试 */
+    const others = (meta.channels || []).filter(c => !c.is_current);
+    if (others.length && isAdmin()) {
+      extra += `<div class="llm-fail-switch">
+        <select class="llm-channel-select llm-fail-channel-select" aria-label="切换到其他大模型通道重试">${
+          others.map(c => `<option value="${c.id}" title="${esc(c.name)}">${esc(llmChannelOptionLabel(c))}</option>`).join('')
+        }</select>
+        <button class="btn btn-sm" onclick="switchChannelAndRetry(this)">切换并重试</button>
+        <button class="btn-ghost btn-sm" onclick="switchView('settings')">通道管理</button>
+      </div>`;
+    } else if (others.length) {
+      extra += '<div class="muted" style="margin-top:8px">只读账号不可切换通道，请联系管理员切换后重试。</div>';
+    } else {
+      extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置新增备用通道</button></div>`;
+    }
+  } else if (role === 'assistant' && llmAvailable === false) {
     extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
+  }
+  if (role === 'assistant' && meta && (meta.followup_commands || []).length) {
+    const turnId = meta.turn_id;
+    extra += `<div class="followup-row">${meta.followup_commands.map((f, i) => {
+      const cmdText = (f.command_sequence || []).join(' → ') || f.command || '';
+      const tag = f.action === 'propose' ? '提案' : f.action === 'manual' ? '对端' : '执行';
+      return `<button class="btn-ghost btn-sm followup-btn" ${f.action === 'manual' ? 'disabled' : ''}
+        title="${esc(cmdText)}${f.note ? '；' + esc(f.note) : ''}${f.risk_label ? '；' + esc(f.risk_label) : ''}"
+        onclick="runFollowup('${turnId}', ${i}, this)">${esc(f.label || cmdText)} · ${tag}</button>`;
+    }).join('')}</div><div class="followup-result" id="followup-result-${turnId}" style="display:none"></div>`;
+  }
+  if (role === 'assistant' && meta && meta.context_used) {
+    const cu = meta.context_used;
+    extra += `<div><span class="context-chip">${cu.kind === 'playbook'
+      ? `已基于剧本「${esc(cu.name || '')}」结果分析`
+      : `已引用 ${esc(cu.inspected_at || '')} 巡检数据（${esc(cu.channel || '')}${cu.stale ? '，已过期' : ''}）`}</span></div>`;
+  }
+  if (role === 'assistant' && meta && meta.turn_id && isAdmin()) {
+    extra += `<div class="followup-row"><button class="btn-ghost btn-sm"
+      onclick="openChatNote('${meta.turn_id}')">保存为排障笔记</button></div>`;
   }
   const body = role === 'assistant' ? renderAssistantAnswer(text) : esc(text);
   const thumbs = (imageThumbs || [])
@@ -4087,6 +4620,146 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable, image
   }
   updateChatScrollButton();
   return div;
+}
+let lastFailedChat = null;   // {wire, display, images, history} 通道失败重试用
+function handleChatResponse(r, composed, historyBefore) {
+  const calls = r.tool_calls || r.tool_trace || [];
+  const turnId = 'turn' + (++chatTurnSeq);
+  const dev = wbDevice();
+  chatTurnStore[turnId] = {question: composed.display || '',
+    answer: r.reply || '', followups: r.followup_commands || [],
+    device_id: dev ? dev.id : null};
+  appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls,
+             r.llm_available, null,
+             {llm_error: r.llm_error, channels: r.channels,
+              followup_commands: r.followup_commands || [],
+              context_used: r.context_used, turn_id: turnId});
+  if (composed.images.length && r.images_sent === false) {
+    toast('当前模型不支持视觉，图片未发送，本轮只按文字回答。');
+  }
+  if (r.llm_error) {
+    lastFailedChat = {wire: composed.wire, display: composed.display,
+                      images: composed.images, history: historyBefore,
+                      context: composed.context || null};
+  } else {
+    lastFailedChat = null;
+  }
+  chatHistory = historyBefore.concat([
+    {role: 'user', content: composed.display},
+    {role: 'assistant', content: r.reply || ''}]);
+  /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
+  calls.filter(t => (t.args && (t.args.command || (t.args.command_sequence || []).length)) || t.approval_id || t.status === 'blocked').forEach(t => {
+    const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
+    const parsed = parseToolParsed(t);
+    let summary = parsed.raw_excerpt || parsed.message
+      || t.output_summary || t.result_preview || '';
+    const cls = parsed.error_classification || {};
+    if (cls.suggested_action) summary = '[提示] ' + cls.suggested_action + '\n' + summary;
+    const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
+    const commandText = ((t.args || {}).command_sequence || []).join(' → ')
+      || (t.args || {}).command || t.command
+      || (t.approval && t.approval.command) || '';
+    wbTranscriptAppend(targetId,
+      `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${commandText}\n${String(summary).slice(0, 1600)}\n`);
+  });
+  if (r.llm_available === false) showWbLlmHint('大模型未就绪，对话暂不可用；右侧手动命令与审批流不受影响。');
+  else if ($('wb-llm-hint')) $('wb-llm-hint').style.display = 'none';
+  if (calls.some(t => t.status === 'pending')) { loadApprovals(true); loadWorkbenchStatus(true); }
+  refreshApprovalBadge();
+}
+async function switchChannelAndRetry(btn) {
+  const wrap = btn.closest('.llm-fail-switch');
+  const sel = wrap ? wrap.querySelector('.llm-fail-channel-select') : null;
+  const channelId = sel ? sel.value : '';
+  if (!channelId || !lastFailedChat) return;
+  const failed = lastFailedChat;
+  btn.disabled = true; btn.textContent = '切换中…';
+  try {
+    await activateLlmChannel(channelId);
+  } catch (e) {
+    toast('切换通道失败：' + e.message);
+    btn.disabled = false; btn.textContent = '切换并重试';
+    return;
+  }
+  appendChat('user', failed.display);
+  const thinking = appendChat('assistant', '思考中…');
+  const bubble = thinking.querySelector('.bubble');
+  if (bubble) bubble.innerHTML = '<span class="activity-spinner"></span> 已切换通道，重新请求中…';
+  $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
+  const dev = wbDevice();
+  try {
+    const r = await postJson('/api/chat',
+      {message: failed.wire, history: failed.history,
+       images: failed.images, device_id: dev ? dev.id : null,
+       context: failed.context || null});
+    thinking.remove();
+    handleChatResponse(r, failed, failed.history);
+  } catch (e) {
+    thinking.remove();
+    appendChat('assistant', '请求失败：' + e.message);
+  }
+  $('btn-chat').disabled = false; $('btn-chat').textContent = '发送';
+}
+async function runFollowup(turnId, idx, btn) {
+  /* 后续命令建议点击：只读走现有只读通道直达，变更走提案入口建
+     审批单（同一 /api/workbench/exec，服务端再次分级校验）。 */
+  const turn = chatTurnStore[turnId];
+  const f = turn && (turn.followups || [])[idx];
+  if (!f || f.action === 'manual') return;
+  const box = $('followup-result-' + turnId);
+  const show = text => { if (box) { box.style.display = 'block'; box.textContent = text; } };
+  await busy(btn, async () => {
+    const r = await postJson('/api/workbench/exec', {
+      device_id: f.device_id, command: f.command || '',
+      command_sequence: f.command_sequence || [],
+      source: 'manual', context: 'Agent 后续建议：' + (f.label || '')});
+    const cmdText = (f.command_sequence || []).join(' → ') || f.command || '';
+    if (r.kind === 'executed') {
+      show(`$ ${cmdText}\n${r.output || '（无输出）'}`);
+      wbTranscriptAppend(f.device_id, `[后续建议] $ ${cmdText}\n${r.output || ''}\n`);
+    } else if (r.kind === 'pending') {
+      show(`已建审批单 #${r.approval_id}（${r.risk_label || ''}）：${cmdText}\n批准后按序执行，批准前不会下发。`);
+      toast(`已提交审批单 #${r.approval_id}`);
+      loadApprovals(true); loadWorkbenchStatus(true); refreshApprovalBadge();
+    } else if (r.kind === 'needs_input') {
+      show(`未建单：${r.reason || '缺少目标上下文'}\n建议序列：${(r.suggested_sequence || []).join(' → ')}`);
+    } else if (r.kind === 'blocked') {
+      show(`已拦截：${r.reason || '灾难级命令硬拦截'}`);
+    } else {
+      show(`执行失败：${r.reason || '未知错误'}`);
+    }
+  }, '执行中…');
+}
+function openChatNote(turnId) {
+  const turn = chatTurnStore[turnId];
+  if (!turn) return;
+  currentNoteTurnId = turnId;
+  $('note-title').value = (turn.question || '排障笔记').slice(0, 60);
+  $('note-category').value = '';
+  $('note-feature').value = turn.question || '';
+  $('note-impact').value = '';
+  $('note-resolution').value = turn.answer || '';
+  $('note-verification').value = '';
+  const sel = $('note-device');
+  sel.innerHTML = '<option value="">（不关联）</option>' + deviceCache.map(d =>
+    `<option value="${d.id}">${esc(d.name)}</option>`).join('');
+  if (turn.device_id) sel.value = String(turn.device_id);
+  $('note-modal').style.display = 'block';
+}
+async function saveChatNote(btn) {
+  await busy(btn, async () => {
+    const turn = chatTurnStore[currentNoteTurnId] || {};
+    const r = await postJson('/api/kb/entries', {
+      source: 'chat_note', title: $('note-title').value.trim(),
+      category: $('note-category').value.trim(),
+      device_id: $('note-device').value ? Number($('note-device').value) : null,
+      feature: $('note-feature').value, impact: $('note-impact').value,
+      resolution: $('note-resolution').value,
+      verification: $('note-verification').value,
+      question: turn.question || '', answer: turn.answer || ''});
+    closeModal('note-modal');
+    toast(`排障笔记已入库（#${r.id}），下次同类问题 Agent 会引用`);
+  }, '保存中…');
 }
 function clearChat() {
   chatHistory = [];
@@ -4121,36 +4794,15 @@ async function sendChat() {
   if (bubble) bubble.innerHTML = '<span class="activity-spinner"></span> 思考与执行中…';
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
   const dev = wbDevice();
+  const historyBefore = chatHistory.slice();
+  composed.context = pendingPlaybookContext;
+  pendingPlaybookContext = null;
   try {
     const r = await postJson('/api/chat',
-      {message: composed.wire, history: chatHistory, images: composed.images,
-       device_id: dev ? dev.id : null});
+      {message: composed.wire, history: historyBefore, images: composed.images,
+       device_id: dev ? dev.id : null, context: composed.context});
     thinking.remove();
-    const calls = r.tool_calls || r.tool_trace || [];
-    appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls, r.llm_available);
-    if (composed.images.length && r.images_sent === false) {
-      toast('当前模型不支持视觉，图片未发送，本轮只按文字回答。');
-    }
-    chatHistory.push({role: 'user', content: composed.display},
-                     {role: 'assistant', content: r.reply || ''});
-    /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
-    calls.filter(t => (t.args && (t.args.command || (t.args.command_sequence || []).length)) || t.approval_id || t.status === 'blocked').forEach(t => {
-      const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
-      const parsed = parseToolParsed(t);
-      let summary = parsed.raw_excerpt || parsed.message
-        || t.output_summary || t.result_preview || '';
-      const cls = parsed.error_classification || {};
-      if (cls.suggested_action) summary = '[提示] ' + cls.suggested_action + '\n' + summary;
-      const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
-      const commandText = ((t.args || {}).command_sequence || []).join(' → ')
-        || (t.args || {}).command || t.command
-        || (t.approval && t.approval.command) || '';
-      wbTranscriptAppend(targetId,
-        `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${commandText}\n${String(summary).slice(0, 1600)}\n`);
-    });
-    if (r.llm_available === false) showWbLlmHint('大模型未就绪，对话暂不可用；右侧手动命令与审批流不受影响。');
-    if (calls.some(t => t.status === 'pending')) { loadApprovals(true); loadWorkbenchStatus(true); }
-    refreshApprovalBadge();
+    handleChatResponse(r, composed, historyBefore);
   } catch (e) {
     thinking.remove();
     appendChat('assistant', '请求失败：' + e.message);
@@ -4234,7 +4886,8 @@ async function loadWorkbench(btn) {
     await loadDevices();
     fillWorkbenchDevices();
     renderWbTermMode();
-    await Promise.all([loadWorkbenchStatus(true), loadApprovals(true), checkWbLlm()]);
+    wbTrendDeviceId = null;
+    await Promise.all([loadWorkbenchStatus(true), loadApprovals(true), checkWbLlm(), loadWbLlmChannels()]);
     if (currentView === 'workbench') startWorkbenchPolling();
   };
   if (btn) await busy(btn, run, '刷新中…'); else await run();
@@ -4281,8 +4934,38 @@ function renderWbStatus(s) {
     <span>内存 <b>${esc(pct(s.memory_percent))}</b></span>
     <span>异常 <b style="color:${s.anomaly_count ? '#cf1322' : 'inherit'}">${s.anomaly_count ?? '—'}</b> 条</span>
     <span>待审批 <b style="color:${s.pending_approvals ? '#ad6800' : 'inherit'}">${s.pending_approvals ?? 0}</b> 单</span>
+    <span>SNMP <b>${s.snmp && s.snmp.configured ? esc(s.snmp.version) : '未启用'}</b>${s.channel ? ' · 上次巡检 ' + esc({snmp: 'SNMP', mixed: 'SNMP+CLI', cli: 'CLI'}[s.channel] || s.channel) : ''}</span>
+    ${s.config_drift && s.config_drift.active ? `<span class="tag tag-pending" title="检出平台外配置变更，漂移后配置已备份为新基线，diff 见告警中心">配置漂移</span>` : ''}
+    ${s.serial_occupancy && s.serial_occupancy.occupied ? `<span style="color:#ad6800">串口占用中：${esc((s.serial_occupancy.occupant || {}).label || '会话')} ${esc((s.serial_occupancy.occupant || {}).started_at || '')}</span>` : ''}
     <span class="muted">最后在线 ${esc(s.last_seen || '—')}${noInsp ? ' · 暂无巡检数据（先到巡检中心跑一次巡检）' : ''}</span>`;
+  const baselineEl = $('wb-baseline-summary');
+  if (baselineEl) {
+    const b = s.baseline || {};
+    const parts = [];
+    ['cpu_percent', 'memory_percent'].forEach(k => {
+      const e = (b.metrics || {})[k];
+      if (!e) return;
+      parts.push(e.samples
+        ? `${e.label} 正常区间 ${e.normal_low}~${e.normal_high}%（样本 ${e.samples}${e.deviation_sigma != null ? `，偏离 ${e.deviation_sigma}σ` : ''}）`
+        : `${e.label} 基线样本不足（${e.samples}/20）`);
+    });
+    (b.optical || []).forEach(o => {
+      if (o.enough_samples && o.slope_db_per_week != null)
+        parts.push(`${o.interface} 收光斜率 ${o.slope_db_per_week} dB/周`);
+    });
+    baselineEl.textContent = parts.length ? ' · 自基线：' + parts.join('；') : '';
+  }
+  const topoEl = $('wb-topo-events');
+  if (topoEl) {
+    const events = s.topology_events || [];
+    topoEl.innerHTML = events.length
+      ? '最近拓扑变化：' + events.map(e =>
+          `${esc(e.ts || '')} ${esc(e.title || '')}`).join('；')
+        + '（信息级，详见告警中心）'
+      : '';
+  }
   renderWbTermMode();
+  loadWbTrends(false);
 }
 function showWbLlmHint(reason) {
   const el = $('wb-llm-hint'); if (!el) return;
@@ -4377,15 +5060,21 @@ async function execWorkbenchCommand() {
   $('btn-wb-exec').disabled = true;
   $('btn-wb-exec').textContent = '执行中…';
   try {
+    const windowStart = ($('wb-window-start') || {}).value || '';
+    const windowEnd = ($('wb-window-end') || {}).value || '';
+    if (!!windowStart !== !!windowEnd) {
+      toast('变更窗口起止须同时填写（或同时留空）'); input.value = command; return;
+    }
     const r = await postJson('/api/workbench/exec', {
       device_id: dev.id, command,
       target_interface: targetInterface.trim(),
+      window_start: windowStart, window_end: windowEnd,
       source: 'manual', context: ''});
     if (r.kind === 'executed') {
       log((r.output || '（无输出）') + '\n');
     } else if (r.kind === 'pending') {
       if (r.approval) approvalStateCache.set(Number(r.approval.id), r.approval);
-      log(`[待审批·${r.risk_label || ''}] 审批单 #${r.approval_id}：${approvalSequenceText(r.approval || r)}\n批准后按序执行。\n`);
+      log(`[待审批·${r.risk_label || ''}] 审批单 #${r.approval_id}：${approvalSequenceText(r.approval || r)}\n${r.reason || '批准后按序执行。'}\n`);
       toast(`已提交审批单 #${r.approval_id}（${r.risk_label || ''}）`);
       loadApprovals(true); loadWorkbenchStatus(true);
     } else if (r.kind === 'needs_input') {
@@ -4601,6 +5290,11 @@ async function approveApproval(id, btn) {
     toast('该设备串口正被终端会话占用：请先断开终端，再批准执行');
     return;
   }
+  const win = a && a.change_window;
+  if (win && win.has_window && !win.in_window) {
+    toast(`当前不在变更窗口内，批准会被拒绝（挂单保留）：${win.label || ''}。可等窗口开启或点「窗口」改期。`);
+    return;
+  }
   const seqText = a ? approvalSequenceItems(a).slice(0, 30)
     .map(x => `${x.index}. [${x.view_label || ''}] ${maskCommandForDisplay(x.command)}`).join('\n') : '';
   const moreText = a && approvalSequenceItems(a).length > 30
@@ -4663,6 +5357,11 @@ async function confirmBulkApproval(btn) {
   const ids = [...document.querySelectorAll('.approval-batch-check:checked')]
     .map(el => Number(el.value));
   if (!ids.length) { toast('请至少勾选一条待审批命令'); return; }
+  const windowBlocked = bulkApprovalSnapshot.filter(
+    a => ids.includes(Number(a.id)) && a.change_window
+      && a.change_window.has_window && !a.change_window.in_window);
+  if (windowBlocked.length
+      && !confirm(`所选含 ${windowBlocked.length} 条窗外变更窗口单，批准会被拒绝并保留挂单（其余正常执行）。继续批量批准？`)) return;
   const highSelected = bulkApprovalSnapshot.filter(
     a => ids.includes(Number(a.id)) && a.risk_level === 'high');
   let confirmHighRisk = false;
@@ -4714,8 +5413,13 @@ async function loadPlaybooks() {
     $('playbook-cards').innerHTML = playbookCache.map(p => `
       <div class="card playbook-card ${selectedPlaybook && selectedPlaybook.key === p.key ? 'selected' : ''}"
            onclick="selectPlaybook('${esc(p.key)}')">
-        <h3>${esc(p.name)}</h3>
+        <h3>${esc(p.name)} ${p.source === 'custom' ? '<span class="tag tag-mock">自定义</span>' : ''}</h3>
         <p class="muted">${esc(p.description || '')}</p>
+        ${p.source === 'custom' ? `<div class="row write-only" style="margin-top:8px">
+          <button class="btn-ghost btn-sm" onclick="event.stopPropagation();openCustomPlaybookEditor(${p.id})">编辑</button>
+          <button class="btn-danger btn-sm" onclick="event.stopPropagation();deleteCustomPlaybook(${p.id})">删除</button>
+          <span class="muted">${(p.steps || []).length} 步（提案步 ${(p.steps || []).filter(x => x.kind === 'proposal').length}）</span>
+        </div>` : ''}
       </div>`).join('') || '<p class="muted">暂无剧本</p>';
     fillDeviceSelect('playbook-device', true);
   } catch (e) { $('playbook-cards').innerHTML = '<p class="muted">剧本加载失败：' + esc(e.message) + '</p>'; }
@@ -4749,6 +5453,7 @@ async function runPlaybook(btn) {
   await busy(btn, async () => {
     const r = await postJson(`/api/playbooks/${encodeURIComponent(selectedPlaybook.key)}/run`,
       {device_id: parseInt(deviceId), params});
+    lastPlaybookResult = r;
     const verdictLabel = {ok: '正常', warn: '警告', crit: '严重', info: '信息'};
     $('playbook-result').innerHTML = `<div class="card">
       <h3>${esc(r.name || selectedPlaybook.name)} · ${esc(r.device_name || '')}</h3>
@@ -4758,6 +5463,8 @@ async function runPlaybook(btn) {
           <span class="tag ${s.verdict === 'crit' ? 'tag-crit' : s.verdict === 'warn' ? 'tag-warn' : s.verdict === 'ok' ? 'tag-ok' : 'tag-mock'}">${esc(verdictLabel[s.verdict] || s.verdict || '信息')}</span></div>
         ${s.command ? `<p class="muted" style="margin:4px 0">命令：<code>${esc(s.command)}</code></p>` : ''}
         ${s.finding ? `<p style="margin:4px 0">发现：${esc(s.finding)}</p>` : ''}
+        ${s.kind === 'proposal' ? `<button class="btn-ghost btn-sm write-only"
+          onclick="proposePlaybookStep(${i}, this)">建审批单</button>` : ''}
         ${s.output ? `<details><summary class="muted">原始回显</summary><pre>${esc(s.output)}</pre></details>` : ''}
       </div>`).join('') || '<p class="muted">无步骤结果</p>'}
       </div>
@@ -4765,13 +5472,90 @@ async function runPlaybook(btn) {
       <p style="line-height:1.8">${esc(r.conclusion || '—')}</p>
       ${(r.advice || []).length ? `<h3 style="margin-top:14px">处置建议</h3>
         <ul style="padding-left:22px;line-height:1.9">${r.advice.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
+      <div class="row" style="margin-top:12px">
+        <button class="btn btn-sm" onclick="bringPlaybookToChat()">带入对话分析</button>
+      </div>
       </div>`;
     $('playbook-result').scrollIntoView({behavior: 'smooth'});
   }, '排查中…');
 }
 
+function bringPlaybookToChat() {
+  if (!lastPlaybookResult || !lastPlaybookResult.context) {
+    toast('暂无剧本结果可带入'); return;
+  }
+  pendingPlaybookContext = lastPlaybookResult.context;
+  if (lastPlaybookResult.device_id) wbDeviceId = lastPlaybookResult.device_id;
+  switchView('workbench');
+  switchWbTab('chat');
+  appendChat('assistant',
+    `已带入剧本「${lastPlaybookResult.name}」@ ${lastPlaybookResult.device_name} 的判定结论与关键回显，发送问题后我会接续分析、不重查已跑过的命令。`);
+  const input = $('chat-input');
+  if (input && !input.value.trim()) {
+    input.value = '请基于剧本结果分析根因和下一步处置';
+    onChatInputChanged();
+    input.focus();
+  }
+}
+async function proposePlaybookStep(idx, btn) {
+  const r = lastPlaybookResult;
+  const step = r && (r.steps || [])[idx];
+  if (!step) return;
+  await busy(btn, async () => {
+    const res = await postJson('/api/workbench/exec', {
+      device_id: r.device_id, command: step.command,
+      source: 'manual', context: `剧本「${r.name}」提案步`});
+    if (res.kind === 'pending') {
+      toast(`已建审批单 #${res.approval_id}（${res.risk_label || ''}），批准后执行`);
+      refreshApprovalBadge();
+    } else if (res.kind === 'needs_input') {
+      toast('未建单：' + (res.reason || '缺少目标上下文'));
+    } else if (res.kind === 'blocked') {
+      toast('已拦截：' + (res.reason || ''));
+    } else {
+      toast(res.kind === 'executed' ? '已执行（只读命令）' : ('结果：' + (res.reason || res.kind)));
+    }
+  }, '提交中…');
+}
+function openCustomPlaybookEditor(id) {
+  editingCustomPlaybookId = id || null;
+  const p = id ? playbookCache.find(x => x.id === id) : null;
+  $('custom-playbook-title').textContent = p ? '编辑自定义剧本' : '新建自定义剧本';
+  $('cp-name').value = p ? p.name : '';
+  $('cp-desc').value = p ? (p.description || '') : '';
+  $('cp-vendor').value = p ? (p.vendor || '') : '';
+  $('cp-steps').value = p ? (p.steps || []).map(x => x.command).join('\n') : '';
+  $('custom-playbook-card').style.display = 'block';
+  $('custom-playbook-card').scrollIntoView({behavior: 'smooth'});
+}
+async function saveCustomPlaybook(btn) {
+  const steps = $('cp-steps').value.split('\n').map(x => x.trim()).filter(Boolean)
+    .map(command => ({command}));
+  const body = {name: $('cp-name').value.trim(),
+    description: $('cp-desc').value.trim(), vendor: $('cp-vendor').value, steps};
+  if (!body.name || !steps.length) { toast('请填写名称与至少一条步骤命令'); return; }
+  await busy(btn, async () => {
+    if (editingCustomPlaybookId) {
+      await putJson('/api/playbooks/custom/' + editingCustomPlaybookId, body);
+    } else {
+      await postJson('/api/playbooks/custom', body);
+    }
+    $('custom-playbook-card').style.display = 'none';
+    toast('自定义剧本已保存');
+    loadPlaybooks();
+  }, '保存中…');
+}
+async function deleteCustomPlaybook(id) {
+  if (!confirm('确认删除该自定义剧本？')) return;
+  try {
+    await api('/api/playbooks/custom/' + id, {method: 'DELETE'});
+    toast('已删除'); loadPlaybooks();
+  } catch (e) { toast(e.message); }
+}
+
 /* ===== 知识库 ===== */
 async function loadKbDocs() {
+  loadKbEntries();
   try {
     const rows = await api('/api/kb/docs');
     $('kb-docs').innerHTML = rows.length ? `<table>
@@ -4813,12 +5597,125 @@ async function searchKb() {
     $('kb-search-result').innerHTML = rows.length ? rows.map((x, i) => `
       <div class="card" style="box-shadow:none;border:1px solid #f0f0f0">
         <div class="row"><b>${i + 1}. 《${esc(x.doc_name || '未知文档')}》</b>
-          ${x.chunk_idx != null ? `<span class="tag tag-gray">第 ${x.chunk_idx} 块</span>` : ''}
+          ${x.source_label ? `<span class="tag ${x.source_type === 'knowledge_entry' ? 'tag-ok' : 'tag-gray'}">${esc(x.source_label)}</span>` : ''}
+          ${x.chunk_idx != null && x.source_type !== 'knowledge_entry' ? `<span class="tag tag-gray">第 ${x.chunk_idx} 块</span>` : ''}
           ${x.score != null ? `<span class="muted">相关度 ${Number(x.score).toFixed(3)}</span>` : ''}</div>
         <p style="margin-top:8px;line-height:1.8;white-space:pre-wrap">${esc(x.content || '')}</p>
       </div>`).join('')
       : '<p class="muted">未检索到相关片段，换个关键词或先上传文档</p>';
   } catch (e) { toast(e.message); }
+}
+
+function kbEntryHtml(e) {
+  const fields = [['feature', '故障特征'], ['impact', '影响范围'],
+    ['resolution', '处置步骤'], ['verification', '验证方法']];
+  return `<div class="kb-entry" id="kb-entry-${e.id}">
+    <div class="row"><b style="flex:1">${esc(e.title || '')}</b>
+      <span class="tag ${e.status === 'published' ? 'tag-ok' : e.status === 'draft' ? 'tag-warn' : 'tag-gray'}">${esc(e.source_label || e.source || '')}</span>
+      ${e.category ? `<span class="tag tag-gray">${esc(e.category)}</span>` : ''}
+      ${e.device_name ? `<span class="muted">${esc(e.device_name)}</span>` : ''}
+      ${e.occurrences > 1 ? `<span class="muted">出现 ${e.occurrences} 次</span>` : ''}
+      <span class="muted">${esc(e.created_at || '')}</span></div>
+    ${e.phenomenon ? `<p class="muted" style="margin:6px 0">现象：${esc(e.phenomenon)}</p>` : ''}
+    ${e.evidence ? `<details><summary class="muted">回显摘要（已脱敏）</summary><pre>${esc(e.evidence)}</pre></details>` : ''}
+    <details ${e.status === 'draft' ? 'open' : ''}>
+      <summary class="muted">${e.status === 'draft' ? '补处置方法后入库' : '查看 / 编辑结构化字段'}</summary>
+      ${fields.map(([k, label]) => `<label>${label}</label>
+        <textarea id="kb-entry-${e.id}-${k}">${esc(e[k] || '')}</textarea>`).join('')}
+      <div class="row write-only" style="margin-top:10px">
+        ${e.status === 'draft' ? `<button class="btn btn-sm" onclick="publishKbEntry(${e.id}, this)">一键入库</button>
+          <button class="btn-ghost btn-sm" onclick="ignoreKbEntry(${e.id})">忽略</button>` : ''}
+        ${e.status === 'published' ? `<button class="btn-ghost btn-sm" onclick="saveKbEntry(${e.id}, this)">保存编辑</button>
+          <button class="btn-ghost btn-sm" onclick="openEntryToPlaybook(${e.id})">转剧本</button>` : ''}
+        ${e.status === 'ignored' ? `<button class="btn-ghost btn-sm" onclick="restoreKbEntry(${e.id})">恢复为草稿</button>` : ''}
+        <button class="btn-danger btn-sm" onclick="deleteKbEntry(${e.id})">删除</button>
+      </div>
+    </details>
+  </div>`;
+}
+function kbEntryFormPayload(id) {
+  const payload = {};
+  ['feature', 'impact', 'resolution', 'verification'].forEach(k => {
+    const el = $(`kb-entry-${id}-${k}`);
+    if (el) payload[k] = el.value;
+  });
+  const entry = kbEntryCache.find(e => e.id === id) || {};
+  return {...entry, ...payload, device_id: entry.device_id || null};
+}
+async function loadKbEntries() {
+  try {
+    const r = await api('/api/kb/entries');
+    kbEntryCache = r.entries || [];
+    const drafts = kbEntryCache.filter(e => e.status === 'draft');
+    const published = kbEntryCache.filter(e => e.status === 'published');
+    const ignored = kbEntryCache.filter(e => e.status === 'ignored');
+    $('kb-draft-count').textContent = drafts.length ? `（${drafts.length} 条待处理）` : '';
+    $('kb-drafts').innerHTML = drafts.length ? drafts.map(kbEntryHtml).join('')
+      : '<p class="muted">暂无草稿，巡检发现异常后会自动生成</p>';
+    $('kb-entries').innerHTML = published.length ? published.map(kbEntryHtml).join('')
+      : '<p class="muted">暂无已入库经验，对话里可一键保存排障笔记</p>';
+    $('kb-ignored-wrap').style.display = ignored.length ? 'block' : 'none';
+    $('kb-ignored').innerHTML = ignored.map(kbEntryHtml).join('');
+  } catch (e) {
+    if ($('kb-drafts')) $('kb-drafts').innerHTML = '<p class="muted">条目加载失败：' + esc(e.message) + '</p>';
+  }
+}
+async function publishKbEntry(id, btn) {
+  await busy(btn, async () => {
+    await postJson(`/api/kb/entries/${id}/publish`, kbEntryFormPayload(id));
+    toast('已入库，下次同特征异常 Agent 会自动引用');
+    loadKbEntries();
+  }, '入库中…');
+}
+async function saveKbEntry(id, btn) {
+  await busy(btn, async () => {
+    await putJson(`/api/kb/entries/${id}`, kbEntryFormPayload(id));
+    toast('已保存'); loadKbEntries();
+  }, '保存中…');
+}
+async function ignoreKbEntry(id) {
+  try { await postJson(`/api/kb/entries/${id}/ignore`, {}); toast('已忽略，同特征不再生成草稿'); loadKbEntries(); }
+  catch (e) { toast(e.message); }
+}
+async function restoreKbEntry(id) {
+  const entry = kbEntryCache.find(e => e.id === id) || {};
+  try {
+    await putJson(`/api/kb/entries/${id}`, {...entry, status: 'draft'});
+    toast('已恢复为草稿'); loadKbEntries();
+  } catch (e) { toast(e.message); }
+}
+async function deleteKbEntry(id) {
+  if (!confirm('确认删除该知识条目？')) return;
+  try { await api(`/api/kb/entries/${id}`, {method: 'DELETE'}); toast('已删除'); loadKbEntries(); }
+  catch (e) { toast(e.message); }
+}
+async function openEntryToPlaybook(id) {
+  try {
+    const preview = await postJson(`/api/kb/entries/${id}/playbook-preview`, {});
+    entryPlaybookEntryId = id;
+    $('ep-name').value = preview.suggested_name || '';
+    $('ep-desc').value = preview.description || '';
+    $('ep-candidates').innerHTML = (preview.candidates || []).length
+      ? preview.candidates.map((c, i) => `<label style="display:block;margin:6px 0">
+          <input type="checkbox" class="ep-candidate" value="${esc(c.command)}" ${c.selected ? 'checked' : ''}>
+          <code>${esc(c.command)}</code>
+          <span class="tag ${c.kind === 'proposal' ? 'tag-warn' : 'tag-ok'}">${c.kind === 'proposal' ? '提案步' : '只读步'}</span>
+          ${c.risk_label ? `<span class="muted">${esc(c.risk_label)}</span>` : ''}
+        </label>`).join('')
+      : '<p class="muted">处置步骤里未提取到命令，请先在条目里按行写明 display/show 等命令再转剧本</p>';
+    $('entry-playbook-modal').style.display = 'block';
+  } catch (e) { toast(e.message); }
+}
+async function confirmEntryToPlaybook(btn) {
+  const commands = [...document.querySelectorAll('.ep-candidate:checked')].map(el => el.value);
+  if (!commands.length) { toast('请至少勾选一条命令'); return; }
+  await busy(btn, async () => {
+    const r = await postJson(`/api/kb/entries/${entryPlaybookEntryId}/to-playbook`, {
+      name: $('ep-name').value.trim(), description: $('ep-desc').value.trim(),
+      commands, confirm: true});
+    closeModal('entry-playbook-modal');
+    toast(`剧本「${r.name}」已生成，进故障剧本页可编辑可运行`);
+  }, '生成中…');
 }
 
 /* ===== 告警中心 ===== */
@@ -4836,29 +5733,88 @@ async function refreshAlertBadge() {
   } catch (e) { /* 角标失败静默 */ }
 }
 const ALERT_STATUS_LABEL = {unread: '未读', acked: '已确认', recovered: '已恢复'};
+function alertRowHtml(a, isChild) {
+  const driftBtn = a.ref_type === 'config_drift' && a.ref_id
+    ? `<button class="btn-ghost btn-sm" onclick="toggleDriftDiff(${Number(a.ref_id)},this)">查看 diff</button>` : '';
+  return `<tr style="${a.status === 'unread' ? 'background:#fff7e6' : ''}${isChild ? ';opacity:.85' : ''}">
+    <td>${isChild ? '<span class="muted">└ </span>' : ''}${esc(a.created_at || a.ts || '')}</td>
+    <td>${levelTag(a.level)}</td>
+    <td>${esc(a.category || '')}<div class="muted">${esc(a.source || '')}</div></td>
+    <td>${esc(a.device_name || '—')}</td>
+    <td><b>${esc(a.title || '')}</b>${a.detail ? `<div class="muted">${esc(a.detail)}</div>` : ''}
+      ${a.notify_suppressed && String(a.notify_suppressed).startsWith('converged')
+        ? '<div class="muted">已收敛：同设备 5 分钟内已有同级告警通知，本条未重复推送</div>' : ''}
+      <div data-drift-diff="${a.ref_id || ''}"></div></td>
+    <td>${a.status === 'unread' ? '<span class="tag tag-crit">未读</span>'
+      : a.status === 'recovered' ? '<span class="tag tag-ok">已恢复</span>'
+      : '<span class="tag tag-gray">已确认</span>'}
+      ${a.acked_by ? `<div class="muted">${esc(a.acked_by)} ${esc(a.acked_at || '')}</div>` : ''}
+      ${a.recovered_at ? `<div class="muted">恢复 ${esc(a.recovered_at)}</div>` : ''}</td>
+    <td>${a.status === 'unread'
+      ? `<button class="btn-ghost btn-sm write-only" onclick="ackAlert(${a.id},this)">确认</button>` : ''}
+      ${a.status !== 'recovered'
+        ? `<button class="btn-ghost btn-sm write-only" onclick="recoverAlert(${a.id},this)">标记已处理</button>` : ''}
+      ${driftBtn}</td>
+  </tr>`;
+}
+async function toggleDriftDiff(eventId, btn) {
+  const el = document.querySelector(`[data-drift-diff="${eventId}"]`);
+  if (!el) return;
+  if (el.innerHTML) { el.innerHTML = ''; return; }
+  await busy(btn, async () => {
+    const ev = await api('/api/config-drift/events/' + encodeURIComponent(eventId));
+    const sum = ev.summary || {};
+    const lines = (sum.diff_lines || []).map(ln =>
+      `<div style="color:${ln.startsWith('+') && !ln.startsWith('+++') ? '#389e0d' : ln.startsWith('-') && !ln.startsWith('---') ? '#cf1322' : '#595959'}">${esc(ln)}</div>`).join('');
+    el.innerHTML = `<div style="margin-top:6px;border:1px solid #f0f0f0;padding:8px;font-family:Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all">
+      <div class="muted">漂移事件 #${esc(ev.id)} · ${esc(ev.detected_at || '')} · 新增 ${esc(ev.added_count)} 行 / 删除 ${esc(ev.removed_count)} 行 · 基线备份 #${esc(ev.prev_backup_id || '—')} → 新基线备份 #${esc(ev.new_backup_id || '—')}（敏感行已掩码）</div>
+      ${lines || '<div class="muted">无 diff 明细</div>'}${sum.diff_truncated ? '<div class="muted">diff 过长已截断，完整配置见配置管理备份</div>' : ''}</div>`;
+  }, '加载中…');
+}
+async function recoverAlert(id, btn) {
+  if (!confirm('标记该告警已处理？\n仅关闭告警记录，不发恢复通知；若故障仍在，下次巡检/探活会再次告警。')) return;
+  await busy(btn, async () => {
+    await postJson(`/api/alerts/${id}/recover`, {});
+    toast('告警已标记处理');
+    loadAlerts(); loadDashboard();
+  }, '处理中…');
+}
+function alertTrendsHtml(t) {
+  if (!t || !(t.month && t.month.total)) return '';
+  const cats = (t.month.by_category || []).slice(0, 6);
+  const weekMap = {};
+  (t.week.by_category || []).forEach(e => { weekMap[e.category] = e.total; });
+  const offenders = t.repeat_offenders || [];
+  return `<div style="border:1px solid #f0f0f0;padding:10px 12px">
+    <b>告警趋势</b> <span class="muted">近 7 天 ${t.week.total} 条 · 近 30 天 ${t.month.total} 条（按类别）</span>
+    <div style="margin-top:6px;display:flex;gap:14px;flex-wrap:wrap">
+      ${cats.map(e => `<span>${esc(e.category)} <b>${e.total}</b> <span class="muted">（周 ${weekMap[e.category] || 0}）</span></span>`).join('')}
+    </div>
+    ${offenders.length ? `<div style="margin-top:6px;color:#ad6800">重复高发：${offenders.map(o => esc(o.note)).join('；')}</div>` : ''}
+  </div>`;
+}
 async function loadAlerts() {
   const status = $('alert-status-filter').value;
   const level = $('alert-level-filter').value;
   const qs = new URLSearchParams();
   if (status) qs.set('status', status);
   if (level) qs.set('level', level);
+  qs.set('grouped', '1');
   try {
-    const rows = await api('/api/alerts' + (qs.toString() ? '?' + qs : ''));
-    $('alert-list').innerHTML = rows.length ? `<table>
+    const [groups, trends] = await Promise.all([
+      api('/api/alerts?' + qs),
+      api('/api/alerts/trends').catch(() => null),
+    ]);
+    const trendEl = $('alert-trends');
+    if (trendEl) trendEl.innerHTML = alertTrendsHtml(trends);
+    $('alert-list').innerHTML = groups.length ? `<table>
       <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>设备</th><th>告警</th><th>状态</th><th>操作</th></tr></thead><tbody>
-      ${rows.map(a => `<tr style="${a.status === 'unread' ? 'background:#fff7e6' : ''}">
-        <td>${esc(a.ts || a.created_at || '')}</td>
-        <td>${levelTag(a.level)}</td>
-        <td>${esc(a.category || '')}<div class="muted">${esc(a.source || '')}</div></td>
-        <td>${esc(a.device_name || '—')}</td>
-        <td><b>${esc(a.title || '')}</b>${a.detail ? `<div class="muted">${esc(a.detail)}</div>` : ''}</td>
-        <td>${a.status === 'unread' ? '<span class="tag tag-crit">未读</span>'
-          : a.status === 'recovered' ? '<span class="tag tag-ok">已恢复</span>'
-          : '<span class="tag tag-gray">已确认</span>'}
-          ${a.acked_by ? `<div class="muted">${esc(a.acked_by)} ${esc(a.acked_at || '')}</div>` : ''}</td>
-        <td>${a.status === 'unread'
-          ? `<button class="btn-ghost btn-sm write-only" onclick="ackAlert(${a.id},this)">确认</button>` : ''}</td>
-      </tr>`).join('')}</tbody></table>` : '<p class="muted">暂无符合条件的告警</p>';
+      ${groups.map(g => alertRowHtml(g.main, false)
+        + (g.children.length ? `<tr><td colspan="7" style="padding:2px 8px">
+            <details><summary class="muted" style="cursor:pointer">同设备 5 分钟内另有 ${g.children.length} 条关联事件（已收敛呈现，点击展开）</summary>
+            <table style="margin-top:4px"><tbody>${g.children.map(c => alertRowHtml(c, true)).join('')}</tbody></table>
+            </details></td></tr>` : '')).join('')}</tbody></table>`
+      : '<p class="muted">暂无符合条件的告警</p>';
     refreshAlertBadge();
   } catch (e) { toast(e.message); }
 }
@@ -5080,16 +6036,235 @@ function exportAudit() {
   downloadFile('/api/audit/export' + (qs.toString() ? '?' + qs : ''), '审计日志.csv');
 }
 
-/* ===== 系统设置 ===== */
+/* ===== 系统设置：大模型多通道 ===== */
 let llmSettings = null;
+let llmChannels = [];
+let llmCurrentChannelId = null;
+let editingChannelId = null;   // null=新增通道表单
 let llmModelOptions = [];
 let llmModelProvider = '';
 let ollamaPullJobId = '';
 let ollamaPullTimer = null;
 let ollamaPullPolling = false;
+const LLM_PROVIDER_DEFAULTS = {
+  ollama: {base_url: 'http://localhost:11434', model: 'qwen3:14b', key_required: false},
+  openai: {base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key_required: true},
+  anthropic: {base_url: 'https://api.anthropic.com', model: 'claude-sonnet-4-5', key_required: true},
+  custom: {base_url: '', model: '', key_required: false},
+};
 function currentProvider() {
   const el = document.querySelector('input[name="llm-provider"]:checked');
   return el ? el.value : 'ollama';
+}
+function editingChannel() {
+  return llmChannels.find(c => String(c.id) === String(editingChannelId)) || null;
+}
+function llmHealthTag(channel) {
+  if (channel.last_test_ok === true) {
+    return `<span class="tag tag-ok" title="${esc(channel.last_test_message || '')}">最近测试成功 ${esc(channel.last_test_at || '')}</span>`;
+  }
+  if (channel.last_test_ok === false) {
+    return `<span class="tag tag-crit" title="${esc(channel.last_test_message || '')}">最近测试失败 ${esc(channel.last_test_at || '')}</span>`;
+  }
+  return '<span class="tag tag-warn">未测试</span>';
+}
+function llmChannelOptionLabel(channel) {
+  /* 选项：名称 + 提供方/模型；长名截断，完整信息放 title，不撑破布局 */
+  const name = String(channel.name || '');
+  const short = name.length > 24 ? name.slice(0, 24) + '…' : name;
+  const meta = [channel.provider_label || channel.provider, channel.model]
+    .filter(Boolean).join(' · ');
+  return meta ? `${short}（${meta}）` : short;
+}
+function llmChannelOptionsHtml(includeNew) {
+  const options = llmChannels.map(c =>
+    `<option value="${c.id}" title="${esc(c.name)} · ${esc(c.provider_label || c.provider)} · ${esc(c.model || '未填模型')}">${esc(llmChannelOptionLabel(c))}</option>`);
+  if (includeNew) {
+    options.unshift('<option value="">新增通道（未保存）</option>');
+  }
+  return options.join('');
+}
+function renderLlmChannels() {
+  const currentSel = $('llm-current-channel');
+  const editSel = $('llm-edit-channel');
+  const current = llmChannels.find(c => c.is_current) || llmChannels[0];
+  if (currentSel) {
+    currentSel.innerHTML = llmChannelOptionsHtml(false);
+    if (current) currentSel.value = String(current.id);
+    currentSel.disabled = !isAdmin();
+    currentSel.title = current
+      ? `当前通道：${current.name}（${current.provider_label} · ${current.model || '未填模型'}）`
+      : '';
+  }
+  if (editSel) {
+    editSel.innerHTML = llmChannelOptionsHtml(editingChannelId == null);
+    editSel.value = editingChannelId == null ? '' : String(editingChannelId);
+    editSel.disabled = !isAdmin();
+  }
+  const summary = $('llm-channel-summary');
+  if (summary) {
+    summary.innerHTML = current
+      ? `当前：${esc(current.name)} · ${esc(current.provider_label || current.provider)} · ${esc(current.model || '未填模型')} · ${esc(current.base_url || '未填 BaseURL')}${current.api_key_masked ? ' · Key ' + esc(current.api_key_masked) : ''} ${llmHealthTag(current)}`
+      : '暂无通道，点「新增」创建第一个。';
+  }
+  renderWbLlmChannels();
+}
+function renderWbLlmChannels() {
+  const sel = $('wb-llm-channel'); if (!sel) return;
+  const current = llmChannels.find(c => c.is_current) || llmChannels[0];
+  sel.innerHTML = llmChannelOptionsHtml(false);
+  if (current) sel.value = String(current.id);
+  sel.disabled = !isAdmin();
+  sel.title = (current
+    ? `大模型通道：${current.name}（${current.provider_label} · ${current.model || '未填模型'}）`
+    : '大模型通道')
+    + (isAdmin() ? '。选中即切换，立即对后续对话生效，不打断进行中的请求'
+                 : '。只读账号不可切换，请联系管理员');
+}
+async function loadWbLlmChannels() {
+  try {
+    const data = await api('/api/llm/channels');
+    llmChannels = data.channels || [];
+    llmCurrentChannelId = data.current_channel_id;
+    renderLlmChannels();
+  } catch (e) { /* 通道加载失败不打扰工作台，发送对话时会如实报错 */ }
+}
+async function switchWbLlmChannel(sel) {
+  const channelId = sel ? sel.value : '';
+  if (!channelId || String(channelId) === String(llmCurrentChannelId)) return;
+  try {
+    await activateLlmChannel(channelId);
+  } catch (e) {
+    toast('切换通道失败：' + e.message);
+    await loadWbLlmChannels();   // 失败把可选框拨回当前通道
+  }
+}
+async function loadLlmChannels() {
+  const data = await api('/api/llm/channels');
+  llmChannels = data.channels || [];
+  llmCurrentChannelId = data.current_channel_id;
+  renderLlmChannels();
+  return data;
+}
+function fillChannelForm(channel) {
+  editingChannelId = channel ? channel.id : null;
+  const provider = channel ? channel.provider : 'ollama';
+  document.querySelectorAll('input[name="llm-provider"]').forEach(el => {
+    el.checked = el.value === provider;
+  });
+  $('set-llm_name').value = channel ? channel.name : '';
+  $('set-llm_base_url').value = channel ? (channel.base_url || '')
+    : LLM_PROVIDER_DEFAULTS[provider].base_url;
+  $('set-llm_model').value = channel ? (channel.model || '')
+    : LLM_PROVIDER_DEFAULTS[provider].model;
+  $('set-llm_api_key').value = '';
+  if ($('set-llm_clear_key')) $('set-llm_clear_key').checked = false;
+  $('set-llm_temperature').value = channel ? channel.temperature : 0.2;
+  $('set-llm_timeout').value = channel ? channel.timeout_sec : 300;
+  updateLlmKeyHint(provider, channel);
+  $('btn-llm-models').textContent = provider === 'ollama'
+    ? '获取本地模型列表' : '获取模型列表';
+  $('ollama-pull-panel').classList.toggle('show', provider === 'ollama');
+  if (provider === 'ollama') {
+    $('ollama-pull-model').value = $('set-llm_model').value || 'qwen3:14b';
+  }
+  resetLlmModelPicker(provider);
+  $('llm-test-result').textContent = '';
+  renderLlmChannels();
+}
+function updateLlmKeyHint(provider, channel) {
+  const cfg = channel || (llmSettings && llmSettings.providers
+    ? llmSettings.providers[provider] : null) || {};
+  const keySet = !!cfg.api_key_set;
+  const keyRequired = cfg.key_required != null ? cfg.key_required
+    : LLM_PROVIDER_DEFAULTS[provider].key_required;
+  $('set-llm_api_key').placeholder = keySet
+    ? `已保存 ${cfg.api_key_masked || ''}，留空不修改`
+    : (provider === 'ollama' ? 'Ollama 无需 API Key'
+      : provider === 'custom' ? '云端通常需要；本机兼容服务可留空' : '请输入 API Key');
+  $('llm-key-hint').textContent = keySet
+    ? `当前已保存 API Key：${cfg.api_key_masked || '（掩码仅管理员可见）'}（加密存储）`
+    : (keyRequired ? '当前未保存 API Key' : '当前未保存 API Key（该提供方可留空）');
+}
+function editLlmChannel(channelId) {
+  if (channelId === '' || channelId == null) { newLlmChannel(); return; }
+  const channel = llmChannels.find(c => String(c.id) === String(channelId));
+  if (channel) fillChannelForm(channel);
+}
+function newLlmChannel() {
+  fillChannelForm(null);
+  $('set-llm_name').focus();
+}
+async function saveLlmChannel(btn) {
+  const body = {
+    name: $('set-llm_name').value.trim(),
+    provider: currentProvider(),
+    base_url: $('set-llm_base_url').value.trim(),
+    model: $('set-llm_model').value.trim(),
+    api_key: $('set-llm_api_key').value,
+    clear_api_key: !!($('set-llm_clear_key') && $('set-llm_clear_key').checked),
+    temperature: parseFloat($('set-llm_temperature').value),
+    timeout_sec: parseFloat($('set-llm_timeout').value),
+  };
+  if (!body.name) { toast('请填写通道名称，如「本地 Ollama」「云端备用」'); return; }
+  await busy(btn, async () => {
+    const r = editingChannelId
+      ? await putJson('/api/llm/channels/' + editingChannelId, body)
+      : await postJson('/api/llm/channels', body);
+    toast(r.message || '通道已保存');
+    await loadLlmChannels();
+    if (r.channel) fillChannelForm(
+      llmChannels.find(c => c.id === r.channel.id) || r.channel);
+    loadDashboard();
+  }, '保存中…');
+}
+async function activateLlmChannel(channelId, btn) {
+  if (!channelId) return null;
+  const run = async () => {
+    try {
+      const r = await postJson('/api/llm/channels/' + channelId + '/activate', {});
+      toast(r.message || '已切换通道');
+      await loadLlmChannels();
+      checkWbLlm();
+      loadDashboard();
+      return r;
+    } catch (e) {
+      await loadLlmChannels().catch(() => {});  // 可选框拨回当前通道
+      throw e;
+    }
+  };
+  if (btn) return busy(btn, run, '切换中…');
+  return run();
+}
+async function duplicateLlmChannel(channelId, btn) {
+  if (!channelId) { toast('先在「编辑通道」可选框选择要复制的通道'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/llm/channels/' + channelId + '/duplicate', {});
+    toast(r.message || '已复制通道');
+    await loadLlmChannels();
+    if (r.channel) editLlmChannel(r.channel.id);
+  }, '复制中…');
+}
+async function deleteLlmChannel(channelId, btn) {
+  const channel = llmChannels.find(c => String(c.id) === String(channelId));
+  if (!channel) { toast('先在「编辑通道」可选框选择要删除的通道'); return; }
+  if (llmChannels.length <= 1) {
+    toast('至少保留一个大模型通道，不能删除最后一个。如需更换配置，请直接编辑该通道，或先新增通道再删除它。');
+    return;
+  }
+  const warn = channel.is_current
+    ? `「${channel.name}」是当前通道，删除后将自动切换到剩余的第一个通道，后续对话走新通道。确定删除？`
+    : `确定删除通道「${channel.name}」？其保存的 API Key 将一并删除。`;
+  if (!confirm(warn)) return;
+  await busy(btn, async () => {
+    const r = await api('/api/llm/channels/' + channelId, {method: 'DELETE'});
+    toast(r.message || '通道已删除');
+    await loadLlmChannels();
+    const current = llmChannels.find(c => c.is_current) || llmChannels[0];
+    if (current) fillChannelForm(current);
+    checkWbLlm();
+    loadDashboard();
+  }, '删除中…');
 }
 function stashProviderFields() {
   if (!llmSettings) return;
@@ -5100,23 +6275,53 @@ function stashProviderFields() {
   }
 }
 function onProviderChange() {
-  stashProviderFields();
-  fillProviderFields(currentProvider());
+  const provider = currentProvider();
+  const defaults = LLM_PROVIDER_DEFAULTS[provider] || {};
+  const baseEl = $('set-llm_base_url');
+  const modelEl = $('set-llm_model');
+  // BaseURL/模型还是旧提供方默认值（或为空）时换成新提供方默认值，
+  // 用户手填的值不覆盖。
+  const knownBases = Object.values(LLM_PROVIDER_DEFAULTS).map(d => d.base_url);
+  const knownModels = Object.values(LLM_PROVIDER_DEFAULTS).map(d => d.model);
+  if (!baseEl.value.trim() || knownBases.includes(baseEl.value.trim())) {
+    baseEl.value = defaults.base_url || '';
+  }
+  if (!modelEl.value.trim() || knownModels.includes(modelEl.value.trim())) {
+    modelEl.value = defaults.model || '';
+  }
+  $('set-llm_api_key').value = '';
+  updateLlmKeyHint(provider, editingChannel()
+    && editingChannel().provider === provider ? editingChannel() : null);
+  $('btn-llm-models').textContent = provider === 'ollama'
+    ? '获取本地模型列表' : '获取模型列表';
+  $('ollama-pull-panel').classList.toggle('show', provider === 'ollama');
+  if (provider === 'ollama' && !$('ollama-pull-model').value) {
+    $('ollama-pull-model').value = modelEl.value || 'qwen3:14b';
+  }
+  resetLlmModelPicker(provider);
+  $('llm-test-result').textContent = '';
 }
 function fillProviderFields(provider) {
+  /* 兼容旧调用：有通道数据时按通道表单填充，否则按旧 providers 形状。 */
+  if (llmChannels.length) {
+    const channel = editingChannel()
+      || llmChannels.find(c => c.is_current) || llmChannels[0];
+    fillChannelForm(channel);
+    if (provider && provider !== channel.provider) {
+      document.querySelectorAll('input[name="llm-provider"]').forEach(el => {
+        el.checked = el.value === provider;
+      });
+      onProviderChange();
+    }
+    return;
+  }
   if (!llmSettings || !llmSettings.providers) return;
   llmSettings._editing = provider;
   const cfg = llmSettings.providers[provider] || {};
   $('set-llm_base_url').value = cfg.base_url || '';
   $('set-llm_model').value = cfg.model || '';
   $('set-llm_api_key').value = '';
-  $('set-llm_api_key').placeholder = cfg.api_key_set
-    ? `已保存 ${cfg.api_key_masked || ''}，留空不修改`
-    : (provider === 'ollama' ? 'Ollama 无需 API Key'
-      : provider === 'custom' ? '云端通常需要；本机兼容服务可留空' : '请输入 API Key');
-  $('llm-key-hint').textContent = cfg.api_key_set
-    ? `当前已保存 API Key：${cfg.api_key_masked || ''}（加密存储）`
-    : (cfg.key_required ? '当前未保存 API Key' : '当前未保存 API Key（该提供方可留空）');
+  updateLlmKeyHint(provider, cfg);
   $('btn-llm-models').textContent = provider === 'ollama'
     ? '获取本地模型列表' : '获取模型列表';
   $('ollama-pull-panel').classList.toggle('show', provider === 'ollama');
@@ -5182,13 +6387,16 @@ async function fetchProviderModels(btn, options = {}) {
   const provider = currentProvider();
   const oldText = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
-  setLlmModelStatus('正在用当前 BaseURL 与 API Key 获取模型列表…', 'muted');
+  setLlmModelStatus('正在用本通道的 BaseURL 与 API Key 获取模型列表…', 'muted');
   try {
-    const r = await postJson('/api/llm/models', {
+    const modelsBody = {
       provider,
       base_url: $('set-llm_base_url').value.trim(),
       api_key: $('set-llm_api_key').value,
-    });
+    };
+    const r = editingChannelId
+      ? await postJson('/api/llm/channels/' + editingChannelId + '/models', modelsBody)
+      : await postJson('/api/llm/models', modelsBody);
     if (currentProvider() !== provider) return r; // 已切换提供方，旧结果不覆盖当前表单
     if (!r.ok) {
       llmModelOptions = [];
@@ -5298,10 +6506,10 @@ async function startOllamaPull(btn) {
   }
   if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
   try {
-    const r = await postJson('/api/llm/ollama/pull', {
-      base_url: $('set-llm_base_url').value.trim(),
-      model,
-    });
+    const pullBody = {base_url: $('set-llm_base_url').value.trim(), model};
+    const r = editingChannelId
+      ? await postJson('/api/llm/channels/' + editingChannelId + '/ollama/pull', pullBody)
+      : await postJson('/api/llm/ollama/pull', pullBody);
     ollamaPullJobId = (r.job || {}).id || '';
     renderOllamaPull(r.job);
     stopOllamaPullPolling();
@@ -5343,15 +6551,21 @@ async function testLLM() {
   const el = $('llm-test-result');
   el.textContent = '测试中（发送最小请求）…';
   try {
-    const r = await postJson('/api/llm/test', {
+    const testBody = {
       provider: currentProvider(),
       base_url: $('set-llm_base_url').value,
       model: $('set-llm_model').value,
       api_key: $('set-llm_api_key').value,
-    });
+      temperature: parseFloat($('set-llm_temperature').value),
+      timeout_sec: parseFloat($('set-llm_timeout').value),
+    };
+    const r = editingChannelId
+      ? await postJson('/api/llm/channels/' + editingChannelId + '/test', testBody)
+      : await postJson('/api/llm/test', testBody);
     el.innerHTML = r.ok
       ? `<span class="tag tag-ok">成功</span> ${esc(r.message || '')}`
       : `<span class="tag tag-crit">失败</span> ${esc(r.message || '')}`;
+    if (editingChannelId) loadLlmChannels().catch(() => {});  // 刷新健康标识
   } catch (e) {
     el.innerHTML = `<span class="tag tag-crit">失败</span> ${esc(e.message)}`;
   }
@@ -5363,10 +6577,11 @@ async function loadSettings() {
     THRESHOLD_KEYS.forEach(k => { if ($('set-' + k)) $('set-' + k).value = th[k] ?? ''; });
     llmSettings = s.llm || null;
     if (llmSettings) {
-      document.querySelectorAll('input[name="llm-provider"]').forEach(el => {
-        el.checked = el.value === llmSettings.provider;
-      });
-      fillProviderFields(llmSettings.provider || 'ollama');
+      llmChannels = llmSettings.channels || [];
+      llmCurrentChannelId = llmSettings.current_channel_id;
+      const current = llmChannels.find(c => c.is_current) || llmChannels[0];
+      if (current) fillChannelForm(current);
+      else fillProviderFields(llmSettings.provider || 'ollama');
       resumeOllamaPull();
     }
     const alerts = s.alerts || {};
@@ -5396,6 +6611,13 @@ async function loadSettings() {
     $('set-approval-expire').value = sys.approval_expire_minutes ?? 30;
     $('set-log-retention-days').value = sys.log_retention_days ?? 90;
     $('set-log-max-rows').value = sys.log_max_rows ?? 50000;
+    $('set-snmp-timeout').value = sys.snmp_timeout_sec ?? 2;
+    $('set-snmp-retries').value = sys.snmp_retries ?? 1;
+    $('set-snmp-total-timeout').value = sys.snmp_total_timeout_sec ?? 15;
+    $('set-topology-refresh').value = sys.topology_refresh_min ?? 30;
+    $('set-snapshot-time').value = sys.snapshot_daily_time || '03:30';
+    $('set-snapshot-keep').value = sys.snapshot_keep_daily ?? 7;
+    $('set-snapshot-enabled').checked = sys.snapshot_enabled !== false;
     if (!isAdmin()) {
       document.querySelectorAll('#view-settings input, #view-settings select, #view-settings textarea')
         .forEach(el => { el.disabled = true; });
@@ -5403,6 +6625,8 @@ async function loadSettings() {
   } catch (e) { toast('设置加载失败：' + e.message); }
   if (isAdmin()) loadUsers();
   renderSettingsSchedules();
+  loadHealthPanel(true);
+  loadSnapshots(true);
 }
 async function saveSettings(btn) {
   const thresholds = {};
@@ -5438,14 +6662,18 @@ async function saveSettings(btn) {
     approval_expire_minutes: parseInt($('set-approval-expire').value) || 30,
     log_retention_days: parseInt($('set-log-retention-days').value) || 90,
     log_max_rows: parseInt($('set-log-max-rows').value) || 50000,
+    snmp_timeout_sec: parseFloat($('set-snmp-timeout').value) || 2,
+    snmp_retries: parseInt($('set-snmp-retries').value) || 0,
+    snmp_total_timeout_sec: parseFloat($('set-snmp-total-timeout').value) || 15,
+    topology_refresh_min: parseInt($('set-topology-refresh').value) || 0,
+    snapshot_daily_time: $('set-snapshot-time').value || '03:30',
+    snapshot_keep_daily: parseInt($('set-snapshot-keep').value) || 7,
+    snapshot_enabled: $('set-snapshot-enabled').checked ? 1 : 0,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
   const body = {
     ...thresholds,
     thresholds,
-    llm_provider: currentProvider(),
-    llm_base_url: $('set-llm_base_url').value.trim(),
-    llm_model: $('set-llm_model').value.trim(),
     alerts, system,
     alert_notify_enabled: alerts.notify_enabled,
     alert_notify_min_level: alerts.min_level,
@@ -5467,9 +6695,14 @@ async function saveSettings(btn) {
     approval_expire_minutes: system.approval_expire_minutes,
     log_retention_days: system.log_retention_days,
     log_max_rows: system.log_max_rows,
+    snmp_timeout_sec: system.snmp_timeout_sec,
+    snmp_retries: system.snmp_retries,
+    snmp_total_timeout_sec: system.snmp_total_timeout_sec,
+    topology_refresh_min: system.topology_refresh_min,
+    snapshot_daily_time: system.snapshot_daily_time,
+    snapshot_keep_daily: system.snapshot_keep_daily,
+    snapshot_enabled: system.snapshot_enabled,
   };
-  const llmKey = $('set-llm_api_key').value;
-  if (llmKey) body.llm_api_key = llmKey;
   if (alerts.smtp.password) body.alert_smtp_password = alerts.smtp.password;
   await busy(btn, async () => {
     await putJson('/api/settings', body);
@@ -5536,6 +6769,85 @@ async function deleteUser(id, username) {
     await api('/api/users/' + id, {method: 'DELETE'});
     toast('用户已删除'); loadUsers();
   } catch (e) { toast(e.message); }
+}
+/* 健康自检面板（5.2） */
+async function loadHealthPanel(btn) {
+  const el = $('health-panel');
+  if (!el) return;
+  const run = async () => {
+    // 503 时仍要展示分项（error 项），故不用 api() 的抛错路径
+    const resp = await fetch('/api/health');
+    const r = await resp.json().catch(() => ({}));
+    if (!r.checks) { el.innerHTML = '<p class="muted">自检加载失败</p>'; return; }
+    const tag = st => st === 'ok' ? '<span class="tag tag-ok">正常</span>'
+      : st === 'warn' ? '<span class="tag tag-pending">注意</span>'
+      : '<span class="tag tag-crit">异常</span>';
+    el.innerHTML = `<p class="muted">总体 ${tag(r.status)} · v${esc(r.version || '')} · ${esc(r.checked_at || '')}（本机本地时间）</p>`
+      + '<table><thead><tr><th>项目</th><th>状态</th><th>说明</th><th>处置指引</th></tr></thead><tbody>'
+      + r.checks.map(c => `<tr><td>${esc(c.label)}</td><td>${tag(c.status)}</td>`
+          + `<td>${esc(c.detail || '')}</td><td class="muted">${esc(c.advice || '—')}</td></tr>`).join('')
+      + '</tbody></table>';
+  };
+  if (btn && btn !== true) await busy(btn, run, '自检中…');
+  else { try { await run(); } catch (e) { el.innerHTML = '<p class="muted">自检加载失败：' + esc(e.message) + '</p>'; } }
+}
+/* 数据快照（5.1） */
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+async function loadSnapshots(btn) {
+  const el = $('snapshot-list');
+  if (!el) return;
+  const run = async () => {
+    const r = await api('/api/system/snapshots');
+    const summary = $('snapshot-summary');
+    if (summary) {
+      summary.textContent = `每日自动快照 ${r.enabled ? '已启用' : '已关闭'}（${r.daily_time} 本机本地时间，保留 ${r.keep_daily} 份；手动/恢复前/升级前另保留）。`
+        + (r.last_at ? `最近快照 ${r.last_at}。` : '尚无快照。')
+        + (r.last_error ? `最近失败：${r.last_error}` : '')
+        + '恢复为高危操作：需输入「确认恢复」，恢复前自动再快照，恢复后重新登录。';
+    }
+    el.innerHTML = (r.items || []).length
+      ? '<table><thead><tr><th>快照</th><th>时间</th><th>类型</th><th>版本</th><th>数据库</th><th>configs</th><th>操作</th></tr></thead><tbody>'
+        + r.items.map(m => `<tr><td><code>${esc(m.id)}</code></td><td>${esc(m.created_at || '')}</td>`
+            + `<td>${esc(m.reason_label || m.reason || '')}</td><td>v${esc(m.version || '')}</td>`
+            + `<td>${fmtBytes(m.db_size)}</td><td>${esc(m.configs_files ?? 0)} 个文件 · ${fmtBytes(m.configs_size)}</td>`
+            + `<td><span class="row"><button class="btn-ghost btn-xs" onclick="downloadSnapshot('${esc(m.id)}',this)">下载</button>`
+            + `<button class="btn-danger btn-xs" onclick="restoreSnapshot('${esc(m.id)}',this)">恢复</button></span></td></tr>`).join('')
+        + '</tbody></table>'
+      : '<p class="muted">暂无快照，点「立即快照」先留一份。</p>';
+  };
+  if (btn && btn !== true) await busy(btn, run, '刷新中…');
+  else { try { await run(); } catch (e) { el.innerHTML = '<p class="muted">快照列表加载失败：' + esc(e.message) + '</p>'; } }
+}
+async function createSnapshotNow(btn) {
+  await busy(btn, async () => {
+    const r = await postJson('/api/system/snapshots', {});
+    toast(`快照完成：${r.id}`);
+    await loadSnapshots(true); loadHealthPanel(true);
+  }, '快照中…');
+}
+async function downloadSnapshot(id, btn) {
+  btn.disabled = true;
+  await downloadFile(`/api/system/snapshots/${encodeURIComponent(id)}/download`,
+    `netops-snapshot-${id}.zip`);
+  btn.disabled = false;
+}
+async function restoreSnapshot(id, btn) {
+  const confirmText = prompt(
+    `恢复快照 ${id} 将覆盖当前数据库与 configs（恢复前会自动再快照当前数据，可回退）。\n`
+    + '恢复后需重新登录（账号密码以快照时为准）。\n请输入「确认恢复」四个字继续：', '');
+  if (confirmText === null) return;
+  if (confirmText.trim() !== '确认恢复') { toast('未输入「确认恢复」，已取消'); return; }
+  await busy(btn, async () => {
+    const r = await postJson(`/api/system/snapshots/${encodeURIComponent(id)}/restore`,
+      {confirm_text: confirmText.trim()});
+    toast(r.message || '恢复完成，请重新登录');
+    setTimeout(() => location.reload(), 1200);
+  }, '恢复中…');
 }
 /* 数据备份与恢复 */
 async function backupSystem(btn) {
