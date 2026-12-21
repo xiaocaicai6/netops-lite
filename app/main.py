@@ -1363,9 +1363,16 @@ def report_export(report_id: int, request: Request, format: str = "md"):
 
 # ------------------------------------------------------------------ 对话助手与 LLM
 
+class ChatImageBody(BaseModel):
+    media_type: str = ""
+    data: str = ""          # base64（可带 data URL 前缀），服务端校验格式/大小/魔数
+    name: str = ""
+
+
 class ChatBody(BaseModel):
     message: str
     history: list[dict] = []
+    images: list[ChatImageBody] = []   # 截图粘贴，最多 4 张 png/jpg/webp
 
 
 @app.post("/api/chat")
@@ -1373,7 +1380,11 @@ def chat(body: ChatBody, request: Request):
     sess = current_session(request)
     ctx = {"username": sess["username"], "fernet_key": sess.get("fernet_key"),
            "role": sess.get("role")}
-    return agent.run_agent(ctx, body.history, body.message)
+    try:
+        return agent.run_agent(ctx, body.history, body.message,
+                               images=[i.model_dump() for i in body.images])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 # ------------------------------------------------------------------ 命令审批与工作台

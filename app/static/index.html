@@ -169,13 +169,74 @@
   .wb-topbar select { width: 320px; max-width: 100%; }
   .wb-status-summary { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; font-size: 13.5px; }
   .wb-status-summary b { font-size: 15px; }
-  .wb-grid { display: grid; grid-template-columns: minmax(360px, 5fr) minmax(420px, 7fr);
-    gap: 16px; align-items: start; }
-  .wb-right { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  /* 工作台占满窗口高度：对话区随窗口自适应，不再固定 vh 留空白/截断 */
+  #view-workbench.active { display: flex; flex-direction: column;
+    height: calc(100vh - 44px); min-height: 560px; }
+  #view-workbench > h2, #view-workbench > .card, #view-workbench > .wb-tabs { flex: none; }
+  .wb-grid { display: grid; flex: 1; min-height: 0; gap: 0 4px; align-items: stretch;
+    grid-template-columns: minmax(320px, var(--wb-chat-pct, 42%)) 10px minmax(380px, 1fr); }
+  .wb-right { display: grid; min-width: 0; min-height: 0; gap: 4px 0;
+    grid-template-rows: minmax(240px, var(--wb-term-pct, 58%)) 10px minmax(150px, 1fr); }
   .wb-right .card, .wb-pane-chat.card { margin-bottom: 0; }
+  .wb-pane-chat, .wb-pane-term { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .wb-pane-status { min-height: 0; min-width: 0; overflow-y: auto; }
+  /* 拖拽分隔条：对话↔终端/状态（竖）、终端↔审批（横），双击恢复均衡 */
+  .wb-divider { position: relative; border-radius: 5px; touch-action: none; }
+  .wb-divider::after { content: ''; position: absolute; background: #d9dee6;
+    border-radius: 3px; transition: background .15s; }
+  .wb-divider-v { cursor: col-resize; }
+  .wb-divider-v::after { top: 8px; bottom: 8px; left: 50%; width: 4px; transform: translateX(-50%); }
+  .wb-divider-h { cursor: row-resize; }
+  .wb-divider-h::after { left: 8px; right: 8px; top: 50%; height: 4px; transform: translateY(-50%); }
+  .wb-divider:hover::after, .wb-divider:focus-visible::after,
+  body.wb-dragging .wb-divider::after { background: #1668dc; }
+  .wb-divider:focus { outline: none; }
+  body.wb-dragging { user-select: none; cursor: col-resize; }
+  body.wb-dragging-h { cursor: row-resize; }
+  .wb-layout-modes { display: inline-flex; border: 1px solid #d9d9d9;
+    border-radius: 6px; overflow: hidden; }
+  .wb-layout-modes button { background: #fff; border-radius: 0; padding: 3px 10px;
+    font-size: 12.5px; color: #555; }
+  .wb-layout-modes button + button { border-left: 1px solid #e8e8e8; }
+  .wb-layout-modes button.active { background: #1668dc; color: #fff; }
   .wb-tabs { display: none; }
-  .wb-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  #view-workbench #chat-box { height: 54vh; min-height: 320px; }
+  .wb-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; flex: none; }
+  .chat-box-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
+  #view-workbench #chat-box { flex: 1; min-height: 0; height: auto; overflow-y: auto; }
+  #chat-scroll-bottom { position: absolute; right: 14px; bottom: 12px; z-index: 5;
+    display: none; box-shadow: 0 2px 8px rgba(0,0,0,.18); }
+  #chat-scroll-bottom.show { display: block; }
+  /* 输入框可扩展：自动增高（上限 9 行后内部滚动）+ 右下角手动拉伸 */
+  .chat-input-row { display: flex; gap: 8px; margin-top: 10px; align-items: flex-end; flex: none; }
+  #chat-input { flex: 1; resize: vertical; min-height: 38px; max-height: 45vh;
+    line-height: 1.5; overflow-y: hidden; }
+  .chat-input-meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    margin-top: 5px; font-size: 12px; color: #999; flex: none; }
+  #chat-input-seq-hint, #chat-expand-seq-hint { color: #ad6800; display: none; }
+  #chat-expand-text { height: 56vh; font-family: Consolas, monospace;
+    line-height: 1.6; resize: vertical; }
+  /* 多格式粘贴：附件芯片 / 粘贴提示 / 拖放高亮 */
+  #chat-attachments { display: none; flex-wrap: wrap; gap: 8px; margin-top: 10px; flex: none; }
+  #chat-attachments.show { display: flex; }
+  .chat-chip { display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
+    border: 1px solid #d9e2f0; background: #f6f9ff; border-radius: 8px;
+    padding: 5px 8px; font-size: 12.5px; color: #33507a; }
+  .chat-chip img { width: 44px; height: 32px; object-fit: cover; border-radius: 4px;
+    border: 1px solid #d9d9d9; }
+  .chat-chip .chip-name { max-width: 260px; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .chat-chip button { padding: 1px 7px; font-size: 12px; }
+  .chat-chip details { max-width: 520px; }
+  .chat-chip details summary { cursor: pointer; }
+  .chat-chip pre { max-height: 180px; overflow: auto; margin-top: 6px; font-size: 12px; }
+  #chat-paste-notice { display: none; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 8px; padding: 6px 10px; border-radius: 7px; font-size: 12.5px;
+    background: #f0f5ff; border: 1px solid #adc6ff; color: #274a7c; flex: none; }
+  #chat-paste-notice.show { display: flex; }
+  .wb-pane-chat.chat-drop-active { outline: 2px dashed #1668dc; outline-offset: -6px;
+    background: #f6f9ff; }
+  .bubble .chat-thumb { max-width: 220px; max-height: 160px; border-radius: 8px;
+    display: block; margin-top: 6px; }
   .msg.assistant { flex-direction: column; align-items: flex-start; }
   /* 工具活动退到次级：紧凑行/合并行，不再逐条大卡片堆叠 */
   .activity-stream { width: 100%; max-width: 96%; margin: 4px 0 2px; }
@@ -253,8 +314,8 @@
   .term-box { background: #0c0c0c; color: #d6deeb; border-radius: 8px; padding: 12px 14px;
     overflow-y: auto; font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
     font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; outline: none; }
-  #wb-transcript { height: 340px; }
-  #wb-console-term { height: 340px; cursor: text; }
+  #wb-transcript { flex: 1; min-height: 120px; }
+  #wb-console-term { flex: 1; min-height: 120px; cursor: text; }
   #wb-console-term:focus { box-shadow: 0 0 0 2px #1668dc inset; }
   #wb-console-term .term-cursor { display: inline-block; width: 8px; height: 15px; background: #d6deeb;
     vertical-align: text-bottom; animation: term-blink 1.1s steps(1) infinite; }
@@ -266,7 +327,8 @@
     .wb-tab { padding: 8px 16px; cursor: pointer; font-size: 14px; color: #555;
       border-bottom: 2px solid transparent; margin-bottom: -2px; }
     .wb-tab.active { color: #1668dc; border-bottom-color: #1668dc; font-weight: 600; }
-    .wb-grid { grid-template-columns: 1fr; }
+    .wb-grid { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); }
+    .wb-divider { display: none; }
     .wb-right { display: contents; }
     .wb-grid[data-wb-tab="chat"] .wb-pane-term,
     .wb-grid[data-wb-tab="chat"] .wb-pane-status,
@@ -278,6 +340,7 @@
   @media (max-width: 760px) {
     .sidebar { width: 150px; }
     .main { padding: 14px; }
+    #view-workbench.active { height: calc(100vh - 28px); }
     .wb-topbar select { width: 100%; }
   }
 </style>
@@ -709,8 +772,15 @@
 
         <div class="wb-grid" id="wb-grid" data-wb-tab="chat">
           <!-- 左：对话区（原对话助手，id 保留 view-chat） -->
-          <div class="card wb-pane-chat" id="view-chat">
+          <div class="card wb-pane-chat" id="view-chat"
+               ondragover="onChatDragOver(event)" ondragleave="onChatDragLeave(event)"
+               ondrop="onChatDrop(event)">
             <div class="row"><h3 style="margin:0;flex:1">Agent 对话</h3>
+              <span class="wb-layout-modes" role="group" aria-label="工作台布局模式" title="切换对话与终端占比；也可拖拽中间分隔条自定义，双击分隔条恢复均衡">
+                <button type="button" data-wb-layout-mode="balanced" onclick="applyWbLayoutMode('balanced')">均衡</button>
+                <button type="button" data-wb-layout-mode="chat" onclick="applyWbLayoutMode('chat')">对话优先</button>
+                <button type="button" data-wb-layout-mode="terminal" onclick="applyWbLayoutMode('terminal')">终端优先</button>
+              </span>
               <button class="btn-ghost btn-sm" onclick="clearChat()">清空对话</button></div>
             <div id="wb-llm-hint" style="display:none;margin:10px 0"></div>
             <div class="wb-quick">
@@ -718,16 +788,41 @@
               <button class="btn-ghost btn-sm" onclick="quickChat('最近一次巡检有哪些异常？哪台最严重？')">最近巡检异常</button>
               <button class="btn-ghost btn-sm" onclick="quickChat('当前网络拓扑是什么样的？')">看拓扑</button>
             </div>
-            <div id="chat-box"></div>
-            <div class="row" style="margin-top:10px">
-              <input id="chat-input" placeholder="例如：核心交换机健康吗？/ 给当前设备新建 vlan 100（变更会走审批）" style="flex:1"
-                     onkeydown="if(event.key==='Enter')sendChat()">
+            <div class="chat-box-wrap">
+              <div id="chat-box" onscroll="onChatBoxScroll()"></div>
+              <button class="btn btn-sm" id="chat-scroll-bottom" onclick="scrollChatToBottom(true)">↓ 回到底部</button>
+            </div>
+            <div id="chat-attachments"></div>
+            <div id="chat-paste-notice"></div>
+            <div class="chat-input-row">
+              <textarea id="chat-input" rows="1"
+                     placeholder="例如：核心交换机健康吗？/ 给当前设备新建 vlan 100（变更会走审批）。可粘贴富文本/表格/JSON/配置/日志/截图，或拖入文本文件"
+                     onkeydown="onChatInputKeydown(event)" oninput="onChatInputChanged()"
+                     onpointerup="onChatInputPointerUp()" onpaste="onChatPaste(event)"></textarea>
+              <button class="btn-ghost" onclick="openChatExpand()" title="展开大编辑框，适合粘贴整段配置/多行命令序列">展开编辑</button>
               <button class="btn" onclick="sendChat()" id="btn-chat">发送</button>
+            </div>
+            <div class="chat-input-meta">
+              <span id="chat-input-count">0 字 · 1 行</span>
+              <span id="chat-input-seq-hint">多行内容将整段发送；若是命令序列，变更仍按完整序列走审批、不会直接执行。</span>
+              <span style="flex:1"></span>
+              <span class="wb-layout-modes" role="group" aria-label="粘贴模式"
+                    title="智能格式：富文本/表格/JSON/配置粘贴自动识别转换；纯文本：原样粘贴不转换（截图与文件仍作附件）">
+                <button type="button" data-chat-paste-mode="smart" onclick="setChatPasteMode('smart')">智能格式</button>
+                <button type="button" data-chat-paste-mode="plain" onclick="setChatPasteMode('plain')">纯文本</button>
+              </span>
+              <span>Enter 发送 · Shift+Enter 换行 · 右下角可拖拽拉高</span>
             </div>
             <p class="muted" style="margin-top:8px">提问会自动带上当前设备上下文。Agent 只读命令直接执行并在右侧终端留痕；变更命令只能提交审批（可在对话行内或右侧队列批准）；危险命令被服务端拦截。回答引用知识库时会标注来源。</p>
           </div>
 
-          <div class="wb-right">
+          <div class="wb-divider wb-divider-v" id="wb-divider-v" role="separator" aria-orientation="vertical"
+               aria-label="调整对话与终端宽度" tabindex="0"
+               title="拖拽调整对话/终端宽度（方向键微调），双击恢复均衡布局"
+               onpointerdown="startWbDividerDrag(event, 'v')" ondblclick="resetWbLayout()"
+               onkeydown="onWbDividerKeydown(event, 'v')"></div>
+
+          <div class="wb-right" id="wb-right">
             <!-- 右上：终端区 -->
             <div class="card wb-pane-term">
               <div class="row"><h3 style="margin:0;flex:1" id="wb-term-title">终端</h3>
@@ -764,6 +859,12 @@
               </div>
               <p class="muted" style="margin-top:8px" id="wb-term-hint">手动命令经服务端分级：display/show 管道过滤等只读直接执行；变更按完整序列生成审批单、批准后逐行执行；裸 ip address 请填目标接口或写完整序列，缺上下文会事前拦截不建单；reload/format 等危险命令直接拦截。</p>
             </div>
+
+            <div class="wb-divider wb-divider-h" id="wb-divider-h" role="separator" aria-orientation="horizontal"
+                 aria-label="调整终端与审批区高度" tabindex="0"
+                 title="拖拽调整终端/审批区高度（方向键微调），双击恢复均衡布局"
+                 onpointerdown="startWbDividerDrag(event, 'h')" ondblclick="resetWbLayout()"
+                 onkeydown="onWbDividerKeydown(event, 'h')"></div>
 
             <!-- 右下：状态与审批区 -->
             <div class="card wb-pane-status" id="wb-approval-panel">
@@ -1227,6 +1328,23 @@
   </div>
 </div>
 
+
+<div class="modal-mask" id="chat-expand-modal">
+  <div class="modal wide">
+    <h3>展开编辑</h3>
+    <p class="muted" style="margin:8px 0">适合粘贴整段配置或多行命令序列。Enter 换行，Ctrl+Enter 直接发送，Esc 关闭并回填到输入框（不丢内容）。</p>
+    <textarea id="chat-expand-text" placeholder="在此粘贴或编辑多行内容…"
+              oninput="updateChatExpandMeta()" onkeydown="onChatExpandKeydown(event)"></textarea>
+    <div class="chat-input-meta">
+      <span id="chat-expand-count">0 字 · 1 行</span>
+      <span id="chat-expand-seq-hint">多行内容将整段发送；若是命令序列，变更仍按完整序列走审批、不会直接执行。</span>
+    </div>
+    <div class="row" style="margin-top:14px; justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeChatExpand()">关闭并回填（Esc）</button>
+      <button class="btn" onclick="sendChatFromExpand()">直接发送（Ctrl+Enter）</button>
+    </div>
+  </div>
+</div>
 
 <div class="modal-mask" id="approval-batch-modal">
   <div class="modal wide">
@@ -3029,8 +3147,785 @@ function toolActivityHtml(calls) {
   flush();
   return html ? `<div class="activity-stream">${html}</div>` : '';
 }
-function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
+/* ===== 工作台布局扩展：拖拽分隔条 / 布局模式 / 持久化 ===== */
+const WB_LAYOUT_KEY = 'netops_wb_layout_v1';
+const WB_LAYOUT_MODES = {
+balanced: {chatPct: 42, termPct: 58},
+chat: {chatPct: 62, termPct: 58},
+terminal: {chatPct: 30, termPct: 68},
+};
+let wbLayout = {mode: 'balanced', chatPct: 42, termPct: 58};
+let chatPinnedBottom = true;
+let chatInputManualHeight = 0;
+let chatInputAutoHeight = 38;
+
+function wbStorage() {
+try { return window.localStorage || null;} catch (e) { return null;}
+}
+function clampWbChatPct(pct, gridWidth) {
+let lo = 25, hi = 70;
+if (gridWidth > 0) {
+lo = Math.max(lo, 320 / gridWidth * 100);
+hi = Math.min(hi, (gridWidth - 398) / gridWidth * 100);
+if (hi < lo) { lo = 25; hi = 70;}
+}
+return Math.min(hi, Math.max(lo, Number(pct) || 42));
+}
+function clampWbTermPct(pct, paneHeight) {
+let lo = 30, hi = 82;
+if (paneHeight > 0) {
+lo = Math.max(lo, 240 / paneHeight * 100);
+hi = Math.min(hi, (paneHeight - 168) / paneHeight * 100);
+if (hi < lo) { lo = 30; hi = 82;}
+}
+return Math.min(hi, Math.max(lo, Number(pct) || 58));
+}
+function persistWbLayout() {
+const s = wbStorage();
+if (s) { try { s.setItem(WB_LAYOUT_KEY, JSON.stringify(wbLayout));} catch (e) {}}
+}
+function loadWbLayout() {
+const s = wbStorage();
+if (s) {
+try {
+const parsed = JSON.parse(s.getItem(WB_LAYOUT_KEY) || 'null');
+if (parsed && isFinite(parsed.chatPct)) {
+wbLayout.chatPct = clampWbChatPct(parsed.chatPct, 0);
+wbLayout.termPct = clampWbTermPct(parsed.termPct, 0);
+wbLayout.mode = (parsed.mode in WB_LAYOUT_MODES || parsed.mode === 'custom')
+? parsed.mode: 'custom';
+}
+} catch (e) { /* 损坏的本地偏好忽略，用默认均衡 */}
+}
+return wbLayout;
+}
+function renderWbLayout() {
+const grid = $('wb-grid'), right = $('wb-right');
+if (grid && grid.style && grid.style.setProperty) {
+grid.style.setProperty('--wb-chat-pct', wbLayout.chatPct + '%');
+}
+if (right && right.style && right.style.setProperty) {
+right.style.setProperty('--wb-term-pct', wbLayout.termPct + '%');
+}
+document.querySelectorAll('[data-wb-layout-mode]').forEach(btn => {
+if (btn.classList) btn.classList.toggle('active', btn.dataset.wbLayoutMode === wbLayout.mode);
+});
+}
+function applyWbLayoutMode(mode) {
+const preset = WB_LAYOUT_MODES[mode];
+if (!preset) return;
+wbLayout = {mode, chatPct: preset.chatPct, termPct: preset.termPct};
+renderWbLayout();
+persistWbLayout();
+}
+function resetWbLayout() { applyWbLayoutMode('balanced');}
+function setWbChatPct(pct, persist = true) {
+const grid = $('wb-grid');
+const width = grid && grid.getBoundingClientRect? grid.getBoundingClientRect().width: 0;
+wbLayout.chatPct = Math.round(clampWbChatPct(pct, width) * 10) / 10;
+wbLayout.mode = 'custom';
+renderWbLayout();
+if (persist) persistWbLayout();
+return wbLayout.chatPct;
+}
+function setWbTermPct(pct, persist = true) {
+const right = $('wb-right');
+const height = right && right.getBoundingClientRect? right.getBoundingClientRect().height: 0;
+wbLayout.termPct = Math.round(clampWbTermPct(pct, height) * 10) / 10;
+wbLayout.mode = 'custom';
+renderWbLayout();
+if (persist) persistWbLayout();
+return wbLayout.termPct;
+}
+function wbChatPctFromClientX(clientX, rect) {
+return rect && rect.width? (clientX - rect.left) / rect.width * 100: wbLayout.chatPct;
+}
+function wbTermPctFromClientY(clientY, rect) {
+return rect && rect.height? (clientY - rect.top) / rect.height * 100: wbLayout.termPct;
+}
+function startWbDividerDrag(ev, axis) {
+if (ev && ev.preventDefault) ev.preventDefault();
+const pane = axis === 'v'? $('wb-grid'): $('wb-right');
+if (!pane ||!pane.getBoundingClientRect) return;
+const rect = pane.getBoundingClientRect();
+const move = e => {
+if (axis === 'v') setWbChatPct(wbChatPctFromClientX(e.clientX, rect), false);
+else setWbTermPct(wbTermPctFromClientY(e.clientY, rect), false);
+};
+const up = () => {
+if (window.removeEventListener) {
+window.removeEventListener('pointermove', move);
+window.removeEventListener('pointerup', up);
+}
+if (document.body && document.body.classList) {
+document.body.classList.remove('wb-dragging');
+document.body.classList.remove('wb-dragging-h');
+}
+persistWbLayout();
+};
+if (window.addEventListener) {
+window.addEventListener('pointermove', move);
+window.addEventListener('pointerup', up);
+}
+if (document.body && document.body.classList) {
+document.body.classList.add('wb-dragging');
+if (axis === 'h') document.body.classList.add('wb-dragging-h');
+}
+if (ev && ev.currentTarget && ev.currentTarget.setPointerCapture && ev.pointerId!= null) {
+try { ev.currentTarget.setPointerCapture(ev.pointerId);} catch (e) {}
+}
+if (ev && (ev.clientX!= null || ev.clientY!= null)) move(ev);
+}
+function onWbDividerKeydown(ev, axis) {
+const step = ev.shiftKey? 5: 2;
+let handled = true;
+if (axis === 'v') {
+if (ev.key === 'ArrowRight') setWbChatPct(wbLayout.chatPct + step);
+else if (ev.key === 'ArrowLeft') setWbChatPct(wbLayout.chatPct - step);
+else handled = false;
+} else {
+if (ev.key === 'ArrowDown') setWbTermPct(wbLayout.termPct + step);
+else if (ev.key === 'ArrowUp') setWbTermPct(wbLayout.termPct - step);
+else handled = false;
+}
+if (handled && ev.preventDefault) ev.preventDefault();
+}
+
+/* ===== 对话滚动：底部才自动跟随，翻历史不抢滚动 ===== */
+function isChatAtBottom(box) {
+if (!box) return true;
+return box.scrollHeight - box.scrollTop - box.clientHeight <= 80;
+}
+function updateChatScrollButton() {
+const btn = $('chat-scroll-bottom');
+if (btn && btn.classList) btn.classList.toggle('show',!chatPinnedBottom);
+}
+function onChatBoxScroll() {
+chatPinnedBottom = isChatAtBottom($('chat-box'));
+updateChatScrollButton();
+}
+function scrollChatToBottom(smooth) {
+const box = $('chat-box');
+if (!box) return;
+if (smooth && box.scrollTo) {
+try { box.scrollTo({top: box.scrollHeight, behavior: 'smooth'});}
+catch (e) { box.scrollTop = box.scrollHeight;}
+} else {
+box.scrollTop = box.scrollHeight;
+}
+chatPinnedBottom = true;
+updateChatScrollButton();
+}
+
+/* ===== 输入框扩展：自动增高 / 手动拉伸 / 展开编辑 / 字数行数 ===== */
+const CHAT_INPUT_MAX_LINES = 9;
+function clampChatInputHeight(px) {
+return Math.max(38, Math.min(CHAT_INPUT_MAX_LINES * 21 + 16, Number(px) || 38));
+}
+function autoGrowChatInput(el) {
+el = el || $('chat-input');
+if (!el ||!el.style) return 0;
+el.style.height = 'auto';
+const wanted = el.scrollHeight || 38;
+const cap = Math.max(clampChatInputHeight(1e9),
+Math.min(560, ((window.innerHeight || 900) * 0.45)));
+let height = chatInputManualHeight > 0
+? Math.min(Math.max(chatInputManualHeight, 38), cap)
+: clampChatInputHeight(wanted);
+el.style.height = height + 'px';
+el.style.overflowY = wanted > height + 2? 'auto': 'hidden';
+chatInputAutoHeight = height;
+return height;
+}
+function onChatInputPointerUp() {
+const el = $('chat-input');
+if (!el) return;
+const height = el.offsetHeight || parseInt(el.style.height, 10) || 0;
+if (height && Math.abs(height - chatInputAutoHeight) > 3) {
+chatInputManualHeight = height; // 用户手动拉伸后尊重其高度，发送后复位
+chatInputAutoHeight = height;
+}
+}
+function chatTextStats(text) {
+const t = String(text || '');
+return {
+chars: t.length,
+lines: t? t.split('\n').length: 1,
+nonEmptyLines: t.split('\n').filter(x => x.trim()).length,
+};
+}
+function updateChatInputMeta() {
+const el = $('chat-input'), count = $('chat-input-count'), hint = $('chat-input-seq-hint');
+if (!el) return;
+const s = chatTextStats(el.value);
+if (count) count.textContent = `${s.chars} 字 · ${s.lines} 行`;
+if (hint && hint.style) hint.style.display = s.nonEmptyLines > 1? 'inline': 'none';
+}
+function onChatInputChanged() {
+autoGrowChatInput();
+updateChatInputMeta();
+}
+function onChatInputKeydown(ev) {
+if (ev.key === 'Enter' &&!ev.shiftKey &&!ev.isComposing) {
+if (ev.preventDefault) ev.preventDefault();
+sendChat();
+}
+}
+let chatExpandTargetId = null; // 非空时展开层编辑的是某个附件芯片
+function updateChatExpandMeta() {
+const el = $('chat-expand-text'), count = $('chat-expand-count'),
+hint = $('chat-expand-seq-hint');
+if (!el) return;
+const s = chatTextStats(el.value);
+if (count) count.textContent = `${s.chars} 字 · ${s.lines} 行`;
+if (hint && hint.style) hint.style.display = s.nonEmptyLines > 1? 'inline': 'none';
+}
+function openChatExpand(attachmentId) {
+const input = $('chat-input'), text = $('chat-expand-text'), modal = $('chat-expand-modal');
+if (!text ||!modal) return;
+chatExpandTargetId = attachmentId!= null? attachmentId: null;
+if (chatExpandTargetId!= null) {
+const att = chatAttachments.find(a => a.id === chatExpandTargetId);
+text.value = att? att.content: '';
+} else {
+text.value = input? input.value: '';
+}
+modal.style.display = 'block';
+updateChatExpandMeta();
+if (text.focus) text.focus();
+}
+function closeChatExpand() {
+const input = $('chat-input'), text = $('chat-expand-text'), modal = $('chat-expand-modal');
+if (text && chatExpandTargetId!= null) {
+const att = chatAttachments.find(a => a.id === chatExpandTargetId);
+if (att) { att.content = text.value; renderChatAttachments();}
+} else if (input && text) {
+input.value = text.value; // Esc/关闭回填，内容不丢
+chatInputManualHeight = 0;
+autoGrowChatInput(input);
+updateChatInputMeta();
+}
+chatExpandTargetId = null;
+if (modal) modal.style.display = 'none';
+if (input && input.focus) input.focus();
+}
+function onChatExpandKeydown(ev) {
+if (ev.key === 'Escape') {
+if (ev.preventDefault) ev.preventDefault();
+closeChatExpand();
+} else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+if (ev.preventDefault) ev.preventDefault();
+sendChatFromExpand();
+}
+}
+function sendChatFromExpand() {
+closeChatExpand();
+sendChat();
+}
+
+/* ===== 多格式粘贴：识别与转换（纯函数，粘贴内容一律按文本处理防 XSS） ===== */
+const CHAT_PASTE_MODE_KEY = 'netops_chat_paste_mode';
+const CHAT_PASTE_FOLD_CHARS = 2000;
+const CHAT_IMAGE_MAX_COUNT = 4;
+const CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const CHAT_TEXT_FILE_MAX_BYTES = 512 * 1024;
+const CHAT_TEXT_FILE_MAX_CHARS = 60000;
+const CHAT_TEXT_FILE_EXTS = ['txt', 'log', 'cfg', 'conf', 'config', 'json', 'yaml',
+'yml', 'csv', 'md', 'markdown', 'xml', 'ini', 'text'];
+let chatPasteMode = 'smart';
+let chatAttachments = [];
+let chatAttachmentSeq = 0;
+let lastChatPaste = null;
+
+function setChatPasteMode(mode) {
+chatPasteMode = mode === 'plain'? 'plain': 'smart';
+const s = wbStorage();
+if (s) { try { s.setItem(CHAT_PASTE_MODE_KEY, chatPasteMode);} catch (e) {}}
+document.querySelectorAll('[data-chat-paste-mode]').forEach(btn => {
+if (btn.classList) btn.classList.toggle('active', btn.dataset.chatPasteMode === chatPasteMode);
+});
+return chatPasteMode;
+}
+function loadChatPasteMode() {
+const s = wbStorage();
+let saved = null;
+if (s) { try { saved = s.getItem(CHAT_PASTE_MODE_KEY);} catch (e) {}}
+return setChatPasteMode(saved === 'plain'? 'plain': 'smart');
+}
+function decodeHtmlEntities(text) {
+return String(text || '')
+.replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+.replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'")
+.replace(/&#(\d+);/g, (m, n) => String.fromCharCode(Number(n)))
+.replace(/&amp;/gi, '&');
+}
+function stripHtmlTags(html) {
+return decodeHtmlEntities(String(html || '')
+.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''));
+}
+function mdTableFromRows(rows) {
+const clean = rows.map(r => r.map(c => String(c == null? '': c)
+.replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|').trim()));
+const cols = Math.max(...clean.map(r => r.length));
+if (!cols || clean.length < 1) return '';
+const norm = clean.map(r => { while (r.length < cols) r.push(''); return r;});
+const head = norm[0].map((c, i) => c || `列${i + 1}`);
+const lines = ['| ' + head.join(' | ') + ' |',
+'| ' + head.map(() => '---').join(' | ') + ' |'];
+norm.slice(1).forEach(r => lines.push('| ' + r.join(' | ') + ' |'));
+return lines.join('\n');
+}
+function htmlTableToMarkdown(tableHtml) {
+const rows = [];
+const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+let m;
+while ((m = rowRe.exec(tableHtml))!== null) {
+const cells = [];
+const cellRe = /<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
+let c;
+while ((c = cellRe.exec(m[1]))!== null) cells.push(stripHtmlTags(c[1]).trim());
+if (cells.length) rows.push(cells);
+}
+return rows.length? mdTableFromRows(rows): '';
+}
+function htmlToMarkdown(html) {
+let s = String(html || '');
+if (!s.trim()) return '';
+s = s.replace(/<!--[\s\S]*?-->/g, '')
+.replace(/<(script|style|head|noscript)[\s\S]*?<\/\1>/gi, '');
+const blocks = [];
+const protect = text => {
+blocks.push(text);
+return `\n\u0001${blocks.length - 1}\u0001\n`;
+};
+s = s.replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (m, inner) => {
+const code = stripHtmlTags(inner.replace(/<code[^>]*>|<\/code>/gi, ''))
+.replace(/^\n+|\n+$/g, '');
+return protect('```\n' + code + '\n```');
+});
+s = s.replace(/<table[^>]*>[\s\S]*?<\/table>/gi,
+m => protect(htmlTableToMarkdown(m)));
+s = s.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi,
+(m, level, inner) => `\n${'#'.repeat(Number(level))} ${stripHtmlTags(inner).trim()}\n`);
+s = s.replace(/<a[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+(m, href, inner) => {
+const label = stripHtmlTags(inner).trim();
+return label && label!== href? `[${label}](${href})`: href;
+});
+s = s.replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi,
+(m, tag, inner) => `**${stripHtmlTags(inner).trim()}**`);
+s = s.replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi,
+(m, tag, inner) => `*${stripHtmlTags(inner).trim()}*`);
+s = s.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi,
+(m, inner) => '`' + stripHtmlTags(inner).trim() + '`');
+s = s.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi,
+(m, inner) => `\n- ${stripHtmlTags(inner).trim()}`);
+s = s.replace(/<br\s*\/?>/gi, '\n')
+.replace(/<\/(p|div|section|article|blockquote|ul|ol|tr)>/gi, '\n\n')
+.replace(/<[^>]+>/g, '');
+s = decodeHtmlEntities(s);
+s = s.replace(/\u0001(\d+)\u0001/g, (m, i) => blocks[Number(i)] || '');
+return s.split('\n').map(line => line.replace(/[ \t]+$/g, ''))
+.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+function parseDelimitedRows(text, delimiter) {
+const rows = [];
+let row = [], cell = '', quoted = false;
+const src = String(text || '').replace(/\r\n?/g, '\n');
+for (let i = 0; i < src.length; i++) {
+const ch = src[i];
+if (quoted) {
+if (ch === '"') {
+if (src[i + 1] === '"') { cell += '"'; i++;} else quoted = false;
+} else cell += ch;
+} else if (ch === '"' && delimiter === ',') quoted = true;
+else if (ch === delimiter) { row.push(cell); cell = '';}
+else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = '';}
+else cell += ch;
+}
+row.push(cell);
+rows.push(row);
+return rows.filter(r => r.some(c => String(c).trim()!== ''));
+}
+function delimitedToMarkdownTable(text, delimiter) {
+const rows = parseDelimitedRows(text, delimiter);
+if (rows.length < 2) return '';
+const cols = rows[0].length;
+if (cols < 2) return '';
+if (!rows.every(r => Math.abs(r.length - cols) <= 1)) return '';
+return mdTableFromRows(rows);
+}
+function formatXml(text) {
+const tokens = String(text).replace(/>\s+</g, '><').trim()
+.split(/(<[^>]+>)/).filter(t => t.trim()!== '');
+let depth = 0;
+const lines = [];
+tokens.forEach(tok => {
+if (/^<\//.test(tok)) depth = Math.max(0, depth - 1);
+lines.push(' '.repeat(depth) + tok.trim());
+if (/^<[^!?/][^>]*[^/]>$/.test(tok) &&!/^<(br|hr|img|input|meta|link)\b/i.test(tok)) depth++;
+});
+return lines.join('\n');
+}
+function detectCodeLanguage(text) {
+const t = String(text || '');
+const lines = t.split('\n').filter(l => l.trim());
+if (lines.length < 3) return '';
+const has = re => re.test(t);
+if (has(/^\s*(sysname|vlan batch|interface (GigabitEthernet|XGigabitEthernet|Vlanif|LoopBack|Eth-Trunk)|undo |display (current-configuration|interface|vlan|ip routing)|<[\w-]+>|\[[\w-]+\])/m)) return 'huawei-vrp';
+if (has(/^\s*(interface (GigabitEthernet|FastEthernet|TenGigabitEthernet)\d|no shutdown|router (ospf|bgp|eigrp)|line (con|vty)|enable secret|hostname \S+|show (running-config|ip interface))/m)) return 'cisco-ios';
+if (has(/^#!.*\b(bash|sh|zsh)\b/m) || has(/^\s*(\$\s|sudo |systemctl |journalctl |apt(-get)? |yum |dnf |docker |kubectl |ip (addr|route|link))/m)) return 'shell';
+if (has(/^\s*(def |class \w+[:(]|import \w|from \w+ import|print\(|if __name__)/m)) return 'python';
+if (has(/^\s*(function \w+\(|const \w+ =|let \w+ =|var \w+ =|=>|console\.log\()/m)) return 'javascript';
+if (has(/%[A-Z0-9]+-\d-[A-Z0-9_]+:/) || has(/^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/m)
+|| has(/\b(ERROR|WARN|FATAL|Exception|Traceback)\b/)) return 'log';
+const codeLines = lines.filter(l => /[;{}]\s*$|^\s{2,}\S|^\s*#/.test(l)).length;
+if (codeLines >= Math.ceil(lines.length * 0.6)) return 'text';
+return '';
+}
+function detectTerminalEcho(text) {
+return /--\s*More\s*--|<[\w-]+>|\[[\w-]+\][^\n]*\n|^\S+[#>]\s+\S/m.test(String(text || ''));
+}
+function cleanTerminalEcho(text) {
+return String(text || '')
+.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+.split('\n')
+.map(line => line
+.replace(/--\s*More\s*--/g, '')
+.replace(/^<[\w-]+>\s?/, '')
+.replace(/^\[[\w-]+\]\s?/, '')
+.replace(/^[\w.-]+[#>]\s+(?=\S)/, ''))
+.filter(line =>!/^\s*(<[\w-]+>|\[[\w-]+\]|[\w.-]+[#>])\s*$/.test(line))
+.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+function transformPastedText(text) {
+/* 返回 {text, kind, label}；识别失败原样保留，绝不乱改。 */
+const raw = String(text == null? '': text);
+const trimmed = raw.trim();
+if (!trimmed) return {text: raw, kind: 'plain', label: '纯文本'};
+if (/^[\[{]/.test(trimmed)) {
+try {
+const pretty = JSON.stringify(JSON.parse(trimmed), null, 2);
+return {text: '```json\n' + pretty + '\n```', kind: 'json', label: 'JSON（已格式化）'};
+} catch (e) { /* 不是合法 JSON，继续其它识别/原样 */}
+}
+if (/^<\?xml|^<[A-Za-z][\w:.-]*(\s[^>]*)?>/.test(trimmed) && /<\/[A-Za-z][\w:.-]*>/.test(trimmed)) {
+return {text: '```xml\n' + formatXml(trimmed) + '\n```', kind: 'xml', label: 'XML（已格式化）'};
+}
+if (trimmed.includes('\t')) {
+const table = delimitedToMarkdownTable(trimmed, '\t');
+if (table) return {text: table, kind: 'table', label: '表格（Excel/TSV，已转 Markdown 表格）'};
+}
+const yamlLines = trimmed.split('\n').filter(l => l.trim());
+const yamlHits = yamlLines.filter(l =>
+/^\s*[\w.-]+:\s*(\S.*)?$/.test(l) || /^\s*-\s+[\w.-]+:/.test(l)).length;
+if (yamlLines.length >= 3 && yamlHits >= Math.ceil(yamlLines.length * 0.7)
+&&!detectCodeLanguage(trimmed)) {
+return {text: '```yaml\n' + trimmed + '\n```', kind: 'yaml', label: 'YAML'};
+}
+if (trimmed.split('\n').length >= 2 && trimmed.includes(',')) {
+const table = delimitedToMarkdownTable(trimmed, ',');
+if (table &&!detectCodeLanguage(trimmed)) {
+return {text: table, kind: 'csv', label: 'CSV（已转 Markdown 表格）'};
+}
+}
+const lang = detectCodeLanguage(trimmed);
+if (lang) {
+const label = { 'huawei-vrp': '华为配置/回显', 'cisco-ios': '思科配置/回显',
+shell: 'Shell 脚本/命令', python: 'Python 代码', javascript: 'JavaScript 代码',
+log: '日志', text: '代码/配置'}[lang] || '代码/配置';
+return {text: '```' + lang + '\n' + trimmed + '\n```', kind: 'code', label};
+}
+return {text: raw, kind: 'plain', label: '纯文本'};
+}
+
+/* ===== 附件（图片 / 文本文件 / 大段折叠） ===== */
+function classifyChatFile(name, type) {
+const ext = String(name || '').split('.').pop().toLowerCase();
+if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)
+|| ['image/png', 'image/jpeg', 'image/webp'].includes(type)) return 'image';
+if (String(type || '').startsWith('image/')) return 'image-unsupported';
+if (CHAT_TEXT_FILE_EXTS.includes(ext) || String(type || '').startsWith('text/')) return 'text';
+return 'reject';
+}
+function renderChatAttachments() {
+const box = $('chat-attachments');
+if (!box) return;
+box.classList.toggle('show', chatAttachments.length > 0);
+box.innerHTML = chatAttachments.map(att => {
+const s = chatTextStats(att.content || '');
+if (att.kind === 'image') {
+return `<span class="chat-chip"><img src="${esc(att.dataUrl)}" alt="粘贴的图片">
+<span class="chip-name">${esc(att.name)}（${Math.max(1, Math.round(att.size / 1024))} KB）</span>
+<button type="button" class="btn-ghost" onclick="removeChatAttachment(${att.id})">删除</button></span>`;
+}
+const preview = att.kind === 'file'
+? `<details><summary>预览</summary><pre>${esc(String(att.content).slice(0, 2000))}${att.content.length > 2000? '\n…（预览截断，发送为全文）': ''}</pre></details>`
+: `<button type="button" class="btn-ghost" onclick="openChatExpand(${att.id})">展开编辑</button>`;
+return `<span class="chat-chip"><span class="chip-name">${esc(att.name)}</span>
+<span>${s.chars} 字 · ${s.lines} 行${att.truncated? ' · 已截断': ''}</span>${preview}
+<button type="button" class="btn-ghost" onclick="removeChatAttachment(${att.id})">删除</button></span>`;
+}).join('');
+}
+function removeChatAttachment(id) {
+chatAttachments = chatAttachments.filter(a => a.id!== id);
+renderChatAttachments();
+}
+function addChatImageAttachment(item) {
+const mediaType = item.mediaType === 'image/jpg'? 'image/jpeg': item.mediaType;
+if (!['image/png', 'image/jpeg', 'image/webp'].includes(mediaType)
+||!/^data:image\/(png|jpeg|webp);base64,/.test(item.dataUrl || '')) {
+return {ok: false, error: '图片格式不支持（仅 png/jpg/webp），请转换后再粘贴'};
+}
+if (item.size > CHAT_IMAGE_MAX_BYTES) {
+return {ok: false, error: `图片过大（${Math.round(item.size / 1024)} KB，上限 5 MB），请压缩或裁剪`};
+}
+if (chatAttachments.filter(a => a.kind === 'image').length >= CHAT_IMAGE_MAX_COUNT) {
+return {ok: false, error: `一次最多附带 ${CHAT_IMAGE_MAX_COUNT} 张图片`};
+}
+chatAttachments.push({id: ++chatAttachmentSeq, kind: 'image',
+name: item.name || '粘贴的图片', mediaType, dataUrl: item.dataUrl, size: item.size || 0});
+renderChatAttachments();
+return {ok: true};
+}
+function addChatTextAttachment(item) {
+let content = String(item.content || '');
+let truncated =!!item.truncated;
+if (content.includes('\u0000')) {
+return {ok: false, error: `「${item.name}」看起来是二进制文件，已拒绝`};
+}
+if (content.length > CHAT_TEXT_FILE_MAX_CHARS) {
+content = content.slice(0, CHAT_TEXT_FILE_MAX_CHARS);
+truncated = true;
+}
+chatAttachments.push({id: ++chatAttachmentSeq, kind: item.kind || 'file',
+name: item.name || '附件', content, truncated});
+renderChatAttachments();
+return {ok: true, truncated};
+}
+function readChatFile(file) {
+/* 浏览器真实文件走 FileReader；测试可预置 _text/_dataUrl。 */
+const kind = classifyChatFile(file.name, file.type);
+if (kind === 'image-unsupported') {
+toast(`图片格式不支持（仅 png/jpg/webp）：${file.name || ''}`);
+return;
+}
+if (kind === 'reject') {
+toast(`不支持的文件类型：${file.name || '未知'}。仅支持图片与文本文件（txt/log/cfg/conf/json/yaml/csv/md 等），二进制文件已拒绝。`);
+return;
+}
+if (kind === 'image') {
+if (file.size > CHAT_IMAGE_MAX_BYTES) {
+toast(`图片过大（${Math.round(file.size / 1024)} KB，上限 5 MB）：${file.name || ''}`);
+return;
+}
+const done = dataUrl => {
+const r = addChatImageAttachment({name: file.name || '粘贴的图片',
+mediaType: file.type, dataUrl, size: file.size});
+if (!r.ok) toast(r.error);
+else showChatPasteNotice('已添加图片附件；发送时若当前模型不支持视觉，会明确提示图片未发送。');
+};
+if (file._dataUrl) { done(file._dataUrl); return;}
+const reader = new FileReader();
+reader.onload = () => done(String(reader.result || ''));
+reader.onerror = () => toast('图片读取失败：' + (file.name || ''));
+reader.readAsDataURL(file);
+return;
+}
+const done = text => {
+const r = addChatTextAttachment({name: file.name || '文本附件', content: text,
+truncated: file.size > CHAT_TEXT_FILE_MAX_BYTES});
+if (!r.ok) toast(r.error);
+else showChatPasteNotice(`已添加文件附件「${file.name || ''}」${r.truncated? '（文件较大，内容已截断）': ''}。`);
+};
+if (file._text!= null) { done(String(file._text)); return;}
+const reader = new FileReader();
+reader.onload = () => done(String(reader.result || ''));
+reader.onerror = () => toast('文件读取失败：' + (file.name || ''));
+if (file.size > CHAT_TEXT_FILE_MAX_BYTES && file.slice) {
+reader.readAsText(file.slice(0, CHAT_TEXT_FILE_MAX_BYTES));
+} else {
+reader.readAsText(file);
+}
+}
+function handleChatFiles(files) {
+Array.from(files || []).forEach(readChatFile);
+}
+
+/* ===== 粘贴主流程：识别、插入/折叠、提示与撤销 ===== */
+function showChatPasteNotice(message, options = {}) {
+const bar = $('chat-paste-notice');
+if (!bar) return;
+let html = `<span>${esc(message)}</span>`;
+if (options.cleanup) {
+html += '<button type="button" class="btn-ghost btn-sm" onclick="cleanupLastChatPaste()">清理提示符与分页符</button>';
+}
+if (options.undo) {
+html += '<button type="button" class="btn-ghost btn-sm" onclick="undoLastChatPaste()">撤销</button>';
+}
+html += '<button type="button" class="btn-ghost btn-sm" onclick="hideChatPasteNotice()">知道了</button>';
+bar.innerHTML = html;
+bar.classList.add('show');
+}
+function hideChatPasteNotice() {
+const bar = $('chat-paste-notice');
+if (bar) bar.classList.remove('show');
+}
+function insertChatText(text) {
+const input = $('chat-input');
+if (!input) return;
+const start = input.selectionStart!= null? input.selectionStart: input.value.length;
+const end = input.selectionEnd!= null? input.selectionEnd: input.value.length;
+input.value = input.value.slice(0, start) + text + input.value.slice(end);
+const cursor = start + text.length;
+if (input.setSelectionRange) { try { input.setSelectionRange(cursor, cursor);} catch (e) {}}
+onChatInputChanged();
+if (input.focus) input.focus();
+return {start, end: cursor};
+}
+function processChatPasteData(data) {
+/* data: {html, text, files}。返回处理结果描述，便于测试与提示。 */
+const files = Array.from(data.files || []);
+if (files.length) {
+handleChatFiles(files);
+return {action: 'files', count: files.length};
+}
+const input = $('chat-input');
+const before = input? input.value: '';
+const beforeAttachmentIds = chatAttachments.map(a => a.id);
+let transformed, rawForCleanup = '';
+if (chatPasteMode === 'plain') {
+transformed = {text: String(data.text || ''), kind: 'plain', label: '纯文本（未转换）'};
+} else if (data.html && /<(table|pre|h[1-6]|ul|ol|p|div|strong|b|a)\b/i.test(data.html)) {
+const md = htmlToMarkdown(data.html);
+transformed = md
+? {text: md, kind: 'html', label: '富文本（已转 Markdown，表格/标题/列表/链接已保留）'}
+: transformPastedText(data.text || '');
+rawForCleanup = data.text || '';
+} else {
+transformed = transformPastedText(data.text || '');
+rawForCleanup = data.text || '';
+}
+if (!transformed.text) return {action: 'empty'};
+lastChatPaste = {before, beforeAttachmentIds, inserted: '', start: 0, end: 0,
+raw: rawForCleanup};
+if (transformed.text.length > CHAT_PASTE_FOLD_CHARS) {
+const s = chatTextStats(transformed.text);
+addChatTextAttachment({kind: 'paste',
+name: `粘贴内容（${transformed.label}）`, content: transformed.text});
+showChatPasteNotice(
+`已识别为${transformed.label}，共 ${s.chars} 字 · ${s.lines} 行，已折叠为附件芯片，发送时全文随消息发出。`,
+{undo: true});
+return {action: 'folded', kind: transformed.kind, label: transformed.label};
+}
+const pos = insertChatText(transformed.text);
+lastChatPaste.inserted = transformed.text;
+lastChatPaste.start = pos? pos.start: 0;
+lastChatPaste.end = pos? pos.end: 0;
+const cleanup = chatPasteMode === 'smart' && detectTerminalEcho(rawForCleanup);
+showChatPasteNotice(`已识别为${transformed.label}并插入。`, {undo: true, cleanup});
+return {action: 'inserted', kind: transformed.kind, label: transformed.label};
+}
+function undoLastChatPaste() {
+if (!lastChatPaste) return;
+const input = $('chat-input');
+if (input) input.value = lastChatPaste.before;
+chatAttachments = chatAttachments.filter(
+a => lastChatPaste.beforeAttachmentIds.includes(a.id));
+renderChatAttachments();
+onChatInputChanged();
+lastChatPaste = null;
+hideChatPasteNotice();
+}
+function cleanupLastChatPaste() {
+if (!lastChatPaste ||!lastChatPaste.inserted) return;
+const input = $('chat-input');
+if (!input) return;
+const cleaned = cleanTerminalEcho(lastChatPaste.raw || lastChatPaste.inserted);
+const wrapped = '```text\n' + cleaned + '\n```';
+input.value = input.value.slice(0, lastChatPaste.start) + wrapped
++ input.value.slice(lastChatPaste.end);
+lastChatPaste.end = lastChatPaste.start + wrapped.length;
+lastChatPaste.inserted = wrapped;
+onChatInputChanged();
+showChatPasteNotice('已清理提示符与分页符（--More--），原文可用「撤销」恢复。', {undo: true});
+}
+function onChatPaste(ev) {
+const cd = ev.clipboardData;
+if (!cd) return;
+const files = Array.from(cd.files || []);
+const html = cd.getData? cd.getData('text/html'): '';
+const text = cd.getData? cd.getData('text/plain'): '';
+if (!files.length &&!html &&!text) return;
+if (ev.preventDefault) ev.preventDefault();
+processChatPasteData({html, text, files});
+}
+function onChatDragOver(ev) {
+if (ev.preventDefault) ev.preventDefault();
+const pane = $('view-chat');
+if (pane && pane.classList) pane.classList.add('chat-drop-active');
+}
+function onChatDragLeave() {
+const pane = $('view-chat');
+if (pane && pane.classList) pane.classList.remove('chat-drop-active');
+}
+function onChatDrop(ev) {
+if (ev.preventDefault) ev.preventDefault();
+onChatDragLeave();
+const dt = ev.dataTransfer;
+if (!dt) return;
+const files = Array.from(dt.files || []);
+if (files.length) { handleChatFiles(files); return;}
+const text = dt.getData? dt.getData('text/plain'): '';
+const html = dt.getData? dt.getData('text/html'): '';
+if (text || html) processChatPasteData({html, text, files: []});
+}
+function composeChatMessage(text, attachments) {
+/* 组装发送全文与气泡展示文本；图片单独走 images 字段。 */
+const wireParts = [];
+const displayParts = [];
+if (text) { wireParts.push(text); displayParts.push(text);}
+const images = [];
+(attachments || []).forEach(att => {
+if (att.kind === 'image') {
+images.push({media_type: att.mediaType,
+data: String(att.dataUrl).split(',')[1] || '', name: att.name});
+displayParts.push(`[图片附件：${att.name}]`);
+return;
+}
+const s = chatTextStats(att.content);
+const fence = att.content.includes('```')? '````': '```';
+wireParts.push(`\n${fence}\n${att.content}\n${fence}`);
+displayParts.push(`[附件：${att.name}（${s.chars} 字 · ${s.lines} 行）]`);
+});
+return {wire: wireParts.join('\n\n'), display: displayParts.join('\n'), images};
+}
+function initWorkbenchLayout() {
+loadWbLayout();
+renderWbLayout();
+loadChatPasteMode();
+autoGrowChatInput();
+updateChatInputMeta();
+renderChatAttachments();
+if (window.addEventListener) {
+window.addEventListener('resize', () => {
+autoGrowChatInput();
+if (chatPinnedBottom) scrollChatToBottom(false);
+});
+}
+if (document.addEventListener) {
+document.addEventListener('keydown', ev => {
+const modal = $('chat-expand-modal');
+if (ev.key === 'Escape' && modal && modal.style.display === 'block') {
+closeChatExpand();
+}
+});
+}
+}
+
+function appendChat(role, text, trace, citations, toolCalls, llmAvailable, imageThumbs) {
   const box = $('chat-box');
+  const wasPinned = chatPinnedBottom || isChatAtBottom(box);
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   let extra = '';
@@ -3051,26 +3946,47 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
     extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
   }
   const body = role === 'assistant' ? renderAssistantAnswer(text) : esc(text);
-  div.innerHTML = `<div class="bubble">${body}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
+  const thumbs = (imageThumbs || [])
+    .filter(u => /^data:image\/(png|jpeg|webp);base64,/.test(u))
+    .map(u => `<img class="chat-thumb" src="${esc(u)}" alt="发送的图片">`).join('');
+  div.innerHTML = `<div class="bubble">${body}${thumbs}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
   box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
+  if (wasPinned || role === 'user') {
+    box.scrollTop = box.scrollHeight;
+    chatPinnedBottom = true;
+  } else {
+    chatPinnedBottom = false;   // 正在翻看历史：不抢滚动，给回到底部按钮
+  }
+  updateChatScrollButton();
   return div;
 }
 function clearChat() {
   chatHistory = [];
   $('chat-box').innerHTML = '';
+  chatPinnedBottom = true;
+  updateChatScrollButton();
   toast('对话已清空');
 }
 function quickChat(text) {
   $('chat-input').value = text;
+  onChatInputChanged();
   sendChat();
 }
 async function sendChat() {
   const input = $('chat-input');
   const message = input.value.trim();
-  if (!message) return;
+  if (!message && !chatAttachments.length) return;
+  const attachmentsSnapshot = chatAttachments.slice();
+  const composed = composeChatMessage(message, attachmentsSnapshot);
   input.value = '';
-  appendChat('user', message);
+  chatAttachments = [];
+  renderChatAttachments();
+  hideChatPasteNotice();
+  chatInputManualHeight = 0;
+  autoGrowChatInput(input);
+  updateChatInputMeta();
+  appendChat('user', composed.display, null, null, null, null,
+             attachmentsSnapshot.filter(a => a.kind === 'image').map(a => a.dataUrl));
   const thinking = appendChat('assistant', '思考中…');
   thinking.id = 'chat-thinking';
   const bubble = thinking.querySelector('.bubble');
@@ -3078,14 +3994,19 @@ async function sendChat() {
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
   const dev = wbDevice();
   const wireMessage = dev
-    ? `（工作台当前设备：${dev.name}，device_id=${dev.id}，连接方式=${dev.connection_type || 'ssh'}）\n${message}`
-    : message;
+    ? `（工作台当前设备：${dev.name}，device_id=${dev.id}，连接方式=${dev.connection_type || 'ssh'}）\n${composed.wire}`
+    : composed.wire;
   try {
-    const r = await postJson('/api/chat', {message: wireMessage, history: chatHistory});
+    const r = await postJson('/api/chat',
+      {message: wireMessage, history: chatHistory, images: composed.images});
     thinking.remove();
     const calls = r.tool_calls || r.tool_trace || [];
     appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls, r.llm_available);
-    chatHistory.push({role: 'user', content: message}, {role: 'assistant', content: r.reply || ''});
+    if (composed.images.length && r.images_sent === false) {
+      toast('当前模型不支持视觉，图片未发送，本轮只按文字回答。');
+    }
+    chatHistory.push({role: 'user', content: composed.display},
+                     {role: 'assistant', content: r.reply || ''});
     /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
     calls.filter(t => t.args && (t.args.command || (t.args.command_sequence || []).length)).forEach(t => {
       const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
@@ -3105,6 +4026,11 @@ async function sendChat() {
   } catch (e) {
     thinking.remove();
     appendChat('assistant', '请求失败：' + e.message);
+    /* 发送失败恢复输入与附件，不丢用户粘贴的内容 */
+    input.value = message;
+    chatAttachments = attachmentsSnapshot;
+    renderChatAttachments();
+    onChatInputChanged();
   }
   $('btn-chat').disabled = false; $('btn-chat').textContent = '发送';
 }
@@ -3152,6 +4078,7 @@ function switchWbTab(name) {
   $('wb-grid').dataset.wbTab = name;
   document.querySelectorAll('.wb-tab').forEach(el =>
     el.classList.toggle('active', el.dataset.wbTab === name));
+  if (name === 'chat' && chatPinnedBottom) scrollChatToBottom(false);
 }
 function fillWorkbenchDevices() {
   const sel = $('wb-device'); if (!sel) return;
@@ -5184,6 +6111,7 @@ async function viewConsoleSession(id) {
   } catch (e) { toast(e.message); }
 }
 
+initWorkbenchLayout();
 initAuth();
 </script>
 </body>

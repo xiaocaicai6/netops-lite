@@ -14,6 +14,8 @@ Agent 工具循环对两种协议无感知。
 配置存 SQLite（每种提供方独立保存，切换不丢失），API Key 加密存储；
 环境变量 NETOPS_LLM_* 作为初始默认值，UI 设置优先。
 """
+import base64
+import binascii
 import contextlib
 import json
 import os
@@ -761,6 +763,99 @@ def test_connection(config: dict) -> dict:
                        + (f"，模型回复「{reply}」" if reply else "")}
 
 
+# ---- 对话图片（截图粘贴）校验与视觉能力判定 ----
+# 只接受 png/jpg/webp，限张数与大小，并核对文件头魔数，防止伪装格式；
+# 审计只记元数据（张数/类型/字节），不保存原图。
+
+CHAT_IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp"}
+CHAT_IMAGE_MAX_COUNT = 4
+CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+CHAT_IMAGE_MAX_TOTAL_BYTES = 10 * 1024 * 1024
+
+_VISION_MODEL_HINTS = (
+    "gpt-4o", "gpt-4.1", "gpt-5", "chatgpt-4o", "o1", "o3", "o4",
+    "claude-3", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+    "claude-4", "vision", "-vl", "vl-", "llava", "moondream",
+    "minicpm-v", "glm-4v", "qwen2-vl", "qwen2.5-vl", "qwen3-vl",
+    "gemini", "pixtral", "internvl",
+)
+
+
+def supports_vision(config: dict) -> bool:
+    """按提供方 + 模型名启发式判定视觉能力。
+
+    OpenAI/Anthropic 官方多模态模型、Ollama 视觉模型（llava/qwen*-vl 等）、
+    自定义接口的 VL 类模型判为支持；其余（含本地纯文本模型）判为不支持，
+    调用方必须明确提示图片未发送，绝不假装已看图。判定不准时宁可判不支持。
+    """
+    model = str(config.get("model") or "").strip().lower()
+    if not model:
+        return False
+    return any(hint in model for hint in _VISION_MODEL_HINTS)
+
+
+def _image_magic_ok(media_type: str, raw: bytes) -> bool:
+    if media_type == "image/png":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if media_type == "image/jpeg":
+        return raw.startswith(b"\xff\xd8\xff")
+    if media_type == "image/webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def validate_chat_images(images) -> list[dict]:
+    """校验前端传来的图片列表，返回规范化 [{media_type, data, size, name}]。
+
+    data 为纯 base64（允许带 data URL 前缀，校验后剥离）。非法时抛
+    ValueError（中文可读），调用方转 400。
+    """
+    if not images:
+        return []
+    if not isinstance(images, list):
+        raise ValueError("图片字段格式不正确")
+    if len(images) > CHAT_IMAGE_MAX_COUNT:
+        raise ValueError(f"一次最多发送 {CHAT_IMAGE_MAX_COUNT} 张图片")
+    normalized, total = [], 0
+    for idx, item in enumerate(images, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {idx} 张图片格式不正确")
+        media_type = str(item.get("media_type") or "").strip().lower()
+        if media_type == "image/jpg":
+            media_type = "image/jpeg"
+        data = str(item.get("data") or "").strip()
+        if data.startswith("data:"):
+            head, _, data = data.partition(",")
+            declared = head[5:].split(";")[0].strip().lower()
+            if declared == "image/jpg":
+                declared = "image/jpeg"
+            if declared and not media_type:
+                media_type = declared
+        if media_type not in CHAT_IMAGE_MEDIA_TYPES:
+            raise ValueError(
+                f"第 {idx} 张图片格式不支持（仅 png/jpg/webp）：{media_type or '未知'}")
+        if not data:
+            raise ValueError(f"第 {idx} 张图片内容为空")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise ValueError(f"第 {idx} 张图片数据损坏（base64 解码失败）") from e
+        if len(raw) > CHAT_IMAGE_MAX_BYTES:
+            raise ValueError(
+                f"第 {idx} 张图片过大（{len(raw) // 1024} KB，上限 "
+                f"{CHAT_IMAGE_MAX_BYTES // 1024 // 1024} MB），请压缩或裁剪后再发")
+        if not _image_magic_ok(media_type, raw):
+            raise ValueError(f"第 {idx} 张图片内容与声明格式 {media_type} 不符，已拒绝")
+        total += len(raw)
+        if total > CHAT_IMAGE_MAX_TOTAL_BYTES:
+            raise ValueError("图片总大小超过 10 MB 上限，请减少张数或压缩后再发")
+        normalized.append({
+            "media_type": media_type, "data": data, "size": len(raw),
+            "name": str(item.get("name") or f"图片{idx}")[:120],
+        })
+    return normalized
+
+
 def chat_completion(config: dict, messages: list[dict], tools: list[dict] | None = None,
                     max_tokens: int = 2048, timeout: float = 300) -> dict:
     """统一对话接口，返回规范化 {content, tool_calls}。失败抛 LLMError（中文）。"""
@@ -800,9 +895,30 @@ def to_anthropic_request(messages: list[dict], tools: list[dict] | None,
     for msg in messages:
         role, content = msg.get("role"), msg.get("content") or ""
         if role == "system":
-            system_parts.append(content)
+            system_parts.append(content if isinstance(content, str) else "")
         elif role == "user":
-            converted.append({"role": "user", "content": content})
+            if isinstance(content, list):
+                # OpenAI 多模态 parts -> Anthropic image/text 块
+                blocks = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text" and part.get("text"):
+                        blocks.append({"type": "text", "text": part["text"]})
+                    elif part.get("type") == "image_url":
+                        url = str((part.get("image_url") or {}).get("url") or "")
+                        m = re.match(r"data:(image/(?:png|jpeg|webp));base64,(.+)",
+                                     url, flags=re.S)
+                        if m:
+                            blocks.append({
+                                "type": "image",
+                                "source": {"type": "base64",
+                                           "media_type": m.group(1),
+                                           "data": m.group(2)}})
+                converted.append({"role": "user",
+                                  "content": blocks or ""})
+            else:
+                converted.append({"role": "user", "content": content})
         elif role == "assistant":
             blocks = []
             if content:

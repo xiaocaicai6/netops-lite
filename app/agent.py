@@ -621,22 +621,51 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
     return text
 
 
-def _agent_result(reply, tool_trace, llm_available, citations) -> dict:
+def _agent_result(reply, tool_trace, llm_available, citations,
+                  images_sent=False, image_notice="") -> dict:
     """统一返回结构：旧字段 reply/tool_trace/llm_available/citations 不变，
-    新增 tool_calls（与 tool_trace 同内容）供前端渲染紧凑活动流。"""
+    新增 tool_calls（与 tool_trace 同内容）供前端渲染紧凑活动流；
+    images_sent/image_notice 说明本轮图片是否真的发给了模型。"""
     return {"reply": reply, "tool_trace": tool_trace,
             "tool_calls": tool_trace, "llm_available": llm_available,
-            "citations": citations}
+            "citations": citations, "images_sent": images_sent,
+            "image_notice": image_notice}
 
 
-def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
+def run_agent(ctx: dict, history: list[dict], user_message: str,
+              images: list[dict] | None = None) -> dict:
     """执行一轮对话。返回 {reply, tool_trace, tool_calls, llm_available,
-    citations}。无 LLM 时给引导不崩溃。"""
+    citations, images_sent, image_notice}。无 LLM 时给引导不崩溃。
+
+    images 为截图粘贴的图片（已由 llm.validate_chat_images 校验或在此校验）：
+    当前模型支持视觉才随消息发送；不支持时只发文字并明确提示图片未发送。
+    审计只记元数据，不保存原图。
+    """
+    validated_images = llm.validate_chat_images(images or [])
     config = llm.get_llm_config(ctx["fernet_key"])
+    vision = bool(validated_images) and llm.supports_vision(config)
+    image_notice = ""
+    if validated_images and not vision:
+        image_notice = (
+            f"（提示：你附带了 {len(validated_images)} 张图片，但当前模型"
+            f"「{config.get('model') or '未配置'}」不支持视觉，图片未发送、"
+            "模型没有看到图片，本轮只按文字回答。如需看图请切换到多模态模型"
+            "（如 gpt-4o、claude-sonnet-4-5 或本地 qwen3-vl/llava）。）\n\n")
+    if validated_images:
+        total_kb = sum(i["size"] for i in validated_images) // 1024
+        types = ",".join(sorted({i["media_type"] for i in validated_images}))
+        try:
+            db.audit(ctx.get("username", ""), "chat_images",
+                     f"{len(validated_images)} 张图片（{types}，共 {total_kb} KB），"
+                     + ("已随消息发送给视觉模型" if vision
+                        else "当前模型不支持视觉，未发送"))
+        except Exception:  # noqa: BLE001 - 审计失败不阻断对话
+            pass
     available, reason = llm.check_available(config)
     if not available:
-        return _agent_result(f"{llm.GUIDANCE}\n\n（检测详情：{reason}）",
-                             [], False, [])
+        return _agent_result(
+            image_notice + f"{llm.GUIDANCE}\n\n（检测详情：{reason}）",
+            [], False, [], images_sent=False, image_notice=image_notice)
     citations = []
     kb_context = ""
     try:
@@ -655,8 +684,21 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             messages.append({"role": h["role"], "content": str(h["content"])[:2000]})
-    messages.append({"role": "user", "content": user_message})
+    if vision:
+        parts = [{"type": "text", "text": user_message or "请分析附带的图片。"}]
+        for img in validated_images:
+            parts.append({"type": "image_url", "image_url": {
+                "url": f"data:{img['media_type']};base64,{img['data']}"}})
+        messages.append({"role": "user", "content": parts})
+    else:
+        messages.append({"role": "user", "content": user_message})
     tool_trace = []
+
+    def done(reply, avail):
+        return _agent_result(image_notice + reply, tool_trace, avail,
+                             citations, images_sent=vision,
+                             image_notice=image_notice)
+
     degraded = False
     for _ in range(8):
         try:
@@ -668,24 +710,22 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
             try:
                 message = llm.chat_completion(config, messages, None)
             except llm.LLMError as e:
-                return _agent_result(f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
-                                     tool_trace, False, citations)
+                return done(f"模型调用失败：{e}\n\n{llm.GUIDANCE}", False)
             notice = ("（提示：当前模型不支持工具调用，已切换为普通对话，"
                       "无法查询设备实时状态；如需查设备请换用支持工具调用的模型，"
                       "如 qwen3:14b、gpt-4o-mini、claude-sonnet-4-5 等。）\n\n")
-            return _agent_result(
+            return done(
                 notice + normalize_agent_reply(
                     message.get("content") or "（模型未返回内容）", tool_trace),
-                tool_trace, True, citations)
+                True)
         except llm.LLMError as e:
-            return _agent_result(f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
-                                 tool_trace, False, citations)
+            return done(f"模型调用失败：{e}\n\n{llm.GUIDANCE}", False)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
-            return _agent_result(
+            return done(
                 normalize_agent_reply(message.get("content") or "（模型未返回内容）",
                                       tool_trace),
-                tool_trace, True, citations)
+                True)
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          "tool_calls": tool_calls})
         for call in tool_calls:
@@ -700,5 +740,4 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
             tool_trace.append(_trace_entry(name, args, result))
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": _compact_tool_result_for_model(name, result)})
-    return _agent_result("工具调用轮次过多，已停止。请缩小问题范围后重试。",
-                         tool_trace, True, citations)
+    return done("工具调用轮次过多，已停止。请缩小问题范围后重试。", True)
