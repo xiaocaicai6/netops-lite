@@ -108,6 +108,42 @@ VIEW_LABELS = {
     "unknown": "未知视图",
 }
 
+# 纯导航命令只改变会话所在视图、不改配置。v2.3.1 真机原案：port-group
+# 里 quit 后设备落在接口视图，尾行 return 被严格视图预检拒绝，整单被
+# 判失败（配置其实已生效）。纯导航豁免严格视图预检，且不决定整单成败。
+PURE_NAVIGATION_COMMANDS = {
+    "return", "end", "quit", "exit",
+    "system-view", "sys", "configure terminal", "conf t", "configure",
+    "config terminal", "enable", "super",
+}
+
+
+def is_pure_navigation(command: str | None) -> bool:
+    return str(command or "").strip().lower() in PURE_NAVIGATION_COMMANDS
+
+
+def navigation_should_skip(command: str | None, actual_kind: str | None) -> bool:
+    """纯导航在当前实际视图下是否无需发送（发送反而可能登出/报错）。
+
+    - return/end：已在用户/特权视图跳过；其余任意配置视图直接发送
+      （VRP/IOS 均合法，不看序列预期的落点视图）；
+    - quit/exit：已在用户/特权视图跳过（华为用户视图 quit 会登出）；
+      系统/子视图按实际提示符发送；
+    - system-view/configure terminal：已在系统视图跳过；
+    - enable/super：已在特权视图跳过。
+    实际视图 unknown 时不跳过，按原命令发送并以回显判定。
+    """
+    low = str(command or "").strip().lower()
+    actual = str(actual_kind or "unknown")
+    if low in ("return", "end", "quit", "exit"):
+        return actual in ("user", "privileged")
+    if low in ("system-view", "sys", "configure terminal", "conf t",
+               "configure", "config terminal"):
+        return actual == "system"
+    if low in ("enable", "super"):
+        return actual == "privileged"
+    return False
+
 
 # ------------------------------------------------------------------ 超时分级
 # v1.8 统一 SSH/Console 两通道口径（此前散落在两处且不一致）：
@@ -1098,31 +1134,85 @@ def _suggested_sequence(command: str, required: set[str] | None,
     return lines
 
 
-def _inverse_command(command: str, family: str) -> str:
+def _inverse_command(command: str, family: str,
+                     vendor: str | None = None) -> str:
+    """按厂商正确语法生成逆命令；拿不准返回空（标注人工核对）。
+
+    v2.3.1 真机原案：华为 ``undo port default vlan 100`` 报 Too many
+    parameters——正确形态不带 VLAN 号。很多 undo/no 形态不带原参数，
+    不能机械地给原命令加前缀。
+    """
     raw = (command or "").strip()
     low = raw.lower()
+    vendor = normalize_vendor(vendor)
+    neg = "no " if family == "ios" else "undo "
     if low.startswith("undo "):
         return raw[5:].strip()
     if low.startswith("no "):
         return raw[3:].strip()
-    if re.match(r"(?i)(ip|ipv6)\s+address\b", raw):
-        return ("no " if family == "ios" else "undo ") + raw
+    # ---- 接口 VLAN/链路类型：undo/no 形态不带原参数（四厂商） ----
+    if re.match(r"port\s+default\s+vlan\s+\d+\s*$", low):
+        return "undo port default vlan"          # 华为
+    if re.match(r"port\s+link-type\s+(access|trunk|hybrid)\s*$", low):
+        return "undo port link-type"             # 华为
+    if re.match(r"port\s+trunk\s+pvid\s+vlan\s+\d+\s*$", low):
+        return "undo port trunk pvid vlan"       # 华为
+    if re.match(r"port\s+hybrid\s+pvid\s+vlan\s+\d+\s*$", low):
+        return "undo port hybrid pvid vlan"      # 华为
+    if re.match(r"port\s+trunk\s+allow-pass\s+vlan\s+.+", low):
+        return "undo " + raw                     # 华为：带 VLAN 列表撤销
+    if re.match(r"port\s+hybrid\s+(tagged|untagged)\s+vlan\s+.+", low):
+        return "undo " + raw                     # 华为：带 VLAN 列表撤销
+    if re.match(r"port\s+access\s+vlan\s+\d+\s*$", low):
+        return "undo port access vlan"           # 华三
+    if re.match(r"port\s+link-mode\s+(bridge|route)\s*$", low):
+        return "undo port link-mode"             # 华三
+    if re.match(r"port\s+trunk\s+permit\s+vlan\s+.+", low):
+        return "undo " + raw                     # 华三：带 VLAN 列表撤销
+    if re.match(r"switchport\s+access\s+vlan\s+\d+\s*$", low):
+        return "no switchport access vlan"       # 思科/锐捷
+    if re.match(r"switchport\s+mode\s+(access|trunk|dynamic\s+\S+)\s*$", low):
+        return "no switchport mode"              # 思科/锐捷
+    if re.match(r"switchport\s+trunk\s+native\s+vlan\s+\d+\s*$", low):
+        return "no switchport trunk native vlan"
+    if re.match(r"switchport\s+voice\s+vlan\s+\d+\s*$", low):
+        return "no switchport voice vlan"
+    if re.match(r"switchport\s+trunk\s+allowed\s+vlan\s+.+", low):
+        return "no " + raw                       # 带列表移除对应 VLAN
+    if re.match(r"switchport\s+nonegotiate\s*$", low):
+        return "no switchport nonegotiate"
+    if re.match(r"channel-group\s+\d+\b", low):
+        return "no channel-group"
+    if re.match(r"eth-trunk\s+\d+\s*$", low):
+        return "undo eth-trunk"                  # 华为接口视图
+    if re.match(r"stp\s+edged-port\s+enable\s*$", low):
+        return "undo stp edged-port"
+    if re.match(r"(speed|duplex|mtu)\s+\S+\s*$", low):
+        return neg + low.split()[0]
+    if re.match(r"negotiation\s+(auto|disable)\s*$", low):
+        return "undo negotiation auto" if family != "ios" else ""
+    # ---- 通用形态 ----
+    if re.match(r"(ip|ipv6)\s+address\b", low):
+        return neg + raw
     if low == "shutdown":
         return "no shutdown" if family == "ios" else "undo shutdown"
     if low.startswith(("description", "alias ")):
         return "no description" if family == "ios" else "undo description"
     if low.startswith("vlan batch"):
-        return "undo " + raw
-    if re.match(r"(?i)vlan\s+\d+\s*$", raw):
-        return "undo " + raw if family == "cn" else "no " + raw
-    if re.match(r"(?i)(ospf(?:\s+\d+)?|bgp\s+\S+|acl\b.*)$", raw):
-        return ("no " if family == "ios" else "undo ") + raw
+        return "undo " + raw if family == "cn" else ""
+    if re.match(r"vlan\s+\d+\s*$", low):
+        return ("undo " if family == "cn" else "no ") + raw
+    if re.match(r"(ospf(?:\s+\d+)?|bgp\s+\S+|acl\b.*)$", low):
+        return neg + raw
+    rule = re.match(r"rule\s+(\d+)\b", low)
+    if rule:
+        return f"undo rule {rule.group(1)}"      # 华为/华三 ACL 按编号撤销
     if low.startswith(("lldp enable", "lldp run", "cdp run",
                        "ip route-static", "ip route ", "dhcp enable",
-                       "port link-type", "port default vlan", "switchport",
-                       "rule ", "permit ", "deny ", "peer ", "network ",
+                       "permit ", "deny ", "peer ", "network ",
                        "area ", "import-route")):
-        return ("no " if family == "ios" else "undo ") + raw
+        return neg + raw
+    # sysname/hostname、未知命令等逆形态不确定：不编造，标注人工核对。
     return ""
 
 
@@ -1139,12 +1229,30 @@ def build_rollback_sequence(items: list[dict], family: str,
                 r"(?i)(vlan\s+\d+\s*$|ospf(?:\s+\d+)?\s*$|bgp\s+\S+|acl\b)",
                 item.get("command") or ""):
             continue
-        inverse = _inverse_command(item["command"], family)
+        inverse = _inverse_command(item["command"], family, vendor=vendor)
         if item.get("is_navigation") and inverse:
             notes.append(f"回退「{item['command']}」会删除该上下文；若它在变更前已存在，请勿执行回退。")
         if not inverse:
             notes.append(f"「{item['command']}」无法自动生成可靠回退命令，需人工确认原配置后回退。")
             continue
+        # 生成后经 dry-run 语法检查：可疑形态不建必错的回退单；
+        # 模拟未覆盖的保留但标注需人工核对。
+        try:
+            from .devices.mock_syntax import judge_command
+            verdict = judge_command(
+                vendor or ("cisco" if family == "ios" else "huawei"),
+                inverse)
+        except Exception:  # noqa: BLE001 - 预演不可用不阻断回退生成
+            verdict = {"verdict": "unknown", "reason": "预演不可用"}
+        if verdict.get("verdict") == "suspicious":
+            notes.append(
+                f"「{item['command']}」的自动回退「{inverse}」经语法预演"
+                f"判定可疑（{verdict.get('reason') or ''}），未纳入回退单，"
+                "需人工核对正确回退写法。")
+            continue
+        if verdict.get("verdict") == "unknown":
+            notes.append(
+                f"回退「{inverse}」语法模拟未覆盖，批准前请人工核对。")
         context = item.get("view_before") or {}
         rollback.append({
             "command": inverse,
@@ -1437,16 +1545,24 @@ def normalize_sequence(commands, vendor: str | None = None,
             warnings.append(f"校验命令「{command}」不是只读命令，已忽略：{reason}")
             continue
         verification.append(command)
-    # v2.1：批量划 VLAN 未带校验命令时自动补，执行完核对生效情况
-    if classification == "change" and not verification and any(
-            re.match(r"(?i)(port\s+default\s+vlan|switchport\s+access\s+vlan)\s+\d+",
-                     item["command"]) for item in items):
-        auto_check = ("show vlan brief" if family == "ios"
-                      else "display port vlan")
-        verification.append(auto_check)
-        warnings.append(
-            f"已自动加执行后校验「{auto_check}」，批准执行完会核对"
-            "VLAN 生效情况并汇总给你。")
+    # 批量划 VLAN 未带校验命令时自动补。v2.3.1：优先证据最直接的
+    # display vlan <id> / show vlan id <id>（成员接口清单可逐口核对），
+    # 不再用 display port vlan 数「提到 VLAN 的行数」猜生效数。
+    if classification == "change" and not verification:
+        vlan_ids = []
+        for item in items:
+            match = re.match(
+                r"(?i)(?:port\s+default\s+vlan|port\s+access\s+vlan|"
+                r"switchport\s+access\s+vlan)\s+(\d+)", item["command"])
+            if match and int(match.group(1)) not in vlan_ids:
+                vlan_ids.append(int(match.group(1)))
+        for vlan_id in vlan_ids:
+            auto_check = (f"show vlan id {vlan_id}" if family == "ios"
+                          else f"display vlan {vlan_id}")
+            verification.append(auto_check)
+            warnings.append(
+                f"已自动加执行后校验「{auto_check}」，批准执行完会核对"
+                "VLAN 生效情况并汇总给你。")
     impact = _sequence_impact(items, target_interface)
     overall_risk = max_risk(items)
     return {

@@ -212,12 +212,14 @@ class TestProfileExperienceGoal(AdaptiveBase):
             "command": "display port vlan", "status": "passed",
             "output": "GE0/0/1 100"}], True)
         self.assertFalse(bad["achieved"])
-        self.assertIn("目标证据不足", bad["diagnosis"])
+        # v2.3.1：清单完整性未知时是无法判定，不是未达成
+        self.assertEqual(bad["status"], "unknown")
+        self.assertIn("不等于未达成", bad["diagnosis"])
 
 
 class TestGoalCorrectionProposal(ApprovalApiBase):
     def test_unmet_goal_creates_correction_proposal(self):
-        """命令执行完但目标证据不足→自动诊断+修正提案（走审批不自动执行）。"""
+        """目标明确未达成→修正提案；证据不足只判无法判定（v2.3.1）。"""
         device = self.ssh_device
         goal = adaptive.extract_goal(
             "GigabitEthernet0/0/1~GigabitEthernet0/0/24 划到 VLAN 100",

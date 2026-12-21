@@ -21,6 +21,7 @@ from . import adaptive, change_window, db, platform_log
 from .command_policy import (
     RISK_LABELS,
     apply_pipe_filters,
+    is_pure_navigation,
     classify_command as _policy_classify,
     classify_command_detail as _policy_detail,
     max_risk,
@@ -94,6 +95,8 @@ def build_execution_summary(approval_id, device_name, execution,
         if check["status"] == "passed":
             headline += f"；校验通过（{check['command']}"
             headline += f"，{check['note']}）" if check["note"] else "）"
+        elif check["status"] == "unknown":
+            headline += f"；校验无法判定（{check['command']}：{check['note'] or '证据不足'}）"
         else:
             headline += f"；校验需注意（{check['command']}：{check['note'] or '结果与预期不符，请人工核对'}）"
     return {"headline": headline, "detail": detail,
@@ -218,6 +221,43 @@ def _is_disconnect_text(text: str) -> bool:
         "connection reset", "broken pipe", "channel", "超时"))
 
 
+def _reconcile_navigation_tail(execution: dict) -> dict:
+    """变更行全成功、仅纯导航行失败/跳过时，整单按成功判定（v2.3.1）。
+
+    传输层已豁免纯导航，这里是第二道防线（老单/其他传输路径）：
+    配置已生效就报成功，不生成回退、不记 failure。
+    """
+    if execution.get("success"):
+        return execution
+    lines = execution.get("lines") or []
+    failed = [l for l in lines if l.get("status") == "failed"]
+    if not failed or not all(is_pure_navigation(l.get("command"))
+                             for l in failed):
+        return execution
+    change_lines = [l for l in lines
+                    if l.get("classification") == "change"
+                    and not is_pure_navigation(l.get("command"))
+                    and not l.get("is_navigation")]
+    if change_lines and not all(l.get("status") == "executed"
+                                for l in change_lines):
+        return execution
+    skipped = [l for l in lines if l.get("status") == "skipped"]
+    if not all(is_pure_navigation(l.get("command")) for l in skipped):
+        return execution
+    warnings = list(execution.get("warnings") or [])
+    for line in failed:
+        line["status"] = "skipped"
+        line["navigation_warning"] = line.get("error") or "导航未完成"
+        line["error"] = ""
+        line["error_classification"] = {}
+        warnings.append(
+            f"第 {line.get('index')} 行导航「{line.get('command')}」未完成，"
+            "不影响已生效配置。")
+    execution.update(success=True, stopped_at=None, warnings=warnings,
+                     navigation_tail_warning=True)
+    return execution
+
+
 def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key,
                                 progress_callback=None) -> dict:
     """同一传输会话执行序列；成功后执行只读校验命令。
@@ -239,6 +279,7 @@ def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key,
                     deepcopy(items), progress_callback=progress_callback)
             except TypeError:
                 execution = transport.execute_sequence(deepcopy(items))
+            execution = _reconcile_navigation_tail(execution)
             if not execution.get("success") and attempt + 1 < attempts \
                     and _is_transport_failure(execution):
                 continue  # 只读序列瞬断：关旧传输，下一轮重连整段重发
@@ -281,26 +322,38 @@ def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key,
                         summary_note = ""
                         vlan_match = next(
                             (re.search(r"(?i)(?:port\s+default\s+vlan|"
+                                       r"port\s+access\s+vlan|"
                                        r"switchport\s+access\s+vlan)\s+(\d+)",
                                        str(item.get("command") or ""))
                              for item in items
                              if re.search(r"(?i)(?:port\s+default\s+vlan|"
+                                          r"port\s+access\s+vlan|"
                                           r"switchport\s+access\s+vlan)\s+\d+",
                                           str(item.get("command") or ""))),
                             None)
                         if vlan_match and status == "passed":
-                            vlan_id = vlan_match.group(1)
-                            hits = [ln for ln in (output or "").splitlines()
-                                    if re.search(rf"\b{vlan_id}\b", ln)]
-                            if hits:
-                                summary_note = (
-                                    f"校验输出中有 {len(hits)} 行提到 "
-                                    f"VLAN {vlan_id}")
-                            else:
+                            vlan_id = int(vlan_match.group(1))
+                            parsed = adaptive.parse_vlan_membership(
+                                [{"command": command, "output": output}],
+                                vlan_id)
+                            if parsed["not_exist"]:
                                 status = "warning"
                                 summary_note = (
-                                    f"校验输出未提到 VLAN {vlan_id}，"
-                                    "可能未生效，请人工核对")
+                                    f"校验明确显示 VLAN {vlan_id} 不存在")
+                            elif parsed["interfaces"]:
+                                summary_note = (
+                                    f"VLAN {vlan_id} 生效接口 "
+                                    f"{len(parsed['interfaces'])} 个")
+                            elif parsed["parseable"]:
+                                status = "warning"
+                                summary_note = (
+                                    f"校验清单中 VLAN {vlan_id} 无成员接口")
+                            else:
+                                # 证据不足≠未生效：无法判定，不报警告失败
+                                status = "unknown"
+                                summary_note = (
+                                    f"校验输出未能解析出 VLAN {vlan_id} "
+                                    "成员清单，无法判定")
                         verification.append({
                             "command": command, "status": status,
                             "output": (output or "")[:8000],
@@ -626,7 +679,10 @@ def submit_command(device_id, command="", source="manual", context="",
             raise ApprovalError(
                 403, "只读账号无权提交变更命令提案，请使用管理员账号"
                      "（只读命令可直接执行）")
-        sequence_payload = _sequence_payload(normalized, goal=goal)
+        scoped_goal = adaptive.scope_goal_to_sequence(
+            goal, normalized.get("items") or [],
+            target_interface=target_interface)
+        sequence_payload = _sequence_payload(normalized, goal=scoped_goal)
         sequence_payload["is_correction"] = bool(_is_correction)
         rollback_payload = {"items": normalized.get("rollback_sequence") or [],
                             "notes": normalized.get("rollback_notes") or []}
@@ -853,6 +909,8 @@ def approve(approval_id, username="", fernet_key=None,
             if line.get("status") == "executed"
             and line.get("classification") == "change"
             and not line.get("is_navigation")]
+        stopped_is_navigation = bool(stopped) and is_pure_navigation(
+            stopped.get("command"))
         unknown_state = _is_transport_failure(execution) \
             or execution.get("stopped_at") is None
         if not rollback_items:
@@ -860,6 +918,9 @@ def approve(approval_id, username="", fernet_key=None,
             execution["rollback_auto_note"] = (
                 "无可自动生成的回退序列，未自动建单"
                 + (f"：{notes}" if notes else "，请人工确认原配置后提案"))
+        elif stopped_is_navigation:
+            execution["rollback_auto_note"] = (
+                "变更行已执行、仅尾部导航未完成，未自动生成回退单")
         elif not executed_change and not unknown_state:
             execution["rollback_auto_note"] = (
                 "失败发生在首个变更行生效前，未自动生成回退单"
@@ -899,7 +960,10 @@ def approve(approval_id, username="", fernet_key=None,
         current["id"], current["device_name"], execution, error)
     # v2.2 目标达成判定：以校验证据为准，未达成自动诊断并生成修正
     # 提案（仍走审批、绝不自动重发变更；修正单本身不再连环生成）
-    goal = (current.get("sequence") or {}).get("goal") or {}
+    goal = adaptive.scope_goal_to_sequence(
+        (current.get("sequence") or {}).get("goal") or {},
+        normalized["items"],
+        target_interface=current.get("target_interface") or "")
     goal_result = adaptive.evaluate_goal(
         goal, execution.get("verification") or [],
         bool(execution.get("success")) and not error)
@@ -914,12 +978,14 @@ def approve(approval_id, username="", fernet_key=None,
             f"目标判定 #{current['id']}（{current['device_name']}）："
             f"{goal_result['label']}"
             + (f"；{goal_result['diagnosis']}" if goal_result["diagnosis"] else ""),
-            level="info" if goal_result["achieved"] else "warn",
+            level="warn" if goal_result.get("status") == "not_achieved"
+            else "info",
             username=username, device_id=current["device_id"],
             device_name=current["device_name"],
             detail={"goal": goal, "goal_result": goal_result},
             ref_type="approval", ref_id=current["id"])
-        if not goal_result["achieved"] and execution.get("success") \
+        if goal_result.get("status") == "not_achieved" \
+                and execution.get("success") \
                 and not (current.get("sequence") or {}).get("is_correction"):
             try:
                 correction_commands = []

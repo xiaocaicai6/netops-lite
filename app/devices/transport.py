@@ -12,7 +12,9 @@ from abc import ABC, abstractmethod
 from copy import deepcopy
 
 from ..command_policy import (apply_pipe_filters as _apply_pipe_filters,
-                              command_timeout, split_pipe_segments,
+                              command_timeout, is_pure_navigation,
+                              navigation_should_skip,
+                              parse_interface_target, split_pipe_segments,
                               validate_readonly_command, view_from_prompt)
 from . import hostkeys
 from .command_errors import classify_device_error
@@ -49,6 +51,7 @@ class Transport(ABC):
         供审批执行进度展示；回调异常不影响执行。
         """
         lines = [deepcopy(item) for item in (items or [])]
+        warnings: list[str] = []
         for idx, item in enumerate(lines, start=1):
             item.setdefault("index", idx)
             item["status"] = "pending"
@@ -65,15 +68,23 @@ class Transport(ABC):
                     item["output"] = self.send_config([command])
                 item["status"] = "executed"
             except Exception as exc:  # noqa: BLE001
+                if is_pure_navigation(command):
+                    item["status"] = "skipped"
+                    item["navigation_warning"] = str(exc)
+                    warnings.append(
+                        f"导航「{command}」未完成（{exc}），"
+                        "不影响已生效配置。")
+                    continue
                 item["status"] = "failed"
                 item["error"] = str(exc)
                 for rest in lines[pos + 1:]:
                     rest["status"] = "skipped"
                 return {"success": False, "lines": lines,
-                        "stopped_at": item.get("index"), "warnings": [],
+                        "stopped_at": item.get("index"),
+                        "warnings": warnings,
                         "cleanup": "", "final_view": {}}
         return {"success": True, "lines": lines, "stopped_at": None,
-                "warnings": [], "cleanup": "", "final_view": {}}
+                "warnings": warnings, "cleanup": "", "final_view": {}}
 
     def collect(self, vendor: str, items: list[str]) -> dict:
         """按厂商模板批量采集，单项失败不中断整体，错误写入回显。"""
@@ -263,13 +274,34 @@ class SSHTransport(Transport):
             result["final_view"] = view_from_prompt(self._ssh_prompt(), vendor)
             return result
 
+        def nav_warn(item, message):
+            item["status"] = "skipped"
+            item["navigation_warning"] = message
+            item["error"] = ""
+            item["error_classification"] = {}
+            result["warnings"].append(
+                f"第 {item.get('index')} 行导航「{item.get('command')}」"
+                f"未完成（{message}），不影响已生效配置。")
+
         for pos, item in enumerate(lines):
             command = str(item.get("command") or "").strip()
             prompt = self._ssh_prompt()
             actual_view = view_from_prompt(prompt, vendor)
             actual = actual_view.get("kind") or "unknown"
             expected = (item.get("view_before") or {}).get("kind") or "unknown"
-            if not (expected == "unknown" or actual == "unknown" or expected == actual
+            pure_nav = is_pure_navigation(command)
+            if pure_nav and navigation_should_skip(command, actual):
+                item["status"] = "executed"
+                item["skipped_navigation"] = True
+                item["actual_view_before"] = actual_view
+                item["actual_view_after"] = actual_view
+                item["note"] = (f"已在{actual_view.get('label') or actual}，"
+                                "导航行无需发送，视为完成")
+                _notify_progress(progress_callback, pos + 1, len(lines),
+                                 command, "running")
+                continue
+            if not (pure_nav or expected == "unknown" or actual == "unknown"
+                    or expected == actual
                     or {expected, actual} <= {"user", "privileged"}):
                 return fail(pos, item,
                             f"视图不符，未发送该行：期望{item.get('view_label') or expected}，"
@@ -292,6 +324,9 @@ class SSHTransport(Transport):
                     output += conn.read_until_prompt(read_timeout=line_timeout)
             except Exception as exc:  # noqa: BLE001
                 item["output"] = str(exc)[-2000:]
+                if pure_nav:
+                    nav_warn(item, str(exc))
+                    continue
                 return fail(pos, item, f"SSH 序列执行失败：{exc}", {
                     "category": "transport_error", "label": "传输/超时错误",
                     "suggested_action": "已停止后续行；确认已执行行影响后再决定回退。"})
@@ -301,6 +336,10 @@ class SSHTransport(Transport):
                 output, command=command, vendor=vendor, mode=actual)
             item["error_classification"] = classification
             if classification.get("category") not in (None, "", "none"):
+                if pure_nav:
+                    nav_warn(item, (output or "").strip()[-300:]
+                             or classification.get("label") or "导航未完成")
+                    continue
                 return fail(pos, item,
                             f"第 {item.get('index')} 行执行失败（{classification.get('label')}）："
                             f"{(output or '').strip()[-500:]}", classification)
@@ -352,6 +391,13 @@ class MockTransport(Transport):
         if len(segments) > 1:
             base_output = self.run_command(segments[0])
             return _apply_pipe_filters(base_output, segments[1:])
+        vlan_cmd = re.match(
+            r"(?i)(?:display\s+vlan|show\s+vlan(?:\s+id)?)\s+(\d+)\s*$",
+            command.strip())
+        if vlan_cmd:
+            return self._vlan_output(int(vlan_cmd.group(1)))
+        if re.match(r"(?i)display\s+port\s+vlan\s*$", command.strip()):
+            return self._port_vlan_output()
         cmds = vendor_commands(self.device["vendor"])
         # 精确匹配模板命令
         for item, tpl in cmds.items():
@@ -387,6 +433,97 @@ class MockTransport(Transport):
             )
         return f"[演示模式] 模拟设备未预置命令回显：{command}"
 
+    def _vlan_members(self) -> dict:
+        with _mock_lock:
+            return {int(k): list(v) for k, v in
+                    (self.state.get("vlan_members") or {}).items()}
+
+    def _vlan_output(self, vlan_id: int) -> str:
+        members = self._vlan_members().get(vlan_id) or []
+        config = self.state.get("config") or ""
+        exists = bool(members) or bool(re.search(
+            rf"(?im)^\s*vlan\s+(?:batch\s+[^\n]*\b{vlan_id}\b|{vlan_id}\s*$)",
+            config))
+        if not exists:
+            return "Error: The VLAN does not exist."
+        wrapped = []
+        for i in range(0, len(members), 4):
+            wrapped.append(" ".join(members[i:i + 4]))
+        if self.device.get("vendor") in ("cisco", "ruijie"):
+            return (f"VLAN Name                             Status    Ports\n"
+                    f"---- -------------------------------- --------- "
+                    f"-------------------------------\n"
+                    f"{vlan_id:<4} VLAN{vlan_id:04d}                         "
+                    f"active    {', '.join(members)}")
+        return (f"VID  Status  Property      MAC-LRN  Statistics  Description\n"
+                f"{vlan_id:<4} enable  default       enable   disable     "
+                f"VLAN {vlan_id:04d}\n"
+                f"Tagged   Port: \n"
+                f"Untagged Port: " + "\n               ".join(wrapped))
+
+    def _port_vlan_output(self) -> str:
+        rows = ["Port                     Link Type    PVID  Trunk VLAN List",
+                "-" * 79]
+        seen = {}
+        for vlan_id, members in self._vlan_members().items():
+            for name in members:
+                seen[name] = vlan_id
+        for name in sorted(seen):
+            rows.append(f"{name:<24} access       {seen[name]:<5} -")
+        return "\n".join(rows)
+
+    def _apply_vlan_assignments(self, lines) -> None:
+        """跟踪演示设备 VLAN 成员：下发/回退真实改变 display vlan 结果。"""
+        members_now: list[str] = []
+        with _mock_lock:
+            vlan_members = self.state.setdefault("vlan_members", {})
+            for ln in lines:
+                text = str(ln).strip()
+                low = text.lower()
+                nav = re.match(r"(?i)port-group\s+group-member\s+(.+)$", text) \
+                    or re.match(r"(?i)interface\s+range\s+(.+)$", text)
+                if nav:
+                    members_now = []
+                    tokens = nav.group(1).replace(",", " ").split()
+                    k = 0
+                    while k < len(tokens):
+                        if k + 2 < len(tokens) and tokens[k + 1].lower() == "to":
+                            parsed = parse_interface_target(
+                                f"{tokens[k]}~{tokens[k + 2]}")
+                            k += 3
+                        else:
+                            parsed = parse_interface_target(tokens[k])
+                            k += 1
+                        if parsed:
+                            members_now.extend(parsed["interfaces"])
+                    continue
+                iface = re.match(r"(?i)interface\s+(\S+)$", text)
+                if iface:
+                    parsed = parse_interface_target(iface.group(1))
+                    members_now = parsed["interfaces"] if parsed else []
+                    continue
+                assign = re.match(
+                    r"(?i)(?:port\s+default\s+vlan|port\s+access\s+vlan|"
+                    r"switchport\s+access\s+vlan)\s+(\d+)\s*$", text)
+                if assign and members_now:
+                    vlan_id = int(assign.group(1))
+                    for other in list(vlan_members):
+                        vlan_members[other] = [
+                            n for n in vlan_members[other]
+                            if n not in members_now]
+                    current = vlan_members.setdefault(vlan_id, [])
+                    for name in members_now:
+                        if name not in current:
+                            current.append(name)
+                    continue
+                if re.match(r"(?i)(undo\s+port\s+(default|access)\s+vlan|"
+                            r"no\s+switchport\s+access\s+vlan)\s*$", text) \
+                        and members_now:
+                    for other in list(vlan_members):
+                        vlan_members[other] = [
+                            n for n in vlan_members[other]
+                            if n not in members_now]
+
     def _traffic_output(self) -> str:
         """按流量画像动态生成计数器：基数 + 速率 × 进程运行秒数。"""
         profile = TRAFFIC_PROFILES.get(self.device["mock_key"], {})
@@ -418,6 +555,7 @@ class MockTransport(Transport):
                  and ln.strip().lower() not in (
                      "system-view", "configure terminal", "quit", "exit",
                      "return", "end")]
+        self._apply_vlan_assignments(clean)
         with _mock_lock:
             self.state["deployed"] = True
             if len(clean) >= 8 and any(
@@ -468,7 +606,18 @@ class MockTransport(Transport):
         for pos, item in enumerate(lines):
             command = str(item.get("command") or "").strip()
             expected = (item.get("view_before") or {}).get("kind") or "unknown"
-            if not (expected == "unknown" or expected == current["kind"]
+            pure_nav = is_pure_navigation(command)
+            if pure_nav and navigation_should_skip(command, current["kind"]):
+                item["status"] = "executed"
+                item["skipped_navigation"] = True
+                item["actual_view_before"] = deepcopy(current)
+                item["actual_view_after"] = deepcopy(current)
+                item["note"] = "已在目标视图，导航行无需发送，视为完成"
+                _notify_progress(progress_callback, pos + 1, len(lines),
+                                 command, "running")
+                continue
+            if not (pure_nav or expected == "unknown"
+                    or expected == current["kind"]
                     or {expected, current["kind"]} <= {"user", "privileged"}):
                 item["status"] = "failed"
                 item["error"] = (f"视图不符，未发送该行：期望{item.get('view_label') or expected}，"
@@ -489,7 +638,25 @@ class MockTransport(Transport):
             elif item.get("is_navigation"):
                 item["output"] = ""
             else:
-                item["output"] = self.send_config([command])
+                context = item.get("view_before") or {}
+                prefix = []
+                if context.get("kind") == "interface" and context.get("target"):
+                    target = str(context["target"])
+                    parsed = parse_interface_target(target)
+                    if parsed and parsed["count"] > 1:
+                        vendor = self.device.get("vendor")
+                        if vendor == "huawei":
+                            prefix = [f"port-group group-member "
+                                      f"{parsed['first']} to {parsed['last']}"]
+                        else:
+                            prefix = [f"interface range {parsed['first']} "
+                                      f"to {parsed['last']}"]
+                    elif re.match(r"(?i)(port-group|interface\s+range)\b",
+                                  target):
+                        prefix = [target]
+                    else:
+                        prefix = [f"interface {target}"]
+                item["output"] = self.send_config(prefix + [command])
             current = deepcopy(item.get("view_after") or current)
             item["actual_view_after"] = deepcopy(current)
             item["status"] = "executed"

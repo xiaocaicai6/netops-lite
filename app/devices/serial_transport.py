@@ -519,6 +519,7 @@ class MockConsoleStream(ByteStream):
         self._stage = "username"  # username/password/enable_password/logged_in
         self._view = "user"       # user/system
         self._subview = ""
+        self._port_group_last = ""  # port-group quit 后真机落在成员接口视图
         self._privileged = False
         self._paging_disabled = False
         self._waiting_more: str | None = None
@@ -749,7 +750,12 @@ class MockConsoleStream(ByteStream):
             self._subview = ""
             self._enqueue(self._prompt())
         elif low in ("quit", "exit"):
-            if self._subview:
+            if self._subview == "port-group" and self._port_group_last:
+                # v2.3.1 真机原案：port-group 里 quit 后提示符落在成员
+                # 接口视图（如 [XLY-24P-GigabitEthernet0/0/17]），不是
+                # 系统视图；后续 return 必须按实际提示符发送。
+                self._subview = self._port_group_last
+            elif self._subview:
                 self._subview = ""
             elif self._view == "system":
                 self._flush_pending_config()
@@ -795,6 +801,13 @@ class MockConsoleStream(ByteStream):
                 self._enqueue("Error: Unrecognized command found at '^' position.\r\n"
                               + self._prompt())
                 return
+            if re.match(r"(?i)undo\s+port\s+(default\s+vlan\s+\d+|"
+                        r"link-type\s+(access|trunk|hybrid))\s*$", line):
+                # 真机：undo 形态不带原参数，带参报 Too many parameters
+                self._enqueue("                          ^\r\n"
+                              "Error: Too many parameters found at '^' "
+                              "position.\r\n" + self._prompt())
+                return
             known_config = re.match(
                 r"(?i)(undo\s+|no\s+)?(interface|vlan|ip|ipv6|description|"
                 r"shutdown|port|switchport|speed|duplex|mtu|sysname|hostname|"
@@ -821,6 +834,9 @@ class MockConsoleStream(ByteStream):
                 self._subview = ""
             elif low.startswith("port-group"):
                 self._subview = "port-group"
+                members = re.findall(
+                    r"(?i)(GigabitEthernet\d+(?:/\d+){1,3})", line)
+                self._port_group_last = members[-1] if members else ""
             elif low.startswith("interface "):
                 self._subview = line.split(None, 1)[1].strip()
             elif re.match(r"(?i)vlan\s+\d+\s*$", line):

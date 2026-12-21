@@ -391,27 +391,124 @@ _QUERY_RE = re.compile(r"(查|看|显示|多少|状态|怎么样|巡检|display|
 
 
 def extract_goal(message: str, device: dict | None = None) -> dict:
-    """从用户需求提炼可验证目标（确定性规则，不依赖模型猜测）。"""
+    """从用户需求提炼可验证目标（确定性规则，不依赖模型猜测）。
+
+    多段需求逐段提取（如 1~20 划 VLAN100、21~23 划 VLAN10 分别成
+    标准）；trunk 允许 VLAN 范围不是 access 生效接口数标准，不误提。
+    """
     text = str(message or "")
     criteria = []
-    vlan = re.search(r"(?i)vlan\s*(\d{1,4})", text)
-    iface_range = re.search(
-        r"([A-Za-z][\w\-]*\d+(?:/\d+){1,3}\s*(?:~|to|-)\s*"
-        r"(?:[A-Za-z][\w\-]*)?\d*(?:/\d+){0,3})", text)
-    target = parse_interface_target(iface_range.group(1)) if iface_range else None
-    if vlan and target:
-        criteria.append({
-            "type": "vlan_interface_count", "vlan": int(vlan.group(1)),
-            "expected_count": target["count"],
-            "interfaces": target["interfaces"],
-            "label": f"VLAN {vlan.group(1)} 生效接口数={target['count']}"})
-    elif vlan and _CHANGE_RE.search(text):
-        criteria.append({"type": "vlan_exists", "vlan": int(vlan.group(1)),
-                         "label": f"VLAN {vlan.group(1)} 已存在/生效"})
+    segments = [seg.strip() for seg in re.split(r"[\n；;。]", text) if seg.strip()]
+    for segment in segments or [text]:
+        if re.search(r"(?i)trunk|允许.*通过|allow-pass|allowed\s+vlan",
+                     segment):
+            continue
+        vlan = re.search(r"(?i)vlan\s*(\d{1,4})", segment)
+        iface_range = re.search(
+            r"([A-Za-z][\w\-]*\d+(?:/\d+){1,3}\s*(?:~|to|-)\s*"
+            r"(?:[A-Za-z][\w\-]*)?\d*(?:/\d+){0,3})", segment)
+        target = (parse_interface_target(iface_range.group(1))
+                  if iface_range else None)
+        if vlan and target:
+            criterion = {
+                "type": "vlan_interface_count", "vlan": int(vlan.group(1)),
+                "expected_count": target["count"],
+                "interfaces": target["interfaces"],
+                "label": f"VLAN {vlan.group(1)} 生效接口数={target['count']}"}
+            if criterion not in criteria:
+                criteria.append(criterion)
+    if not criteria:
+        vlan = re.search(r"(?i)vlan\s*(\d{1,4})", text)
+        if vlan and _CHANGE_RE.search(text) and not re.search(
+                r"(?i)trunk|允许.*通过", text):
+            criteria.append({"type": "vlan_exists",
+                             "vlan": int(vlan.group(1)),
+                             "label": f"VLAN {vlan.group(1)} 已存在/生效"})
     kind = "change" if _CHANGE_RE.search(text) else (
         "query" if _QUERY_RE.search(text) else "general")
     return {"kind": kind, "text": text[:300], "criteria": criteria,
             "device_id": (device or {}).get("id")}
+
+
+def _sequence_interfaces(items, target_interface="") -> list[str]:
+    interfaces: list[str] = []
+    for item in items or []:
+        command = str(item.get("command") or "") if isinstance(item, dict) \
+            else str(item or "")
+        nav = re.match(r"(?i)port-group\s+group-member\s+(.+)$", command) \
+            or re.match(r"(?i)interface\s+range\s+(.+)$", command)
+        if nav:
+            tokens = nav.group(1).replace(",", " ").split()
+            k = 0
+            while k < len(tokens):
+                if k + 2 < len(tokens) and tokens[k + 1].lower() == "to":
+                    parsed = parse_interface_target(
+                        f"{tokens[k]}~{tokens[k + 2]}")
+                    k += 3
+                else:
+                    parsed = parse_interface_target(tokens[k])
+                    k += 1
+                if parsed:
+                    interfaces.extend(parsed["interfaces"])
+            continue
+        iface = re.match(r"(?i)interface\s+(\S+)$", command)
+        if iface:
+            parsed = parse_interface_target(iface.group(1))
+            if parsed:
+                interfaces.extend(parsed["interfaces"])
+    if not interfaces and target_interface:
+        parsed = parse_interface_target(target_interface)
+        if parsed:
+            interfaces = parsed["interfaces"]
+    seen, out = set(), []
+    for name in interfaces:
+        key = _canonical_interface(name)
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def scope_goal_to_sequence(goal: dict, items,
+                           target_interface: str = "") -> dict:
+    """把整段用户目标收窄到本张审批单实际执行的范围。
+
+    v2.3.1 真机原案：同一需求拆成 #14（VLAN100）/#15（VLAN10）两单，
+    两单都带着 VLAN100 标准，#15 因此被误判。按本单序列的 VLAN 分配
+    与接口范围重建标准；本单不涉及的标准不带进来。
+    """
+    goal = dict(goal or {})
+    commands = [str(i.get("command") or "") if isinstance(i, dict)
+                else str(i or "") for i in items or []]
+    assignments = []
+    for command in commands:
+        match = re.match(
+            r"(?i)(?:port\s+default\s+vlan|port\s+access\s+vlan|"
+            r"switchport\s+access\s+vlan)\s+(\d+)\s*$", command.strip())
+        if match and int(match.group(1)) not in assignments:
+            assignments.append(int(match.group(1)))
+    interfaces = _sequence_interfaces(items, target_interface)
+    if assignments and interfaces:
+        goal["criteria"] = [{
+            "type": "vlan_interface_count", "vlan": vlan_id,
+            "expected_count": len(interfaces), "interfaces": interfaces,
+            "label": f"VLAN {vlan_id} 生效接口数={len(interfaces)}"}
+            for vlan_id in assignments]
+        return goal
+    if assignments:
+        scoped = [c for c in goal.get("criteria") or []
+                  if c.get("vlan") in assignments]
+        goal["criteria"] = scoped or [{
+            "type": "vlan_exists", "vlan": vlan_id,
+            "label": f"VLAN {vlan_id} 已存在/生效"}
+            for vlan_id in assignments]
+        return goal
+    sequence_vlans = {int(m.group(1)) for command in commands
+                      for m in re.finditer(r"(?i)vlan\s*(\d{1,4})", command)}
+    if sequence_vlans and goal.get("criteria"):
+        goal["criteria"] = [c for c in goal["criteria"]
+                            if c.get("vlan") in sequence_vlans]
+    return goal
 
 
 def build_plan(message: str, device: dict | None = None) -> dict:
@@ -459,57 +556,274 @@ def build_plan(message: str, device: dict | None = None) -> dict:
     return plan
 
 
+_IFACE_TOKEN = (
+    r"(?:Ten-GigabitEthernet|XGigabitEthernet|GigabitEthernet|"
+    r"FastEthernet|Ethernet|Eth-Trunk|Bridge-Aggregation|"
+    r"Vlan-interface|Vlanif|LoopBack|Loopback|Management|Meth|"
+    r"XGE|GE|FE|Eth)\s*\d+(?:/\d+){0,3}(?:\.\d+)?")
+_IFACE_RE = re.compile(rf"(?i)\b({_IFACE_TOKEN})\b")
+_IFACE_RANGE_RE = re.compile(
+    rf"(?i)\b({_IFACE_TOKEN})\s*(?:~|to|-)\s*"
+    rf"({_IFACE_TOKEN}|\d+)\b")
+_IFACE_ALIAS = {
+    "ge": "gigabitethernet", "gigabitethernet": "gigabitethernet",
+    "xge": "xgigabitethernet", "xgigabitethernet": "xgigabitethernet",
+    "tengigabitethernet": "xgigabitethernet",
+    "fe": "fastethernet", "fastethernet": "fastethernet",
+    "eth": "ethernet", "ethernet": "ethernet",
+    "vlanif": "vlanif", "vlaninterface": "vlanif",
+}
+
+
+def _canonical_interface(name: str) -> str:
+    text = re.sub(r"\s+", "", str(name or ""))
+    match = re.match(r"^([A-Za-z\-]+?)(\d+(?:/\d+){0,3}(?:\.\d+)?)$", text)
+    if not match:
+        return text.lower()
+    prefix = match.group(1).replace("-", "").lower()
+    return _IFACE_ALIAS.get(prefix, prefix) + match.group(2)
+
+
+def _extract_interfaces(text: str) -> dict:
+    """从一段文本提取接口集合（含范围写法），返回 {canonical: 显示名}。"""
+    found: dict[str, str] = {}
+    rest = str(text or "")
+    for match in _IFACE_RANGE_RE.finditer(rest):
+        first, last = match.group(1), match.group(2)
+        parsed = parse_interface_target(f"{first}~{last}")
+        if parsed:
+            for name in parsed["interfaces"]:
+                found[_canonical_interface(name)] = name
+    for match in _IFACE_RE.finditer(rest):
+        name = re.sub(r"\s+", "", match.group(1))
+        found.setdefault(_canonical_interface(name), name)
+    return found
+
+
+def parse_vlan_membership(verification, vlan_id: int) -> dict:
+    """解析校验输出中的 VLAN 成员接口集合（v2.3.1）。
+
+    覆盖 display vlan <id> 的 Untagged/Tagged/UT/TG 清单（含折行与
+    范围写法）、display port vlan 表格（接口+Link Type+PVID）、
+    show vlan id 的 Ports 列、以及「接口 VLAN」逐行形态。
+    返回 {interfaces:{canonical:显示名}, complete, parseable,
+    not_exist, evidence}。complete 表示清单完整、缺口即明确矛盾；
+    解析不出清单时 parseable=False，证据不足不等于未达成。
+    """
+    interfaces: dict[str, str] = {}
+    complete = False
+    parseable = False
+    not_exist = False
+    evidence_parts: list[str] = []
+    for check in verification or []:
+        command = str(check.get("command") or "")
+        output = str(check.get("output") or "")
+        if not output.strip():
+            continue
+        if re.search(r"(?i)(vlan\s+does\s+not\s+exist|"
+                     r"the\s+vlan\s+does\s+not\s+exist|"
+                     r"vlan\s+not\s+found|不存在)", output) and \
+                re.search(rf"(?i)vlan\s*(?:id\s*)?{vlan_id}\b", command + output):
+            not_exist = True
+            complete = True
+            parseable = True
+            evidence_parts.append(f"校验「{command}」明确显示 VLAN {vlan_id} 不存在")
+            continue
+        lines = output.splitlines()
+        # 1) Untagged/Tagged/UT/TG 分节清单
+        section = None
+        section_found = False
+        untagged: dict[str, str] = {}
+        tagged: dict[str, str] = {}
+        for line in lines:
+            label = re.match(
+                r"(?i)^\s*(untagged|tagged|ut|tg)(?:\s+port)?\s*:\s*(.*)$",
+                line)
+            if label:
+                section_found = True
+                section = ("untagged" if label.group(1).lower() in
+                           ("untagged", "ut") else "tagged")
+                target = untagged if section == "untagged" else tagged
+                target.update(_extract_interfaces(label.group(2)))
+                continue
+            if section and re.match(r"^\s*[A-Za-z][\w\- ]{0,30}:", line) \
+                    and not _IFACE_RE.search(line.split(":", 1)[0]):
+                section = None
+                continue
+            if section:
+                target = untagged if section == "untagged" else tagged
+                target.update(_extract_interfaces(line))
+        if section_found:
+            parseable = True
+            complete = True
+            # access 生效看 untagged；无 untagged 节时才用 tagged 兜底
+            chosen = untagged if untagged else tagged
+            interfaces.update(chosen)
+            evidence_parts.append(
+                f"校验「{command}」解析到 VLAN {vlan_id} "
+                f"{'untagged' if untagged else 'tagged'} 接口 "
+                f"{len(chosen)} 个")
+            continue
+        # 2) display port vlan 表格：接口 LinkType PVID ...
+        table_rows = 0
+        table_hits: dict[str, str] = {}
+        for line in lines:
+            row = re.match(
+                rf"(?i)^\s*({_IFACE_TOKEN})\s+"
+                r"(access|trunk|hybrid|dot1q-tunnel)\s+(\d+)\b", line)
+            if row:
+                table_rows += 1
+                if int(row.group(3)) == vlan_id:
+                    name = re.sub(r"\s+", "", row.group(1))
+                    table_hits[_canonical_interface(name)] = name
+        if table_rows:
+            parseable = True
+            interfaces.update(table_hits)
+            evidence_parts.append(
+                f"校验「{command}」表格 {table_rows} 行中 PVID={vlan_id} "
+                f"的接口 {len(table_hits)} 个")
+            # 表格是否完整由调用方结合期望接口覆盖度判定
+            continue
+        # 3) show vlan id <id>：Ports 列即成员清单
+        if re.match(rf"(?i)show\s+vlan\s+(?:id\s*)?{vlan_id}\b", command):
+            found = _extract_interfaces(output)
+            if found or re.search(r"(?i)\bports\b", output):
+                parseable = True
+                complete = True
+                interfaces.update(found)
+                evidence_parts.append(
+                    f"校验「{command}」Ports 列解析到接口 {len(found)} 个")
+                continue
+        # 4) 逐行「接口 ... VLAN号」形态（部分证据，不保证完整）
+        generic: dict[str, str] = {}
+        for line in lines:
+            if re.search(rf"\b{vlan_id}\b", line):
+                generic.update(_extract_interfaces(line))
+        if generic:
+            parseable = True
+            interfaces.update(generic)
+            evidence_parts.append(
+                f"校验「{command}」逐行解析到 VLAN {vlan_id} 接口 "
+                f"{len(generic)} 个（清单完整性未知）")
+    return {"interfaces": interfaces, "complete": complete,
+            "parseable": parseable, "not_exist": not_exist,
+            "evidence": "；".join(evidence_parts)}
+
+
 def evaluate_goal(goal: dict, verification: list[dict],
                   execution_success: bool) -> dict:
-    """目标达成判定：以校验回显证据为准，不以命令发完为准。"""
+    """目标达成三态判定：达成 / 未达成（证据明确矛盾）/ 无法判定。
+
+    v2.3.1：证据不足或解析不了成员清单时是「无法判定」，不报未达成、
+    不生成修正提案；只有清单完整且缺口明确、或 VLAN 明确不存在，
+    才判未达成。成功就报成功，不附带失败噪音。
+    """
     criteria = (goal or {}).get("criteria") or []
     outputs = "\n".join(str(v.get("output") or "") for v in verification or [])
     checks = []
     for criterion in criteria:
         if criterion["type"] == "vlan_interface_count":
             vlan = criterion["vlan"]
-            hits = [ln for ln in outputs.splitlines()
-                    if re.search(rf"\b{vlan}\b", ln)]
-            count_match = re.search(
-                rf"(?i)(?:vlan\s*{vlan}[^\n]*?(\d+)\s*(?:个|ports?|interfaces?)"
-                rf"|(\d+)\s*(?:个|ports?|interfaces?)[^\n]*?vlan\s*{vlan})",
-                outputs)
-            actual = None
-            if count_match:
-                actual = int(count_match.group(1) or count_match.group(2))
-            elif hits:
-                actual = len(hits)
-            achieved = actual is not None and actual >= criterion["expected_count"]
+            expected = criterion.get("interfaces") or []
+            expected_keys = {_canonical_interface(n) for n in expected}
+            parsed = parse_vlan_membership(verification, vlan)
+            actual_keys = set(parsed["interfaces"])
+            matched = expected_keys & actual_keys
+            actual = len(matched) if expected_keys else len(actual_keys)
+            if expected_keys and matched == expected_keys:
+                status = "achieved"
+            elif not expected_keys and parsed["parseable"] and \
+                    len(actual_keys) >= criterion["expected_count"]:
+                status = "achieved"
+            elif parsed["not_exist"]:
+                status = "not_achieved"
+            elif parsed["complete"] and parsed["parseable"]:
+                status = "not_achieved"
+            elif expected_keys and parsed["parseable"] and \
+                    _port_table_covers(verification, expected_keys):
+                status = "not_achieved"
+            else:
+                status = "unknown"
+            missing = [n for n in expected
+                       if _canonical_interface(n) not in actual_keys]
+            evidence = parsed["evidence"] or (
+                f"校验输出未能解析出 VLAN {vlan} 成员接口清单")
+            if status == "achieved":
+                evidence += f"，目标 {criterion['expected_count']} 个接口全部生效"
+            elif status == "not_achieved" and missing:
+                evidence += f"，缺失 {len(missing)} 个（如 {missing[0]}）"
+            elif status == "unknown":
+                summary = " ".join(outputs.split())[:160]
+                evidence += (f"；原始证据摘要：{summary or '（校验无输出）'}")
             checks.append({**criterion, "actual_count": actual,
-                           "achieved": achieved,
-                           "evidence": f"校验输出 {len(hits)} 行提到 VLAN {vlan}"
-                           + (f"，计数 {actual}" if actual is not None else "")})
+                           "status": status,
+                           "achieved": status == "achieved",
+                           "missing_interfaces": missing,
+                           "evidence": evidence})
         elif criterion["type"] == "vlan_exists":
             vlan = criterion["vlan"]
-            achieved = bool(re.search(rf"\b{vlan}\b", outputs))
-            checks.append({**criterion, "achieved": achieved,
-                           "evidence": f"校验输出{'含' if achieved else '未含'}"
-                                       f" VLAN {vlan}"})
-    if checks:
-        achieved_all = execution_success and all(c["achieved"] for c in checks)
-    else:
-        achieved_all = execution_success and all(
-            v.get("status") == "passed" for v in verification or [])
-    diagnosis = ""
-    if not achieved_all:
-        if not execution_success:
-            diagnosis = "序列执行未全部成功，目标未达成；先看失败行分类再修正提案。"
-        elif checks and not all(c["achieved"] for c in checks):
-            failed = [c for c in checks if not c["achieved"]]
-            diagnosis = ("命令已执行但目标证据不足：" + "；".join(
+            parsed = parse_vlan_membership(verification, vlan)
+            header = bool(re.search(
+                rf"(?im)^\s*(?:vid|vlan\s*id)?\s*{vlan}\s+"
+                r"(enable|active|common|default)\b", outputs)) or bool(
+                re.search(rf"(?i)display\s+vlan\s+{vlan}\b",
+                          " ".join(str(v.get("command") or "")
+                                   for v in verification or []))
+                and parsed["parseable"])
+            if parsed["not_exist"]:
+                status = "not_achieved"
+            elif parsed["interfaces"] or header:
+                status = "achieved"
+            else:
+                status = "unknown"
+            checks.append({**criterion, "status": status,
+                           "achieved": status == "achieved",
+                           "evidence": parsed["evidence"] or
+                           f"校验输出未解析出 VLAN {vlan} 存在证据"})
+    if not execution_success:
+        status = "not_achieved"
+        diagnosis = "序列执行未全部成功，目标未达成；先看失败行分类再修正提案。"
+    elif checks:
+        if all(c["status"] == "achieved" for c in checks):
+            status, diagnosis = "achieved", ""
+        elif any(c["status"] == "not_achieved" for c in checks):
+            failed = [c for c in checks if c["status"] == "not_achieved"]
+            status = "not_achieved"
+            diagnosis = ("命令已执行但目标明确未达成：" + "；".join(
                 f"{c['label']}（{c['evidence']}）" for c in failed)
-                + "。可能 VLAN 未创建、接口未生效或校验命令未覆盖，"
-                  "已生成修正提案走审批。")
+                + "。已生成修正提案走审批。")
         else:
-            diagnosis = "校验命令未全部通过，目标未确认达成，请人工核对校验输出。"
-    return {"achieved": achieved_all, "checks": checks,
-            "diagnosis": diagnosis,
-            "label": "目标已达成" if achieved_all else "目标未达成"}
+            unknown = [c for c in checks if c["status"] == "unknown"]
+            status = "unknown"
+            diagnosis = ("命令已执行成功；校验方式未能确认目标"
+                         "（证据不足，不等于未达成）：" + "；".join(
+                             f"{c['label']}（{c['evidence']}）"
+                             for c in unknown))
+    else:
+        if all(v.get("status") == "passed" for v in verification or []):
+            status, diagnosis = "achieved", ""
+        else:
+            status = "unknown"
+            diagnosis = "命令已执行成功；校验未全部通过，目标无法判定，请人工核对校验输出。"
+    labels = {"achieved": "目标已达成", "not_achieved": "目标未达成",
+              "unknown": "目标无法判定"}
+    return {"achieved": status == "achieved", "status": status,
+            "checks": checks, "diagnosis": diagnosis,
+            "label": labels[status]}
+
+
+def _port_table_covers(verification, expected_keys: set) -> bool:
+    """display port vlan 表格是否覆盖全部期望接口（覆盖则缺口即矛盾）。"""
+    covered = set()
+    for check in verification or []:
+        for line in str(check.get("output") or "").splitlines():
+            row = re.match(
+                rf"(?i)^\s*({_IFACE_TOKEN})\s+"
+                r"(access|trunk|hybrid|dot1q-tunnel)\s+(\d+)\b", line)
+            if row:
+                covered.add(_canonical_interface(
+                    re.sub(r"\s+", "", row.group(1))))
+    return bool(expected_keys) and expected_keys <= covered
 
 
 # ------------------------------------------------------------------ 通用自愈

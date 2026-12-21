@@ -84,7 +84,7 @@ class TestInterfaceRangePolicy(unittest.TestCase):
             "quit", "return"])
         self.assertEqual(normalized["impact"]["interface_count"], 24)
         self.assertIn("影响 24 个接口", normalized["impact"]["summary"])
-        self.assertIn("display port vlan",
+        self.assertIn("display vlan 100",
                       normalized["verification_commands"])
         rollback = [i["command"] for i in normalized["rollback_sequence"]]
         self.assertTrue(any("port-group group-member" in c for c in rollback))

@@ -25,7 +25,8 @@ import time
 from abc import ABC, abstractmethod
 from copy import deepcopy
 
-from ..command_policy import command_timeout, view_from_prompt
+from ..command_policy import (command_timeout, is_pure_navigation,
+                              navigation_should_skip, view_from_prompt)
 from .command_errors import classify_device_error
 
 VENDORS = ("huawei", "h3c", "ruijie", "cisco")
@@ -806,8 +807,10 @@ class ConsoleSession:
                          progress_callback=None) -> dict:
         """在同一 Console 会话内按审批序列逐行执行。
 
-        每行发送前用提示符核对视图；任一行报错/回显损坏/视图不符立即
-        停止，后续行标 skipped，并尝试 return/end 恢复用户视图。只读与
+        每行发送前用提示符核对视图；变更行报错/回显损坏/视图不符立即
+        停止，后续行标 skipped，并尝试 return/end 恢复用户视图。纯导航
+        行（return/quit/end/exit 等）豁免视图预检、按实际提示符发送或
+        跳过，导航失败只记警告不决定整单成败（v2.3.1）。只读与
         导航行回显损坏可同步后重发一次，变更行绝不自动重发。
         """
         if not self.logged_in:
@@ -858,6 +861,17 @@ class ConsoleSession:
             result["final_view"] = self.current_view
             return result
 
+        def nav_warn(item: dict, message: str) -> None:
+            """纯导航行失败/跳过：只记警告，继续后续行，不判整单失败。"""
+            item["status"] = "skipped"
+            item["navigation_warning"] = message
+            item["error"] = ""
+            item["error_classification"] = {}
+            item["actual_view_after"] = self.current_view
+            result["warnings"].append(
+                f"第 {item.get('index')} 行导航「{item.get('command')}」"
+                f"未完成（{message}），不影响已生效配置。")
+
         for pos, item in enumerate(lines):
             command = str(item.get("command") or "").strip()
             expected = (item.get("view_before") or {}).get("kind") or "unknown"
@@ -874,8 +888,24 @@ class ConsoleSession:
                     return fail(pos, item, f"进入特权模式失败：{exc}", {
                         "category": "permission_denied", "label": "权限不足",
                         "suggested_action": "请核对 enable/super 密码或账号权限后重新提案。"})
+            pure_nav = is_pure_navigation(command)
+            if pure_nav and navigation_should_skip(command, actual):
+                item["status"] = "executed"
+                item["skipped_navigation"] = True
+                item["actual_view_before"] = actual_view
+                item["actual_view_after"] = actual_view
+                item["note"] = (f"已在{actual_view.get('label') or actual}，"
+                                "导航行无需发送，视为完成")
+                if progress_callback is not None:
+                    try:
+                        progress_callback(pos + 1, len(lines), command,
+                                          "running")
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
             compatible = (
-                expected == "unknown" or actual == "unknown"
+                pure_nav
+                or expected == "unknown" or actual == "unknown"
                 or expected == actual
                 or {expected, actual} <= {"user", "privileged"})
             if not compatible:
@@ -884,7 +914,7 @@ class ConsoleSession:
                 return fail(pos, item, message, {
                     "category": "wrong_mode", "label": "视图/模式不对",
                     "suggested_action": "已在发送前停住，避免命令落入错误视图；请按完整序列重新提案。"})
-            if actual == "unknown" and expected != "unknown":
+            if actual == "unknown" and expected != "unknown" and not pure_nav:
                 result["warnings"].append(
                     f"第 {item.get('index')} 行提示符无法判定视图，按审批序列继续：{self.prompt}")
             item["status"] = "running"
@@ -907,6 +937,9 @@ class ConsoleSession:
                         text, command, self.prompt)
             except ConsoleError as exc:
                 item["output"] = str(exc)[-2000:]
+                if pure_nav:
+                    nav_warn(item, str(exc))
+                    continue
                 return fail(pos, item, str(exc), {
                     "category": "transport_error", "label": "传输/超时错误",
                     "suggested_action": "已停止后续行；请核对串口、波特率与设备状态，确认已执行行影响后再决定回退。"})
@@ -915,6 +948,9 @@ class ConsoleSession:
             if echo_failed:
                 message = (f"命令回显异常，已停止且未自动重发变更行：发送 {command!r}，"
                            f"设备回显 {candidate!r}（状态 {echo_status}）。")
+                if pure_nav:
+                    nav_warn(item, message)
+                    continue
                 return fail(pos, item, message, {
                     "category": "echo_corrupted", "label": "回显损坏",
                     "suggested_action": "请人工核对设备当前配置，确认该行是否已生效后再决定回退或重新提案。"})
@@ -922,13 +958,18 @@ class ConsoleSession:
                 output, command=command, vendor=self.vendor, mode=actual)
             item["error_classification"] = classification
             if classification.get("category") not in (None, "", "none"):
+                if pure_nav:
+                    nav_warn(item, (output or "").strip()[-300:]
+                             or classification.get("label") or "导航未完成")
+                    continue
                 return fail(pos, item,
                             f"第 {item.get('index')} 行执行失败（{classification.get('label')}）："
                             f"{(output or '').strip()[-500:]}", classification)
             item["status"] = "executed"
             expected_after = (item.get("view_after") or {}).get("kind") or "unknown"
             actual_after = self.current_view.get("kind") or "unknown"
-            if expected_after != "unknown" and actual_after != "unknown" \
+            if not pure_nav and expected_after != "unknown" \
+                    and actual_after != "unknown" \
                     and expected_after != actual_after \
                     and not ({expected_after, actual_after} <= {"user", "privileged"}):
                 result["warnings"].append(

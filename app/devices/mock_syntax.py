@@ -234,6 +234,21 @@ def _judge_cn(vendor: str, cmd: str, low: str):
         for marker, hint in _H3C_ONLY:
             if marker in low:
                 return _bad(f"错厂商语法：{hint}")
+    # undo 形态不带原参数（v2.3.1 真机原案：undo port default vlan 100
+    # 报 Too many parameters，正确为 undo port default vlan）
+    for pattern, correct in (
+            (r"undo\s+port\s+default\s+vlan\s+\d+\s*$",
+             "undo port default vlan"),
+            (r"undo\s+port\s+link-type\s+(access|trunk|hybrid)\s*$",
+             "undo port link-type"),
+            (r"undo\s+port\s+trunk\s+pvid\s+vlan\s+\d+\s*$",
+             "undo port trunk pvid vlan"),
+            (r"undo\s+port\s+hybrid\s+pvid\s+vlan\s+\d+\s*$",
+             "undo port hybrid pvid vlan"),
+            (r"undo\s+description\s+\S.*$", "undo description"),
+            (r"undo\s+shutdown\s+\S.*$", "undo shutdown")):
+        if re.match(pattern, low):
+            return _bad(f"undo 形态不带原参数，应写「{correct}」")
     # 关键参数校验
     if low.startswith("ip address"):
         return _check_ip_address(cmd[len("ip address"):].strip(), "cn")
@@ -371,6 +386,18 @@ def _judge_ios(vendor: str, cmd: str, low: str):
         if len(ips) < 2:
             return _bad("ip route 参数不足（应为 目的网段 掩码 下一跳）")
         return _ok()
+    for pattern, correct in (
+            (r"no\s+switchport\s+access\s+vlan\s+\d+\s*$",
+             "no switchport access vlan"),
+            (r"no\s+switchport\s+mode\s+\S.*$", "no switchport mode"),
+            (r"no\s+switchport\s+trunk\s+native\s+vlan\s+\d+\s*$",
+             "no switchport trunk native vlan"),
+            (r"no\s+switchport\s+voice\s+vlan\s+\d+\s*$",
+             "no switchport voice vlan"),
+            (r"no\s+description\s+\S.*$", "no description"),
+            (r"no\s+shutdown\s+\S.*$", "no shutdown")):
+        if re.match(pattern, low):
+            return _bad(f"no 形态不带原参数，应写「{correct}」")
     if low.startswith("switchport access vlan"):
         return _check_vlan_ids(cmd.rsplit(None, 1)[-1])
     if low.startswith("description") and len(cmd.split()) < 2:

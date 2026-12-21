@@ -42,7 +42,6 @@
   .layout { display: flex; min-height: 100vh; }
   .sidebar { width: 208px; background: #001529; color: #fff; padding: 18px 0; flex-shrink: 0; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
   .sidebar .logo { padding: 0 20px 14px; font-size: 16px; font-weight: 700; line-height: 1.4; }
-  .sidebar .logo small { display: block; font-weight: 400; color: #8c9bab; font-size: 12px; margin-top: 4px; }
   .sidebar .who { padding: 0 20px 14px; font-size: 13px; color: #c9d4e0; border-bottom: 1px solid rgba(255,255,255,.12); margin-bottom: 8px; line-height: 1.7; }
   .logout-link { color: #8ea6c1; font-size: 12px; text-decoration: none; margin-left: 6px; }
   .logout-link:hover { color: #fff; text-decoration: underline; }
@@ -103,8 +102,35 @@
     box-shadow: 0 0 0 2px rgba(22,104,220,.15); }
   .llm-channel-select:disabled { cursor: not-allowed; color: #999; background: #fafafa; }
 
-  .settings-card { margin-bottom: 16px; }
+  /* 系统设置分栏：左侧导航 + 右侧单区内容（v2.4.0） */
+  .settings-layout { display: grid; grid-template-columns: 184px minmax(0, 1fr);
+    gap: 16px; align-items: start; }
+  .settings-nav { position: sticky; top: 12px; display: flex;
+    flex-direction: column; gap: 4px; background: #fff;
+    border: 1px solid #e8e8e8; border-radius: 10px; padding: 8px;
+    box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .settings-nav-item { text-align: left; background: transparent; border: 0;
+    border-radius: 7px; padding: 9px 12px; font-size: 14px; color: #333;
+    cursor: pointer; white-space: nowrap; }
+  .settings-nav-item:hover { background: #f5f5f5; }
+  .settings-nav-item.active { background: #e6f4ff; color: #0958d9;
+    font-weight: 600; }
+  .settings-nav-item.has-dirty::after { content: '●'; color: #fa8c16;
+    font-size: 9px; margin-left: 7px; vertical-align: 2px; }
+  .settings-panels { min-width: 0; }
+  .settings-panel { display: none; }
+  .settings-panel.active { display: block; }
+  .settings-savebar { margin-top: 14px; display: flex; gap: 12px;
+    align-items: center; }
+  .settings-savebar[hidden] { display: none; }
+  .settings-card { margin-bottom: 0; }
   .settings-card h3 { margin-top: 0; }
+  @media (max-width: 860px) {
+    .settings-layout { grid-template-columns: minmax(0, 1fr); }
+    .settings-nav { flex-direction: row; overflow-x: auto; top: 0;
+      scrollbar-width: thin; }
+    .settings-nav-item { flex: 0 0 auto; }
+  }
   .settings-sub { margin: 16px 0 8px; font-size: 13px; color: var(--muted, #666); }
   .help-tip { display: inline-block; width: 15px; height: 15px; line-height: 15px;
     text-align: center; border: 1px solid #bbb; border-radius: 50%;
@@ -470,7 +496,7 @@
 <div id="app-view">
   <div class="layout">
     <div class="sidebar">
-      <div class="logo">网络智能运维助手<small>单机版 · 只读优先 · 下发需确认</small></div>
+      <div class="logo">网络智能运维助手</div>
       <div class="who" id="who-box">—</div>
       <div class="nav-group active" data-group="overview"><span>总览</span></div>
       <div class="nav-group" data-group="workbench"><span>智能运维</span><span class="badge badge-pending" id="wb-pending-badge" title="待审批单">0</span></div>
@@ -1157,8 +1183,19 @@
       <!-- ===== 系统设置（按功能归组） ===== -->
       <div class="view" id="view-settings">
         <h2>系统设置</h2>
-
-        <div class="card settings-card">
+        <div class="settings-layout">
+        <nav class="settings-nav" role="tablist" aria-label="系统设置分栏">
+          <button type="button" class="settings-nav-item" data-settings-section="llm" role="tab" aria-selected="false" onclick="selectSettingsSection('llm')">大模型</button>
+          <button type="button" class="settings-nav-item" data-settings-section="agent" role="tab" aria-selected="false" onclick="selectSettingsSection('agent')">Agent 自适应</button>
+          <button type="button" class="settings-nav-item" data-settings-section="alerts" role="tab" aria-selected="false" onclick="selectSettingsSection('alerts')">告警通知</button>
+          <button type="button" class="settings-nav-item" data-settings-section="backup" role="tab" aria-selected="false" onclick="selectSettingsSection('backup')">备份快照</button>
+          <button type="button" class="settings-nav-item" data-settings-section="health" role="tab" aria-selected="false" onclick="selectSettingsSection('health')">健康自检</button>
+          <button type="button" class="settings-nav-item" data-settings-section="system" role="tab" aria-selected="false" onclick="selectSettingsSection('system')">系统参数</button>
+          <button type="button" class="settings-nav-item" data-settings-section="users" role="tab" aria-selected="false" onclick="selectSettingsSection('users')">用户与安全</button>
+          <button type="button" class="settings-nav-item" data-settings-section="about" role="tab" aria-selected="false" onclick="selectSettingsSection('about')">关于</button>
+        </nav>
+        <div class="settings-panels">
+        <div class="card settings-card settings-panel" data-settings-panel="llm">
           <h3>大模型</h3>
           <div class="llm-channel-toolbar">
             <div class="llm-channel-field" style="flex:1;min-width:240px">
@@ -1236,7 +1273,7 @@
           </div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="agent">
           <h3>Agent 自适应</h3>
           <div class="grid">
             <div><label>自愈预算（同一目标最多策略切换次数）</label><input id="set-agent-heal-budget" type="number" min="0" max="12"></div>
@@ -1251,7 +1288,7 @@
           <div id="agent-experience-list"><p class="muted">加载中…</p></div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="alerts">
           <h3>告警通知</h3>
           <h4 class="settings-sub">巡检异常阈值</h4>
           <div class="grid">
@@ -1299,7 +1336,7 @@
           </div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="backup">
           <h3>备份快照</h3>
           <div class="grid">
             <div><label>每日快照时刻</label><input id="set-snapshot-time" type="time"></div>
@@ -1323,13 +1360,13 @@
           </div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="health">
           <div class="row"><h3 style="margin:0;flex:1">健康自检</h3>
             <button class="btn-ghost btn-sm" onclick="loadHealthPanel(this)">重新自检</button></div>
           <div id="health-panel" style="margin-top:10px"><p class="muted">加载中…</p></div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="system">
           <h3>系统参数</h3>
           <div class="grid">
             <div><label>探活间隔（分钟，0=关闭）</label><input id="set-health-interval" type="number" min="0"></div>
@@ -1343,7 +1380,7 @@
           </div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card settings-panel" data-settings-panel="users">
           <h3>用户与安全</h3>
           <div class="grid">
             <div><label>会话超时（分钟）</label><input id="set-session-timeout" type="number" min="1"></div>
@@ -1363,12 +1400,10 @@
           </div>
         </div>
 
-        <button class="btn write-only" onclick="saveSettings(this)">保存以上设置</button>
-
-        <div class="card settings-card" style="margin-top:16px">
+        <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.3.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.4.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -1377,6 +1412,12 @@
           <div id="update-summary" style="margin-top:8px"></div>
           <div id="update-progress" style="margin-top:8px"></div>
           <div id="settings-schedules" style="margin-top:10px"></div>
+        </div>
+        <div class="settings-savebar" id="settings-savebar" hidden>
+          <button class="btn write-only" onclick="saveSettings(this)">保存设置</button>
+          <span class="muted" id="settings-dirty-hint"></span>
+        </div>
+        </div>
         </div>
       </div>
       </div>
@@ -6318,6 +6359,14 @@ function updateLlmKeyHint(provider, channel) {
 }
 async function selectLlmChannel(channelId) {
   /* 单可选框：选中即切换为当前通道并载入其字段编辑，不再双框。 */
+  if (settingsDirtySections.has('llm')
+      && String(channelId) !== String(editingChannelId)) {
+    if (!confirm('大模型通道有未保存改动，切换通道将放弃这些改动。确定切换？')) {
+      renderLlmChannels();   // 可选框拨回正在编辑的通道
+      return;
+    }
+    clearSettingsDirty(['llm']);
+  }
   if (channelId === '' || channelId == null) { newLlmChannel(); return; }
   const channel = llmChannels.find(c => String(c.id) === String(channelId));
   if (channel) fillChannelForm(channel);
@@ -6341,6 +6390,12 @@ function editLlmChannel(channelId) {
   if (channel) fillChannelForm(channel);
 }
 function newLlmChannel() {
+  if (settingsDirtySections.has('llm')
+      && !confirm('大模型通道有未保存改动，新增通道将放弃这些改动。确定新增？')) {
+    renderLlmChannels();
+    return;
+  }
+  clearSettingsDirty(['llm']);
   fillChannelForm(null);
   $('set-llm_name').focus();
 }
@@ -6361,6 +6416,7 @@ async function saveLlmChannel(btn) {
       ? await putJson('/api/llm/channels/' + editingChannelId, body)
       : await postJson('/api/llm/channels', body);
     toast(r.message || '通道已保存');
+    clearSettingsDirty(['llm']);
     await loadLlmChannels();
     if (r.channel) fillChannelForm(
       llmChannels.find(c => c.id === r.channel.id) || r.channel);
@@ -6390,6 +6446,7 @@ async function duplicateLlmChannel(channelId, btn) {
   await busy(btn, async () => {
     const r = await postJson('/api/llm/channels/' + channelId + '/duplicate', {});
     toast(r.message || '已复制通道');
+    clearSettingsDirty(['llm']);
     await loadLlmChannels();
     if (r.channel) editLlmChannel(r.channel.id);
   }, '复制中…');
@@ -6408,6 +6465,7 @@ async function deleteLlmChannel(channelId, btn) {
   await busy(btn, async () => {
     const r = await api('/api/llm/channels/' + channelId, {method: 'DELETE'});
     toast(r.message || '通道已删除');
+    clearSettingsDirty(['llm']);
     await loadLlmChannels();
     const current = llmChannels.find(c => c.is_current) || llmChannels[0];
     if (current) fillChannelForm(current);
@@ -6825,7 +6883,137 @@ async function pollUpdateProgress() {
   $('update-status-text').textContent = '等待超时，请手工刷新页面或双击 start.bat 后查看日志。';
 }
 
+/* ===== 系统设置分栏（v2.4.0）：左侧导航 + 右侧单区，窄屏顶部页签 ===== */
+/* SETTINGS-TABS-BEGIN */
+const SETTINGS_SECTIONS = ['llm', 'agent', 'alerts', 'backup', 'health',
+  'system', 'users', 'about'];
+const SETTINGS_SECTION_LABELS = {llm: '大模型', agent: 'Agent 自适应',
+  alerts: '告警通知', backup: '备份快照', health: '健康自检',
+  system: '系统参数', users: '用户与安全', about: '关于'};
+/* 由「保存设置」统一落库的分栏（大模型走自己的「保存通道」） */
+const SETTINGS_SAVE_SECTIONS = ['agent', 'alerts', 'backup', 'system', 'users'];
+const SETTINGS_SECTION_STORAGE_KEY = 'netops_settings_section';
+/* 操作类输入不算设置改动：搜索/下载/恢复/新建用户/通道切换本身 */
+const SETTINGS_NON_DIRTY_IDS = new Set(['llm-current-channel',
+  'llm-model-search', 'ollama-pull-model', 'restore-file', 'restore-confirm',
+  'new-user-name', 'new-user-password', 'new-user-role']);
+let currentSettingsSection = 'llm';
+let settingsSectionInitialized = false;
+let settingsDirtyBound = false;
+const settingsDirtySections = new Set();
+
+function selectSettingsSection(key) {
+  if (!SETTINGS_SECTIONS.includes(key)) key = 'llm';
+  currentSettingsSection = key;
+  document.querySelectorAll('.settings-nav-item').forEach(el => {
+    const on = el.dataset.settingsSection === key;
+    el.classList.toggle('active', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.settings-panel').forEach(el => {
+    el.classList.toggle('active', el.dataset.settingsPanel === key);
+  });
+  try { window.localStorage.setItem(SETTINGS_SECTION_STORAGE_KEY, key); }
+  catch (e) { /* 存储不可用时仅本次会话内保持 */ }
+  updateSettingsSavebar();
+}
+function initSettingsSection() {
+  bindSettingsDirtyTracking();
+  if (!settingsSectionInitialized) {
+    settingsSectionInitialized = true;
+    let saved = null;
+    try { saved = window.localStorage.getItem(SETTINGS_SECTION_STORAGE_KEY); }
+    catch (e) { saved = null; }
+    selectSettingsSection(SETTINGS_SECTIONS.includes(saved) ? saved : 'llm');
+  } else {
+    selectSettingsSection(currentSettingsSection);
+  }
+}
+function isSettingsDirtyField(el) {
+  if (!el || el.type === 'file' || el.type === 'button') return false;
+  if (el.id && (SETTINGS_NON_DIRTY_IDS.has(el.id)
+      || el.id.startsWith('user-role-'))) return false;
+  return true;
+}
+function bindSettingsDirtyTracking() {
+  if (settingsDirtyBound) return;
+  const view = $('view-settings');
+  if (!view || !view.addEventListener) return;
+  settingsDirtyBound = true;
+  const onEdit = event => {
+    const el = event.target;
+    if (!isSettingsDirtyField(el)) return;
+    const panel = el.closest ? el.closest('[data-settings-panel]') : null;
+    const key = panel && panel.dataset ? panel.dataset.settingsPanel : null;
+    if (key && SETTINGS_SECTIONS.includes(key)) markSettingsDirty(key);
+  };
+  view.addEventListener('input', onEdit);
+  view.addEventListener('change', onEdit);
+}
+function markSettingsDirty(key) {
+  settingsDirtySections.add(key);
+  updateSettingsSavebar();
+}
+function clearSettingsDirty(keys) {
+  (keys || []).forEach(k => settingsDirtySections.delete(k));
+  updateSettingsSavebar();
+}
+function updateSettingsSavebar() {
+  document.querySelectorAll('.settings-nav-item').forEach(el => {
+    el.classList.toggle('has-dirty',
+      settingsDirtySections.has(el.dataset.settingsSection));
+  });
+  const bar = $('settings-savebar');
+  if (!bar) return;
+  const dirtySave = SETTINGS_SAVE_SECTIONS
+    .filter(k => settingsDirtySections.has(k));
+  bar.hidden = !(SETTINGS_SAVE_SECTIONS.includes(currentSettingsSection)
+    || dirtySave.length);
+  const hint = $('settings-dirty-hint');
+  if (hint) {
+    hint.textContent = dirtySave.length
+      ? '有未保存改动：' + dirtySave
+          .map(k => SETTINGS_SECTION_LABELS[k]).join('、')
+      : '';
+  }
+}
+/* loadSettings 回填前快照未保存字段，回填后恢复，离开再回来不丢输入 */
+function captureDirtySettingsFields() {
+  if (!settingsDirtySections.size) return null;
+  const fields = [];
+  document.querySelectorAll('.settings-panel').forEach(panel => {
+    if (!settingsDirtySections.has(panel.dataset.settingsPanel)) return;
+    panel.querySelectorAll('input, select, textarea').forEach(el => {
+      if (!isSettingsDirtyField(el)) return;
+      fields.push({id: el.id || '', name: el.name || '',
+        value: el.value, checked: !!el.checked,
+        type: el.type || ''});
+    });
+  });
+  return {fields, editingChannelId};
+}
+function restoreDirtySettingsFields(snapshot) {
+  if (!snapshot) return;
+  snapshot.fields.forEach(f => {
+    let el = f.id ? $(f.id) : null;
+    if (!el && f.name) {
+      el = document.querySelector(
+        `input[name="${f.name}"][value="${f.value}"]`);
+    }
+    if (!el) return;
+    if (f.type === 'checkbox' || f.type === 'radio') el.checked = f.checked;
+    else el.value = f.value;
+  });
+  if (settingsDirtySections.has('llm')) {
+    editingChannelId = snapshot.editingChannelId;
+  }
+  updateSettingsSavebar();
+}
+/* SETTINGS-TABS-END */
+
 async function loadSettings() {
+  initSettingsSection();
+  const dirtySnapshot = captureDirtySettingsFields();
   try {
     const s = await api('/api/settings');
     const th = s.thresholds || {};
@@ -6876,6 +7064,7 @@ async function loadSettings() {
     $('set-agent-heal-budget').value = sys.agent_heal_budget ?? 4;
     $('set-agent-cache-sec').value = sys.agent_state_cache_sec ?? 120;
     $('set-agent-probe').checked = sys.agent_probe_enabled !== false;
+    restoreDirtySettingsFields(dirtySnapshot);
     if (!isAdmin()) {
       document.querySelectorAll('#view-settings input, #view-settings select, #view-settings textarea')
         .forEach(el => { el.disabled = true; });
@@ -6971,6 +7160,7 @@ async function saveSettings(btn) {
   if (alerts.smtp.password) body.alert_smtp_password = alerts.smtp.password;
   await busy(btn, async () => {
     await putJson('/api/settings', body);
+    clearSettingsDirty(SETTINGS_SAVE_SECTIONS);
     toast('设置已保存，立即生效');
     loadDashboard(); loadSettings();
   }, '保存中…');
