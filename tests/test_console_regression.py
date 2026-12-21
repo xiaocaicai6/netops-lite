@@ -476,5 +476,6 @@ class TestAgentSummaryContract(unittest.TestCase):
                 / "index.html").read_text(encoding="utf-8")
         self.assertIn("const inline = s => esc(s)", html)
         self.assertIn("renderMarkdown(text)", html)
-        self.assertIn("toolSummaryHtml", html)
-        self.assertIn("原始回显（展开/收起）", html)
+        self.assertIn("toolActivityHtml", html)
+        self.assertIn("完整回显见终端区与审计记录", html)
+        self.assertNotIn("tool-card", html)

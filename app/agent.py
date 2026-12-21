@@ -301,7 +301,7 @@ def tool_propose_command(ctx, args) -> str:
     """变更命令提案：建审批单等待管理员批准，Agent 不直接执行变更。
 
     返回 JSON 字符串（kind/approval_id/classification/message/output），
-    供 run_agent 提取 approval_id 渲染工具卡片、供模型如实转述。
+    供 run_agent 提取 approval_id 渲染行内审批、供模型如实转述。
     命令实为只读时直接按只读执行；危险命令直接拒绝并说明；
     只读角色提变更提案被拒（与工作台口径一致）。
     """
@@ -342,6 +342,7 @@ def tool_propose_command(ctx, args) -> str:
         "command": result.get("command"),
         "message": message,
         "output": (result.get("output") or "")[:4000],
+        "approval": result.get("approval"),
     }, ensure_ascii=False)
 
 
@@ -416,45 +417,102 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 5. 用简体中文回答，简洁、具体、有数字。
 6. 若回显提示 LLDP 未开启（如 Global LLDP is not enabled），必须明确告诉用户「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居；开启 LLDP 只能用 propose_command 提案并等待审批。
 7. 若上下文附带知识库片段，优先依据片段回答并标注「（来源：文档名）」；片段与问题无关时忽略，不要硬凑。
-8. 回答结构（必须遵守，不要只贴命令回显）：先给一句话结论；再列关键发现（带具体数字，按重要性排序，多条命令结果综合归纳、去重，不逐条复述）；异常明确指出；最后给下一步建议。证据引用命令与关键行即可，原始回显已在工具卡片中可展开，正文不要倾倒大段回显。工具返回的 key_fields 是已解析关键字段，优先据此提炼；parse_status 为 unstructured/error 时明说未结构化、只能依据原始回显关键行判断。
+8. 回答结构（必须遵守，不要只贴命令回显）：先给一句话结论；再列关键发现（带具体数字，按重要性排序，多条命令结果综合归纳、去重，不逐条复述）；异常明确指出；最后给下一步建议。证据引用命令与关键行即可，原始回显已在终端区留痕、活动详情只保留摘要，正文不要倾倒大段回显。工具返回的 key_fields 是已解析关键字段，优先据此提炼；parse_status 为 unstructured/error 时明说未结构化、只能依据原始回显关键行判断。
 9. 命令报错先看工具返回的 error_classification：命令不存在就换 equivalent_command 等价只读命令重试；语法错误修正参数；权限不足明说需更高权限；视图不对换等价只读命令或走审批提案；功能未开启（如 LLDP）明说无法获取并提案开启。执行失败要说明原因与替代办法，不只贴报错原文。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
-    """工具调用明细（前端工具卡片契约），兼容旧字段 tool/args/result_preview。
+    """工具调用明细（前端紧凑活动流契约），兼容旧字段。
 
-    status: ok | pending（提案待审批）| blocked（危险拦截）|
-            forbidden（只读角色提案被拒）| error。
-    approval_id 仅 propose_command 建单时非空。
+    除旧字段 tool/args/result_preview/output_summary/approval_id 外，
+    额外给出 classification、key_fields、error_classification、
+    parse_status、attention 等结构化字段，前端无需解析被截断的
+    result_preview 就能合并只读活动、突出异常并渲染行内审批。
+    status: ok | warning | pending | blocked | forbidden | error。
     """
     status, approval_id = "ok", None
     parsed = None
-    if name in ("propose_command", "run_readonly_command", "get_config"):
-        try:
-            parsed = json.loads(result)
-        except (ValueError, TypeError):
-            parsed = None
-    if isinstance(parsed, dict) and "kind" in parsed:
-        approval_id = parsed.get("approval_id")
-        status = {"pending": "pending", "executed": "ok", "blocked": "blocked",
-                  "forbidden": "forbidden", "failed": "error",
-                  "error": "error"}.get(parsed["kind"], "ok")
-    elif isinstance(parsed, dict) and parsed.get("status") == "feature_disabled":
+    try:
+        parsed = json.loads(result)
+    except (ValueError, TypeError):
+        parsed = None
+
+    classification = "readonly"
+    key_fields = {}
+    error_classification = {}
+    parse_status = ""
+    message = ""
+    raw_excerpt = ""
+    approval = None
+    device_id = args.get("device_id") if isinstance(args, dict) else None
+    device_name = ""
+
+    if isinstance(parsed, dict):
+        classification = parsed.get("classification") or classification
+        if isinstance(parsed.get("key_fields"), dict):
+            key_fields = parsed["key_fields"]
+        if isinstance(parsed.get("error_classification"), dict):
+            error_classification = parsed["error_classification"]
+        parse_status = str(parsed.get("parse_status") or "")
+        message = str(parsed.get("message") or "")
+        raw_excerpt = str(parsed.get("raw_excerpt") or parsed.get("output") or "")
+        approval = parsed.get("approval") if isinstance(
+            parsed.get("approval"), dict) else None
+        device_id = parsed.get("device_id", device_id)
+        device_name = str(parsed.get("device_name") or parsed.get("device") or "")
+        if "kind" in parsed:
+            approval_id = parsed.get("approval_id")
+            status = {"pending": "pending", "executed": "ok",
+                      "blocked": "blocked", "forbidden": "forbidden",
+                      "failed": "error", "error": "error"}.get(
+                          parsed["kind"], "ok")
+        elif parsed.get("status") == "feature_disabled":
+            status = "warning"
+        elif parsed.get("status") == "device_error":
+            status = "error"
+    if name == "propose_command" and classification == "readonly" \
+            and status == "pending":
+        classification = "change"
+
+    anomalies = []
+    if isinstance(parsed, dict) and isinstance(parsed.get("anomalies"), list):
+        anomalies = parsed["anomalies"]
+    elif name == "search_inspection" and isinstance(parsed, list):
+        anomalies = parsed
+    abnormal_fields = (
+        (key_fields.get("log_anomaly_count") or 0) > 0
+        or (key_fields.get("interface_errors") or 0) > 0
+        or (key_fields.get("cpu_percent") or 0) >= 85
+        or (key_fields.get("memory_percent") or 0) >= 90
+        or key_fields.get("lldp_status") == "disabled")
+    if status == "ok" and (anomalies or abnormal_fields):
         status = "warning"
-    elif isinstance(parsed, dict) and parsed.get("status") == "device_error":
+    if status == "ok" and result.startswith(
+            ("错误", "未知工具", "命令被安全策略拦截",
+             "命令执行失败", "知识库检索失败")):
         status = "error"
-    elif result.startswith(("错误", "未知工具", "命令被安全策略拦截",
-                            "命令执行失败", "知识库检索失败")):
-        status = "error"
+
+    attention = status in ("warning", "blocked", "forbidden", "error") or bool(
+        error_classification.get("category")
+        and error_classification.get("category") != "none")
     preview = result[:2500] if name == "run_readonly_command" else result[:300]
-    return {"tool": name, "name": name, "args": args, "status": status,
-            "result_preview": preview, "output_summary": preview,
-            "approval_id": approval_id}
+    return {
+        "tool": name, "name": name, "args": args, "status": status,
+        "classification": classification,
+        "result_preview": preview, "output_summary": preview,
+        "approval_id": approval_id, "approval": approval,
+        "device_id": device_id, "device_name": device_name,
+        "key_fields": key_fields,
+        "error_classification": error_classification,
+        "parse_status": parse_status, "message": message,
+        "raw_excerpt": raw_excerpt[:4000],
+        "anomaly_count": len(anomalies), "attention": attention,
+    }
 
 
 def _agent_result(reply, tool_trace, llm_available, citations) -> dict:
     """统一返回结构：旧字段 reply/tool_trace/llm_available/citations 不变，
-    新增 tool_calls（与 tool_trace 同内容）供前端渲染工具卡片。"""
+    新增 tool_calls（与 tool_trace 同内容）供前端渲染紧凑活动流。"""
     return {"reply": reply, "tool_trace": tool_trace,
             "tool_calls": tool_trace, "llm_available": llm_available,
             "citations": citations}

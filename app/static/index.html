@@ -75,6 +75,33 @@
   .bar-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 13px; }
   .bar-track { flex: 1; background: #f0f0f0; border-radius: 5px; height: 16px; overflow: hidden; }
   .bar-fill { height: 100%; background: #1668dc; }
+  /* ===== LLM 模型自助拉取 ===== */
+  .llm-model-tools { margin-top: 8px; }
+  .llm-model-status { font-size: 13px; line-height: 1.6; margin-top: 6px; }
+  .llm-model-status.ok { color: #389e0d; }
+  .llm-model-status.warn { color: #ad6800; }
+  .llm-model-status.error { color: #cf1322; }
+  .llm-model-picker { display: none; margin-top: 8px; border: 1px solid #e8e8e8;
+    border-radius: 8px; overflow: hidden; background: #fff; }
+  .llm-model-picker.show { display: block; }
+  .llm-model-search { border: none; border-bottom: 1px solid #f0f0f0; border-radius: 0; }
+  .llm-model-list { max-height: 240px; overflow-y: auto; }
+  .llm-model-item { display: flex; justify-content: space-between; gap: 12px; width: 100%;
+    text-align: left; background: #fff; border-radius: 0; padding: 8px 10px; font-size: 13.5px; }
+  .llm-model-item:hover { background: #f0f5ff; }
+  .llm-model-item.selected { background: #e6f4ff; color: #0958d9; font-weight: 600; }
+  .llm-model-meta { color: #8c8c8c; font-size: 12px; white-space: nowrap; }
+  .llm-model-empty { padding: 10px; color: #888; font-size: 13px; }
+  .ollama-pull-panel { display: none; margin-top: 12px; padding: 12px;
+    border: 1px solid #e8e8e8; border-radius: 8px; background: #fafafa; }
+  .ollama-pull-panel.show { display: block; }
+  .ollama-pull-progress { display: none; margin-top: 10px; }
+  .ollama-pull-progress.show { display: block; }
+  .ollama-pull-track { height: 10px; background: #e8e8e8; border-radius: 5px; overflow: hidden; }
+  .ollama-pull-fill { height: 100%; width: 0; background: #1668dc; transition: width .3s; }
+  .ollama-pull-fill.success { background: #52c41a; }
+  .ollama-pull-fill.error { background: #f5222d; }
+  .ollama-pull-fill.cancelled { background: #faad14; }
   .step { border-left: 3px solid #d9d9d9; padding: 4px 0 12px 16px; position: relative; margin-left: 6px; }
   .step::before { content: ''; position: absolute; left: -8px; top: 8px; width: 13px; height: 13px; border-radius: 50%; background: #fff; border: 3px solid #bfbfbf; }
   .step.ok::before { border-color: #52c41a; } .step.warn::before { border-color: #faad14; }
@@ -139,24 +166,63 @@
   .wb-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
   #view-workbench #chat-box { height: 54vh; min-height: 320px; }
   .msg.assistant { flex-direction: column; align-items: flex-start; }
-  .tool-card { width: 100%; max-width: 96%; background: #fff; border: 1px solid #e4e7ec;
-    border-left: 4px solid #1668dc; border-radius: 8px; padding: 10px 12px; margin: 6px 0 2px; font-size: 13.5px; }
-  .tool-card.st-pending { border-left-color: #faad14; }
-  .tool-card.st-blocked, .tool-card.st-error, .tool-card.st-forbidden { border-left-color: #f5222d; }
-  .tool-card.st-ok, .tool-card.st-executed { border-left-color: #52c41a; }
-  .tool-card.st-warning { border-left-color: #faad14; }
-  .msg.assistant .bubble { line-height: 1.75; }
-  .msg.assistant .bubble p { margin: 4px 0; }
-  .msg.assistant .bubble ul { margin: 4px 0 4px 18px; padding: 0; }
-  .msg.assistant .bubble h1, .msg.assistant .bubble h2,
-  .msg.assistant .bubble h3 { font-size: 15px; margin: 10px 0 4px; }
-  .msg.assistant .bubble code { font-family: Consolas, monospace;
-    background: #f5f5f5; padding: 1px 5px; border-radius: 4px; }
-  .tool-card code { font-family: Consolas, monospace; background: #f5f5f5; padding: 1px 6px;
-    border-radius: 4px; word-break: break-all; }
-  .tool-card details { margin-top: 6px; }
-  .tool-card summary { cursor: pointer; color: #666; font-size: 12.5px; }
-  .tool-card pre { margin-top: 6px; max-height: 260px; overflow: auto; }
+  /* 工具活动退到次级：紧凑行/合并行，不再逐条大卡片堆叠 */
+  .activity-stream { width: 100%; max-width: 96%; margin: 4px 0 2px; }
+  .activity-row, .approval-row, .approval-history {
+    border-top: 1px solid #eef0f3; color: #595959; font-size: 12.5px; line-height: 1.45; }
+  .activity-row > summary, .approval-history > summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px;
+    min-height: 28px; padding: 4px 2px; }
+  .activity-row > summary::-webkit-details-marker,
+  .approval-history > summary::-webkit-details-marker,
+  .approval-meta > summary::-webkit-details-marker { display: none; }
+  .activity-main { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .activity-main code, .approval-main code, .approval-history code {
+    font-family: Consolas, monospace; background: #f5f5f5; padding: 0 4px;
+    border-radius: 3px; font-size: 12px; }
+  .activity-chevron { color: #bfbfbf; font-size: 11px; transition: transform .15s; flex: none; }
+  details[open] > summary .activity-chevron { transform: rotate(90deg); }
+  .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: #bfbfbf; flex: none; }
+  .activity-dot.ok, .activity-dot.executed { background: #52c41a; }
+  .activity-dot.pending, .activity-dot.warning { background: #faad14; }
+  .activity-dot.error, .activity-dot.failed, .activity-dot.blocked,
+  .activity-dot.forbidden { background: #f5222d; }
+  .activity-dot.running { background: #1668dc; animation: activity-pulse 1s ease-in-out infinite; }
+  @keyframes activity-pulse { 50% { opacity: .35; } }
+  .activity-spinner { width: 12px; height: 12px; border: 2px solid #d6e4ff;
+    border-top-color: #1668dc; border-radius: 50%; flex: none;
+    animation: activity-spin .8s linear infinite; }
+  @keyframes activity-spin { to { transform: rotate(360deg); } }
+  .activity-detail { padding: 2px 2px 7px 19px; color: #737373; }
+  .activity-detail-row { padding: 3px 0; border-top: 1px dashed #f0f0f0; }
+  .activity-detail-row:first-child { border-top: none; }
+  .activity-facts { color: #595959; word-break: break-word; }
+  .activity-attention { background: #fffaf0; }
+  .activity-attention.is-error { background: #fff7f7; }
+  .activity-attention .activity-main { color: #7a4a00; }
+  .activity-attention.is-error .activity-main { color: #a8071a; }
+  .approval-row { padding: 5px 2px; }
+  .approval-row.is-pending { background: #fffdf5; }
+  .approval-row.highlight { box-shadow: inset 3px 0 #faad14; background: #fffbe6; }
+  .approval-row-main { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+  .approval-main { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .approval-actions { display: flex; gap: 5px; flex: none; align-items: center; }
+  .btn-xs { padding: 2px 8px; font-size: 12px; border-radius: 5px; }
+  .approval-meta { padding-left: 19px; }
+  .approval-meta > summary { list-style: none; cursor: pointer; color: #8c8c8c; font-size: 12px; }
+  .approval-meta-body { padding: 3px 0 5px; color: #737373; word-break: break-word; }
+  .approval-history { margin-top: 8px; }
+  .approval-history-row { display: flex; gap: 6px; align-items: baseline; padding: 4px 2px 4px 19px;
+    border-top: 1px dashed #f0f0f0; }
+  .approval-history-main { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .approval-batch-list { max-height: 46vh; overflow-y: auto; border-top: 1px solid #f0f0f0; margin-top: 10px; }
+  .approval-batch-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px 2px;
+    border-bottom: 1px solid #f0f0f0; font-size: 13px; line-height: 1.5; }
+  .approval-batch-row code { font-family: Consolas, monospace; background: #f5f5f5;
+    padding: 0 4px; border-radius: 3px; word-break: break-all; }
+  .citations { border-top: none; margin-top: 4px; padding-top: 0; font-size: 12.5px; color: #737373; }
+  .citations > summary { cursor: pointer; list-style: none; }
+  .citations > summary::-webkit-details-marker { display: none; }
   .term-box { background: #0c0c0c; color: #d6deeb; border-radius: 8px; padding: 12px 14px;
     overflow-y: auto; font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
     font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; outline: none; }
@@ -167,14 +233,6 @@
     vertical-align: text-bottom; animation: term-blink 1.1s steps(1) infinite; }
   .wb-cmd-row { display: flex; gap: 8px; margin-top: 10px; }
   .wb-cmd-row input { flex: 1; font-family: Consolas, monospace; }
-  .approval-card { border: 1px solid #ffe58f; border-left: 4px solid #faad14; background: #fffdf5;
-    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; font-size: 13.5px; line-height: 1.7; }
-  .approval-card.highlight { box-shadow: 0 0 0 3px #faad14; }
-  .approval-card code { font-family: Consolas, monospace; background: #f5f5f5; padding: 1px 6px;
-    border-radius: 4px; word-break: break-all; }
-  .approval-history-item { border-bottom: 1px solid #f0f0f0; padding: 8px 2px; font-size: 13.5px; line-height: 1.7; }
-  .approval-history-item code { font-family: Consolas, monospace; background: #f5f5f5;
-    padding: 1px 6px; border-radius: 4px; word-break: break-all; }
   /* 窄屏（<1100px）：分栏放不下对话+终端，改为页签切换三区 */
   @media (max-width: 1099px) {
     .wb-tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 2px solid #e4e7ec; }
@@ -633,7 +691,7 @@
                      onkeydown="if(event.key==='Enter')sendChat()">
               <button class="btn" onclick="sendChat()" id="btn-chat">发送</button>
             </div>
-            <p class="muted" style="margin-top:8px">提问会自动带上当前设备上下文。Agent 只读命令直接执行并在右侧终端留痕；变更命令只能提交审批（右侧队列批准后才执行）；危险命令被服务端拦截。回答引用知识库时会标注来源。</p>
+            <p class="muted" style="margin-top:8px">提问会自动带上当前设备上下文。Agent 只读命令直接执行并在右侧终端留痕；变更命令只能提交审批（可在对话行内或右侧队列批准）；危险命令被服务端拦截。回答引用知识库时会标注来源。</p>
           </div>
 
           <div class="wb-right">
@@ -668,14 +726,14 @@
             </div>
 
             <!-- 右下：状态与审批区 -->
-            <div class="card wb-pane-status" id="wb-approval-card">
-              <div class="row"><h3 style="margin:0;flex:1">待审批队列 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
-                <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 显示全部设备</label>
+            <div class="card wb-pane-status" id="wb-approval-panel">
+              <div class="row"><h3 style="margin:0;flex:1">待审批 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
+                <span id="wb-bulk-approval"></span>
+                <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 全部设备</label>
                 <button class="btn-ghost btn-sm" onclick="loadApprovals(this)">刷新</button>
               </div>
-              <p class="muted" style="margin:6px 0" id="wb-approval-hint"></p>
+              <p class="muted" style="margin:4px 0" id="wb-approval-hint"></p>
               <div id="wb-approval-list"><p class="muted">加载中…</p></div>
-              <h3 style="margin-top:16px">最近已处理</h3>
               <div id="wb-approval-history"><p class="muted">加载中…</p></div>
             </div>
           </div>
@@ -798,11 +856,35 @@
           <label>API Key（加密存储，页面只显示掩码；留空表示不修改已保存的 Key）</label>
           <input id="set-llm_api_key" type="password" placeholder="">
           <p class="muted" id="llm-key-hint" style="margin-top:6px"></p>
-          <label>模型名</label>
+          <label>模型名（可手动填写，也可获取模型列表后点选）</label>
           <div class="row">
-            <input id="set-llm_model" placeholder="" list="ollama-model-list" style="flex:1">
-            <datalist id="ollama-model-list"></datalist>
-            <button class="btn-ghost" id="btn-ollama-models" onclick="fetchOllamaModels()">拉取本地模型列表</button>
+            <input id="set-llm_model" placeholder="" list="llm-model-datalist" style="flex:1" oninput="onLlmModelInput()">
+            <datalist id="llm-model-datalist"></datalist>
+            <button class="btn-ghost write-only" id="btn-llm-models" onclick="fetchProviderModels(this)">获取模型列表</button>
+          </div>
+          <div class="llm-model-tools write-only">
+            <div id="llm-model-status" class="llm-model-status muted"></div>
+            <div id="llm-model-picker" class="llm-model-picker">
+              <input id="llm-model-search" class="llm-model-search" placeholder="搜索模型名…" oninput="renderLlmModelList()">
+              <div id="llm-model-list" class="llm-model-list" role="listbox" aria-label="模型列表"></div>
+            </div>
+            <div id="ollama-pull-panel" class="ollama-pull-panel">
+              <label style="margin-top:0">下载 Ollama 模型</label>
+              <div class="row">
+                <input id="ollama-pull-model" placeholder="如 qwen3:14b" style="flex:1">
+                <button class="btn-ghost" id="btn-ollama-pull" onclick="startOllamaPull(this)">下载模型</button>
+                <button class="btn-danger" id="btn-ollama-pull-cancel" onclick="cancelOllamaPull(this)" style="display:none">取消下载</button>
+              </div>
+              <p class="muted" style="margin-top:6px">下载在后台进行，可继续使用页面；完成后自动刷新本地模型列表并选中该模型。模型较大时请留意磁盘空间与网络。</p>
+              <div id="ollama-pull-progress" class="ollama-pull-progress">
+                <div class="row" style="justify-content:space-between">
+                  <span id="ollama-pull-status" class="muted">等待开始</span>
+                  <b id="ollama-pull-percent">0%</b>
+                </div>
+                <div class="ollama-pull-track"><div id="ollama-pull-fill" class="ollama-pull-fill"></div></div>
+                <div id="ollama-pull-message" class="llm-model-status muted"></div>
+              </div>
+            </div>
           </div>
           <div class="row" style="margin-top:14px">
             <button class="btn-ghost write-only" onclick="testLLM()">测试连接</button>
@@ -1105,6 +1187,20 @@
   </div>
 </div>
 
+
+<div class="modal-mask" id="approval-batch-modal">
+  <div class="modal wide">
+    <h3>批量批准确认</h3>
+    <p class="muted" style="margin-top:8px" id="approval-batch-summary"></p>
+    <div class="approval-batch-list" id="approval-batch-list"></div>
+    <p class="muted" style="margin-top:10px">确认后将逐条执行并逐条记录结果；危险命令不会进入审批队列。执行期间请勿重复提交。</p>
+    <div class="row" style="margin-top:16px; justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeModal('approval-batch-modal')">取消</button>
+      <button class="btn" id="btn-approval-batch-confirm" onclick="confirmBulkApproval(this)">确认批量批准</button>
+    </div>
+  </div>
+</div>
+
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -1147,6 +1243,11 @@ let wbDeviceId = null;
 let wbStatusCache = null;
 let wbPollTimer = null;
 let wbTickTimer = null;
+let approvalActionInFlight = new Set();
+let approvalStateCache = new Map();
+let wbHistoryCache = [];
+let bulkApprovalSnapshot = [];
+let bulkApprovalInProgress = false;
 const isAdmin = () => me.role === 'admin';
 
 function toast(msg) {
@@ -2261,7 +2362,7 @@ async function proposeLldpEnable(deviceId, command) {
       context: '拓扑自动发现需要开启 LLDP（巡检回显提示 LLDP 未开启）',
     });
     if (r.kind === 'pending') {
-      toast(`已生成审批单 #${r.approval_id}，请到智能运维工作台审批`);
+      toast(`已生成审批单 #${r.approval_id}，可在智能运维工作台审批`);
       refreshApprovalBadge();
     } else {
       toast(r.reason || ('提案结果：' + (r.kind || '未知')));
@@ -2615,61 +2716,226 @@ const TOOL_STATUS = {ok: ['已完成', 'tag-ok'], executed: ['已执行', 'tag-o
   forbidden: ['已拒绝（无权）', 'tag-crit'], rejected: ['已拒绝', 'tag-crit'],
   error: ['失败', 'tag-crit'], failed: ['失败', 'tag-crit'], expired: ['已过期', 'tag-gray'], warning: ['需注意', 'tag-warn'],
   running: ['执行中', 'tag-info']};
+function parseToolParsed(t) {
+  const summary = t.output_summary || t.result_preview || '';
+  let parsed = null;
+  if (summary && typeof summary === 'string') {
+    try { parsed = JSON.parse(summary); } catch (e) { /* 老记录/非 JSON 摘要 */ }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+  return {
+    ...parsed,
+    key_fields: t.key_fields || parsed.key_fields || {},
+    error_classification: t.error_classification || parsed.error_classification || {},
+    parse_status: t.parse_status || parsed.parse_status || '',
+    message: t.message || parsed.message || '',
+    raw_excerpt: t.raw_excerpt || parsed.raw_excerpt || parsed.output || '',
+    approval: t.approval || parsed.approval || null,
+  };
+}
 function toolClassification(t) {
   const name = t.name || t.tool;
-  if (name === 'run_readonly_command') return ['只读', 'tag-ok'];
-  if (name === 'propose_command') {
-    let cls = '';
-    try { cls = (JSON.parse(t.result_preview || '{}') || {}).classification || ''; } catch (e) { /* 非 JSON 摘要忽略 */ }
-    if (cls === 'dangerous' || t.status === 'blocked') return ['危险', 'tag-crit'];
-    if (cls === 'readonly') return ['只读', 'tag-ok'];
+  const parsed = parseToolParsed(t);
+  const cls = t.classification || parsed.classification || '';
+  if (cls === 'dangerous' || t.status === 'blocked') return ['危险', 'tag-crit'];
+  if (cls === 'change' || (name === 'propose_command' && t.status === 'pending')) {
     return ['变更', 'tag-change'];
   }
+  if (name === 'run_readonly_command' || cls === 'readonly') return ['只读', 'tag-ok'];
   return ['只读查询', 'tag-info'];
 }
-
-function toolSummaryHtml(summary) {
-  if (!summary) return '';
-  try {
-    const parsed = JSON.parse(summary);
-    if (parsed && typeof parsed === 'object' && 'raw_excerpt' in parsed) {
-      const keyFields = parsed.key_fields || {};
-      const cls = parsed.error_classification || {};
-      const facts = Object.entries(keyFields)
-        .filter(([, v]) => v == null || typeof v !== 'object')
-        .map(([k, v]) => `${k}=${v}`).join('，');
-      return `${facts ? `<div style="margin-top:4px">关键字段：${esc(facts)}</div>` : ''}
-        ${cls.category && cls.category !== 'none'
-          ? `<div class="anomaly warn" style="margin-top:6px">${esc(cls.label || cls.category)}：${esc(cls.suggested_action || '')}</div>` : ''}
-        ${parsed.parse_status && parsed.parse_status !== 'structured'
-          ? `<div class="muted" style="margin-top:4px">解析状态：${esc(parsed.parse_status)}（未结构化，原始回显见下方）</div>` : ''}
-        <details><summary>原始回显（展开/收起）</summary><pre>${esc(parsed.raw_excerpt || '')}${parsed.raw_truncated ? '\n…（已截断）' : ''}</pre></details>`;
-    }
-  } catch (e) { /* 非结构化摘要按原文展示 */ }
-  return `<details><summary>输出摘要（展开/收起）</summary><pre>${esc(summary)}</pre></details>`;
+function isReadonlyTool(t) {
+  const [label] = toolClassification(t);
+  return label === '只读' || label === '只读查询';
 }
-function toolCardHtml(t) {
-  const name = t.name || t.tool || '工具';
+function toolAttention(t) {
+  if (t.attention) return true;
+  if (['warning', 'error', 'failed', 'blocked', 'forbidden'].includes(t.status)) return true;
+  const parsed = parseToolParsed(t);
+  const cls = parsed.error_classification || {};
+  if (cls.category && cls.category !== 'none') return true;
+  if (parsed.status === 'feature_disabled' || parsed.status === 'device_error') return true;
+  if (Array.isArray(parsed.anomalies) && parsed.anomalies.length) return true;
+  const kf = parsed.key_fields || {};
+  return (kf.log_anomaly_count || 0) > 0 || (kf.interface_errors || 0) > 0
+    || (kf.cpu_percent || 0) >= 85 || (kf.memory_percent || 0) >= 90
+    || kf.lldp_status === 'disabled' || (t.anomaly_count || 0) > 0;
+}
+function toolDeviceName(t) {
   const args = t.args || {};
-  const [clsLabel, clsTag] = toolClassification(t);
-  const [stLabel, stTag] = TOOL_STATUS[t.status] || [t.status || '已完成', 'tag-gray'];
-  const dev = args.device_id != null
-    ? (deviceCache.find(d => String(d.id) === String(args.device_id)) || {}) : null;
+  const parsed = parseToolParsed(t);
+  const approval = t.approval || parsed.approval || {};
+  const deviceId = t.device_id ?? approval.device_id ?? args.device_id;
+  const dev = deviceId != null
+    ? deviceCache.find(d => String(d.id) === String(deviceId)) : null;
+  return t.device_name || approval.device_name || parsed.device_name || parsed.device
+    || (dev && dev.name) || (deviceId != null ? `设备 #${deviceId}` : '');
+}
+function formatToolFactValue(v) {
+  if (Array.isArray(v)) return `${v.length} 项`;
+  if (v && typeof v === 'object') {
+    return Object.entries(v).slice(0, 4).map(([k, val]) => `${k}=${val}`).join('，');
+  }
+  return String(v);
+}
+function toolFactsHtml(t) {
+  const parsed = parseToolParsed(t);
+  const facts = Object.entries(parsed.key_fields || {})
+    .filter(([, v]) => v != null && v !== '')
+    .map(([k, v]) => `${k}=${formatToolFactValue(v)}`).join('，');
+  return facts ? `<div class="activity-facts">关键字段：${esc(facts)}</div>` : '';
+}
+function toolDetailHtml(t) {
+  const args = t.args || {};
+  const parsed = parseToolParsed(t);
+  const cls = parsed.error_classification || {};
   const summary = t.output_summary || t.result_preview || '';
-  return `<div class="tool-card st-${esc(t.status || 'ok')}"${t.approval_id ? ` data-approval-card="${esc(t.approval_id)}"` : ''}>
-    <div class="row" style="gap:6px">
-      <b>${esc(TOOL_LABEL[name] || name)}</b>
-      <span class="tag ${clsTag}">${esc(clsLabel)}</span>
-      <span class="tag ${stTag}" data-tool-status>${esc(stLabel)}</span>
-      ${dev ? `<span class="muted">目标：${esc(dev.name || ('设备 #' + args.device_id))}</span>` : ''}
-      ${t.approval_id ? `<span class="muted">审批单 #${esc(t.approval_id)}</span>` : ''}
+  const plainSummary = parsed.message || (!summary.trim().startsWith('{') && !summary.trim().startsWith('[')
+    ? summary.trim().slice(0, 500) : '');
+  return `
+    ${args.command ? `<div>命令 <code>${esc(args.command)}</code>${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</div>` : ''}
+    ${args.reason ? `<div>理由：${esc(args.reason)}</div>` : ''}
+    ${toolFactsHtml(t)}
+    ${cls.category && cls.category !== 'none'
+      ? `<div>${esc(cls.label || cls.category)}${cls.suggested_action ? `：${esc(cls.suggested_action)}` : ''}</div>` : ''}
+    ${parsed.parse_status && parsed.parse_status !== 'structured'
+      ? `<div>解析状态：${esc(parsed.parse_status)}（未结构化）</div>` : ''}
+    ${plainSummary ? `<div>${esc(plainSummary)}</div>` : ''}
+    ${args.command ? '<div class="muted">完整回显见终端区与审计记录。</div>' : ''}`;
+}
+function activityStatusDot(status) {
+  if (status === 'running') return '<span class="activity-spinner" aria-label="执行中"></span>';
+  return `<span class="activity-dot ${esc(status || 'ok')}"></span>`;
+}
+function readonlyToolTitle(t) {
+  const args = t.args || {};
+  return args.command || TOOL_LABEL[t.name || t.tool] || t.name || t.tool || '只读查询';
+}
+function readonlyActivityHtml(group) {
+  if (group.length === 1) {
+    const t = group[0];
+    const [stLabel] = TOOL_STATUS[t.status] || [t.status || '已完成'];
+    return `<details class="activity-row">
+      <summary>${activityStatusDot(t.status)}<span class="activity-main">${esc(readonlyToolTitle(t))}${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</span><span>${esc(stLabel)}</span><span class="activity-chevron">›</span></summary>
+      <div class="activity-detail">${toolDetailHtml(t)}</div>
+    </details>`;
+  }
+  const running = group.filter(t => t.status === 'running').length;
+  const summary = running
+    ? `正在执行 ${group.length} 条只读命令 · ${running} 条进行中`
+    : `已执行 ${group.length} 条只读命令 · 全部成功`;
+  return `<details class="activity-row activity-group">
+    <summary>${activityStatusDot(running ? 'running' : 'ok')}<span class="activity-main">${esc(summary)}</span><span class="activity-chevron">›</span></summary>
+    <div class="activity-detail">${group.map(t => `
+      <div class="activity-detail-row">
+        <div>${activityStatusDot(t.status)} <code>${esc(readonlyToolTitle(t))}</code>${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</div>
+        ${toolDetailHtml(t)}
+      </div>`).join('')}</div>
+  </details>`;
+}
+function attentionActivityHtml(t) {
+  const [clsLabel] = toolClassification(t);
+  const [stLabel] = TOOL_STATUS[t.status] || [t.status || '需注意'];
+  const isError = ['error', 'failed', 'blocked', 'forbidden'].includes(t.status);
+  return `<details class="activity-row activity-attention${isError ? ' is-error' : ''}">
+    <summary>${activityStatusDot(t.status)}<span class="activity-main">${esc(clsLabel)} · ${esc(readonlyToolTitle(t))}${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</span><span>${esc(stLabel)}</span><span class="activity-chevron">›</span></summary>
+    <div class="activity-detail">${toolDetailHtml(t)}</div>
+  </details>`;
+}
+const APPROVAL_STATUS = {pending: ['待审批', 'tag-pending'], approved: ['已批准', 'tag-ok'],
+  executed: ['已执行', 'tag-ok'], rejected: ['已拒绝', 'tag-crit'],
+  failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray']};
+function approvalActionsHtml(a) {
+  const id = Number(a.id);
+  if (a.status !== 'pending') return '';
+  if (!isAdmin()) return '<span class="muted">仅管理员可审批</span>';
+  const busy = approvalActionInFlight.has(id) || bulkApprovalInProgress;
+  return `<span class="approval-actions" data-approval-actions="${id}">
+    ${busy ? '<span class="activity-spinner" aria-label="处理中"></span>' : ''}
+    <button class="btn btn-xs" ${busy ? 'disabled' : ''} onclick="approveApproval(${id},this)">批准</button>
+    <button class="btn-danger btn-xs" ${busy ? 'disabled' : ''} onclick="rejectApproval(${id},this)">拒绝</button>
+  </span>`;
+}
+function approvalMetaHtml(a) {
+  const sourceLabel = a.source === 'agent' ? 'Agent 提案' : '手动命令';
+  const bits = [`#${a.id}`, sourceLabel];
+  if (a.username) bits.push(`提出者 ${a.username}`);
+  if (a.created_at) bits.push(`创建 ${a.created_at}`);
+  if (a.status === 'pending' && a.expires_at) {
+    bits.push(`过期 ${a.expires_at}（<span data-expires="${esc(a.expires_at)}">${esc(approvalCountdown(a.expires_at))}</span>）`);
+  }
+  if (a.approver) bits.push(`审批人 ${a.approver}`);
+  if (a.decided_at || a.executed_at) bits.push(`处理 ${a.decided_at || a.executed_at}`);
+  return `<details class="approval-meta">
+    <summary>详情 <span class="activity-chevron">›</span></summary>
+    <div class="approval-meta-body">
+      <div>${bits.join(' · ')}</div>
+      ${a.context ? `<div>理由：${esc(a.context)}</div>` : ''}
+      ${a.reject_reason ? `<div>拒绝理由：${esc(a.reject_reason)}</div>` : ''}
+      ${a.error ? `<div>错误：${esc(a.error)}</div>` : ''}
+      ${a.output ? `<div>输出摘要：${esc(String(a.output).slice(0, 500))}${String(a.output).length > 500 ? '…' : ''}</div>` : ''}
+      <div class="muted">完整回显见终端区与审计记录。</div>
     </div>
-    ${args.command ? `<div style="margin-top:4px">命令：<code>${esc(args.command)}</code></div>` : ''}
-    ${args.reason ? `<div class="muted" style="margin-top:2px">理由：${esc(args.reason)}</div>` : ''}
-    ${toolSummaryHtml(summary)}
-    ${t.status === 'pending' && t.approval_id
-      ? `<div style="margin-top:8px"><button class="btn btn-sm" data-go-approval onclick="focusApproval(${Number(t.approval_id)})">去审批</button></div>` : ''}
+  </details>`;
+}
+function approvalRowHtml(a, origin) {
+  const cached = approvalStateCache.get(Number(a.id));
+  const item = {...a, ...(cached || {})};
+  const [label] = APPROVAL_STATUS[item.status] || [item.status || '待审批'];
+  const dotStatus = item.status === 'pending' ? 'pending'
+    : ['executed', 'approved'].includes(item.status) ? 'executed'
+    : item.status === 'expired' ? 'expired' : 'failed';
+  return `<div class="approval-row${item.status === 'pending' ? ' is-pending' : ''}"
+      id="${origin === 'queue' ? `approval-queue-row-${item.id}` : `approval-chat-${item.id}`}"
+      data-approval-row="${item.id}" data-approval-origin="${origin}">
+    <div class="approval-row-main">
+      ${approvalActionInFlight.has(Number(item.id)) ? '<span class="activity-spinner"></span>' : activityStatusDot(dotStatus)}
+      <span class="approval-main"><code>${esc(item.command || '')}</code>${item.device_name ? ` · ${esc(item.device_name)}` : ''}</span>
+      <span data-approval-status>${esc(label)}</span>
+      ${approvalActionsHtml(item)}
+    </div>
+    ${approvalMetaHtml(item)}
+    <div class="muted" data-approval-note style="padding-left:19px"></div>
   </div>`;
+}
+function approvalToolHtml(t) {
+  const parsed = parseToolParsed(t);
+  const approval = t.approval || parsed.approval || {};
+  const id = Number(t.approval_id || approval.id);
+  const cached = approvalStateCache.get(id) || {};
+  const status = cached.status || (t.status === 'pending' ? 'pending' : t.status);
+  const a = {
+    ...approval, ...cached, id,
+    command: approval.command || (t.args || {}).command || '',
+    device_id: approval.device_id ?? (t.args || {}).device_id,
+    device_name: approval.device_name || toolDeviceName(t),
+    source: approval.source || 'agent',
+    context: approval.context || (t.args || {}).reason || '',
+    status,
+  };
+  if (id) approvalStateCache.set(id, {...approvalStateCache.get(id), ...a});
+  return approvalRowHtml(a, 'chat');
+}
+function toolActivityHtml(calls) {
+  let html = '';
+  let readonlyGroup = [];
+  const flush = () => {
+    if (readonlyGroup.length) html += readonlyActivityHtml(readonlyGroup);
+    readonlyGroup = [];
+  };
+  (calls || []).forEach(t => {
+    if (t.approval_id || t.status === 'pending') {
+      flush();
+      html += approvalToolHtml(t);
+    } else if (isReadonlyTool(t) && !toolAttention(t)) {
+      readonlyGroup.push(t);
+    } else {
+      flush();
+      html += attentionActivityHtml(t);
+    }
+  });
+  flush();
+  return html ? `<div class="activity-stream">${html}</div>` : '';
 }
 function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
   const box = $('chat-box');
@@ -2678,16 +2944,16 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
   let extra = '';
   const calls = (toolCalls && toolCalls.length) ? toolCalls : (trace || []);
   if (role === 'assistant' && calls.length) {
-    extra += calls.map(toolCardHtml).join('');
+    extra += toolActivityHtml(calls);
   }
   if (citations && citations.length) {
-    extra += `<div class="citations"><b>知识库引用来源：</b>${citations.map(c => {
+    extra += `<details class="citations"><summary>知识库引用 ${citations.length} 条 <span class="activity-chevron">›</span></summary>${citations.map(c => {
       if (typeof c === 'string') return `<div>· ${esc(c)}</div>`;
       const name = c.doc_name || c.name || c.source || '未知文档';
       const snippet = c.content || c.snippet || c.text || '';
       return `<div>· 《${esc(name)}》${c.chunk_idx != null ? ` 第 ${c.chunk_idx} 块` : ''}${
         snippet ? `<div class="muted">${esc(String(snippet).slice(0, 200))}${String(snippet).length > 200 ? '…' : ''}</div>` : ''}</div>`;
-    }).join('')}</div>`;
+    }).join('')}</details>`;
   }
   if (role === 'assistant' && llmAvailable === false) {
     extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
@@ -2716,7 +2982,7 @@ async function sendChat() {
   const thinking = appendChat('assistant', '思考中…');
   thinking.id = 'chat-thinking';
   const bubble = thinking.querySelector('.bubble');
-  if (bubble) bubble.innerHTML = '思考中… <span class="tag tag-info">执行中</span>';
+  if (bubble) bubble.innerHTML = '<span class="activity-spinner"></span> 思考与执行中…';
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
   const dev = wbDevice();
   const wireMessage = dev
@@ -2731,17 +2997,11 @@ async function sendChat() {
     /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
     calls.filter(t => t.args && t.args.command).forEach(t => {
       const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
-      let summary = t.output_summary || t.result_preview || '';
-      try {
-        const parsed = JSON.parse(summary);
-        if (parsed && typeof parsed === 'object' && parsed.message) {
-          summary = parsed.message + (parsed.output ? '\n' + parsed.output : '');
-        } else if (parsed && typeof parsed === 'object' && 'raw_excerpt' in parsed) {
-          const cls = parsed.error_classification || {};
-          summary = (cls.suggested_action ? '[提示] ' + cls.suggested_action + '\n' : '')
-            + (parsed.raw_excerpt || '');
-        }
-      } catch (e) { /* 原始回显摘要直接展示 */ }
+      const parsed = parseToolParsed(t);
+      let summary = parsed.raw_excerpt || parsed.message
+        || t.output_summary || t.result_preview || '';
+      const cls = parsed.error_classification || {};
+      if (cls.suggested_action) summary = '[提示] ' + cls.suggested_action + '\n' + summary;
       const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
       wbTranscriptAppend(targetId,
         `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${t.args.command}\n${summary}\n`);
@@ -2755,25 +3015,35 @@ async function sendChat() {
   }
   $('btn-chat').disabled = false; $('btn-chat').textContent = '发送';
 }
-function updateToolCardForApproval(approvalId, status, note) {
-  document.querySelectorAll(`[data-approval-card="${approvalId}"]`).forEach(card => {
-    card.className = 'tool-card st-' + status;
-    const badge = card.querySelector('[data-tool-status]');
-    const [label, tag] = TOOL_STATUS[status] || [status, 'tag-gray'];
-    if (badge) { badge.textContent = label; badge.className = 'tag ' + tag; }
-    const go = card.querySelector('[data-go-approval]');
-    if (go) go.remove();
-    let result = card.querySelector('[data-tool-result]');
-    if (!result) {
-      result = document.createElement('div');
-      result.setAttribute('data-tool-result', '');
-      result.className = 'muted';
-      result.style.marginTop = '6px';
-      card.appendChild(result);
-    }
-    result.textContent = note || '';
+function updateApprovalMirrors(approvalId, status, note, approval) {
+  const id = Number(approvalId);
+  const previous = approvalStateCache.get(id) || {};
+  const item = {...previous, ...(approval || {}), id, status};
+  approvalStateCache.set(id, item);
+  document.querySelectorAll(`[data-approval-row="${id}"]`).forEach(row => {
+    const origin = row.dataset.approvalOrigin || 'queue';
+    const replacement = document.createElement('div');
+    replacement.innerHTML = approvalRowHtml(item, origin);
+    const fresh = replacement.firstElementChild;
+    const noteEl = fresh.querySelector('[data-approval-note]');
+    if (noteEl && note) noteEl.textContent = note;
+    row.replaceWith(fresh);
   });
 }
+function updateToolCardForApproval(approvalId, status, note) {
+  updateApprovalMirrors(approvalId, status, note);
+}
+function syncApprovalMirrors(pending, history) {
+  [...(pending || []), ...(history || [])].forEach(a => {
+    const id = Number(a.id);
+    const previous = approvalStateCache.get(id);
+    approvalStateCache.set(id, {...previous, ...a});
+    if (previous && previous.status !== a.status) {
+      updateApprovalMirrors(id, a.status, '', a);
+    }
+  });
+}
+
 
 /* ===== 智能运维工作台 ===== */
 let wbTranscripts = {};       // device_id -> SSH 命令转录文本（切设备不丢）
@@ -2959,17 +3229,17 @@ async function execWorkbenchCommand() {
   const log = text => isConsole ? appendConsoleTerm(text) : wbTranscriptAppend(dev.id, text);
   log(`$ ${command}\n`);
   $('btn-wb-exec').disabled = true;
+  $('btn-wb-exec').textContent = '执行中…';
   try {
     const r = await postJson('/api/workbench/exec',
       {device_id: dev.id, command, source: 'manual', context: ''});
     if (r.kind === 'executed') {
       log((r.output || '（无输出）') + '\n');
-      toast('只读命令已执行');
     } else if (r.kind === 'pending') {
+      if (r.approval) approvalStateCache.set(Number(r.approval.id), r.approval);
       log(`[待审批] 变更命令已生成审批单 #${r.approval_id}，管理员批准后才执行。\n`);
-      toast(`已提交审批单 #${r.approval_id}，请在右侧队列批准`);
+      toast(`已提交审批单 #${r.approval_id}，可在审批队列批准`);
       loadApprovals(true); loadWorkbenchStatus(true);
-      if (window.innerWidth < 1100) switchWbTab('status');
     } else if (r.kind === 'blocked') {
       log(`[已拦截] ${r.reason || '危险命令已被安全策略拦截'}\n`);
       toast('危险命令已被拦截：' + (r.reason || ''));
@@ -2982,10 +3252,11 @@ async function execWorkbenchCommand() {
     toast(e.message);
   } finally {
     $('btn-wb-exec').disabled = !deviceCache.length;
+    $('btn-wb-exec').textContent = '执行';
     refreshApprovalBadge();
   }
 }
-/* 待审批队列 */
+/* 待审批队列：紧凑行，与对话区行内审批共享同一状态缓存 */
 function approvalCountdown(expiresAt) {
   if (!expiresAt) return '';
   const end = new Date(String(expiresAt).replace(' ', 'T')).getTime();
@@ -2995,20 +3266,43 @@ function approvalCountdown(expiresAt) {
   const m = Math.floor(sec / 60), s = sec % 60;
   return m >= 60 ? `剩余 ${Math.floor(m / 60)} 小时 ${m % 60} 分` : `剩余 ${m} 分 ${s} 秒`;
 }
-function approvalMetaHtml(a) {
-  const sourceLabel = a.source === 'agent' ? 'Agent 提案' : '手动命令';
-  return `<div class="row" style="gap:6px">
-      <b>审批单 #${a.id}</b><span class="tag tag-pending">待审批</span>
-      <span class="tag tag-change">变更</span>
-      <span class="tag ${a.source === 'agent' ? 'tag-info' : 'tag-gray'}">${sourceLabel}</span>
-      <span class="muted">${esc(a.device_name || ('设备 #' + a.device_id))}</span>
-    </div>
-    <div style="margin-top:4px">命令：<code>${esc(a.command)}</code></div>
-    <div class="muted">提出者 ${esc(a.username || '—')} · 创建 ${esc(a.created_at || '—')}`
-    + `${a.expires_at ? ` · 过期 ${esc(a.expires_at)}（<span data-expires="${esc(a.expires_at)}">${esc(approvalCountdown(a.expires_at))}</span>）` : ''}</div>`
-    + (a.context ? `<div>理由：${esc(a.context)}</div>` : '');
+function renderBulkApprovalButton() {
+  const el = $('wb-bulk-approval');
+  if (!el) return;
+  el.innerHTML = isAdmin() && wbPendingCache.length > 1
+    ? `<button class="btn-ghost btn-sm" ${bulkApprovalInProgress ? 'disabled' : ''}
+        onclick="openBulkApproval()">批量批准（${wbPendingCache.length}）</button>`
+    : '';
+}
+function approvalHistoryHtml(history) {
+  if (!history.length) return '<p class="muted">暂无已处理记录</p>';
+  const counts = {approved: 0, rejected: 0, failed: 0, expired: 0};
+  history.forEach(a => {
+    if (['executed', 'approved'].includes(a.status)) counts.approved += 1;
+    else if (counts[a.status] != null) counts[a.status] += 1;
+  });
+  const parts = [];
+  if (counts.approved) parts.push(`批准 ${counts.approved}`);
+  if (counts.rejected) parts.push(`拒绝 ${counts.rejected}`);
+  if (counts.failed) parts.push(`失败 ${counts.failed}`);
+  if (counts.expired) parts.push(`过期 ${counts.expired}`);
+  return `<details class="approval-history" id="wb-approval-history-details">
+    <summary><span class="activity-main">已处理 ${history.length} 条${parts.length ? '：' + parts.join(' · ') : ''}</span><span class="activity-chevron">›</span></summary>
+    ${history.map(a => {
+      const [label] = APPROVAL_STATUS[a.status] || [a.status];
+      const dot = ['executed', 'approved'].includes(a.status) ? 'executed'
+        : a.status === 'expired' ? 'expired' : 'failed';
+      return `<div class="approval-history-row">
+        ${activityStatusDot(dot)}
+        <span class="approval-history-main"><code>${esc(a.command)}</code>${a.device_name ? ` · ${esc(a.device_name)}` : ''}</span>
+        <span>${esc(label)}</span>
+      </div>
+      ${approvalMetaHtml(a)}`;
+    }).join('')}
+  </details>`;
 }
 async function loadApprovals(btn) {
+  if (bulkApprovalInProgress) return;
   const silent = btn === true;
   const run = async () => {
     const showAll = $('wb-approval-all') && $('wb-approval-all').checked;
@@ -3018,41 +3312,35 @@ async function loadApprovals(btn) {
       api('/api/approvals?' + qs),
       api('/api/approvals?limit=30'),
     ]);
+    const openMeta = new Set([...document.querySelectorAll(
+      '#wb-approval-list [data-approval-row] .approval-meta[open]')]
+      .map(el => el.closest('[data-approval-row]').dataset.approvalRow));
+    const historyWasOpen = !!document.querySelector(
+      '#wb-approval-history-details[open]');
     wbPendingCache = pending.items || [];
+    wbHistoryCache = (all.items || []).filter(a => a.status !== 'pending').slice(0, 10);
+    syncApprovalMirrors(wbPendingCache, wbHistoryCache);
     const globalPending = pending.pending_count ?? wbPendingCache.length;
     $('wb-pending-count').textContent = globalPending;
     setApprovalBadges(globalPending);
+    renderBulkApprovalButton();
     $('wb-approval-hint').textContent = isAdmin()
-      ? (showAll ? '显示全部设备的待审批单；批准后立即经传输层执行，输出同步进终端区。'
-                 : '只显示当前设备的待审批单；勾选「显示全部设备」可看全部。批准后立即执行。')
-      : '只读角色：可查看队列，批准/拒绝仅管理员可用（按钮已禁用）。';
+      ? (showAll ? '全部设备的待审批命令；批准后立即执行。'
+                 : '当前设备的待审批命令；批准后立即执行。')
+      : '只读角色可查看，批准/拒绝仅管理员可用。';
     $('wb-approval-list').innerHTML = wbPendingCache.length
-      ? wbPendingCache.map(a => `<div class="approval-card" id="approval-card-${a.id}">
-          ${approvalMetaHtml(a)}
-          <div class="row" style="margin-top:8px">
-            <button class="btn btn-sm" ${isAdmin() ? '' : 'disabled title="仅管理员可批准"'}
-              onclick="approveApproval(${a.id},this)">批准执行</button>
-            <button class="btn-danger btn-sm" ${isAdmin() ? '' : 'disabled title="仅管理员可拒绝"'}
-              onclick="rejectApproval(${a.id},this)">拒绝</button>
-            ${isAdmin() ? '' : '<span class="muted">仅管理员可审批</span>'}
-          </div>
-        </div>`).join('')
-      : `<p class="muted">${showAll ? '暂无待审批单' : '当前设备暂无待审批单（Agent 变更提案与手动变更命令会出现在这里）'}</p>`;
-    const history = (all.items || []).filter(a => a.status !== 'pending').slice(0, 10);
-    const histStatus = {executed: ['已执行', 'tag-ok'], approved: ['已批准', 'tag-ok'],
-      rejected: ['已拒绝', 'tag-crit'], failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray']};
-    $('wb-approval-history').innerHTML = history.length ? history.map(a => {
-      const [label, tag] = histStatus[a.status] || [a.status, 'tag-gray'];
-      return `<div class="approval-history-item">
-        <div class="row" style="gap:6px"><b>#${a.id}</b><span class="tag ${tag}">${esc(label)}</span>
-          <span class="tag ${a.source === 'agent' ? 'tag-info' : 'tag-gray'}">${a.source === 'agent' ? 'Agent' : '手动'}</span>
-          <span class="muted">${esc(a.device_name || '')} · ${esc(a.username || '—')} · ${esc(a.decided_at || a.executed_at || a.created_at || '')}</span></div>
-        <div>命令：<code>${esc(a.command)}</code></div>
-        ${a.reject_reason ? `<div class="muted">拒绝理由：${esc(a.reject_reason)}</div>` : ''}
-        ${a.error ? `<div class="muted">错误：${esc(a.error)}</div>` : ''}
-        ${a.output ? `<details><summary class="muted" style="cursor:pointer">执行输出</summary><pre>${esc(a.output)}</pre></details>` : ''}
-      </div>`;
-    }).join('') : '<p class="muted">暂无已处理记录</p>';
+      ? wbPendingCache.map(a => approvalRowHtml(a, 'queue')).join('')
+      : `<p class="muted">${showAll ? '暂无待审批命令' : '当前设备暂无待审批命令'}</p>`;
+    openMeta.forEach(id => {
+      const meta = document.querySelector(
+        `#wb-approval-list [data-approval-row="${id}"] .approval-meta`);
+      if (meta) meta.open = true;
+    });
+    $('wb-approval-history').innerHTML = approvalHistoryHtml(wbHistoryCache);
+    if (historyWasOpen) {
+      const historyEl = $('wb-approval-history-details');
+      if (historyEl) historyEl.open = true;
+    }
   };
   if (btn && btn !== true) await busy(btn, run, '刷新中…');
   else { try { await run(); } catch (e) { if (!silent) toast(e.message); } }
@@ -3073,52 +3361,165 @@ async function refreshApprovalBadge() {
 async function focusApproval(approvalId) {
   switchWbTab('status');
   await loadApprovals(true);
-  let card = $('approval-card-' + approvalId);
-  if (!card && $('wb-approval-all') && !$('wb-approval-all').checked) {
+  let row = $('approval-queue-row-' + approvalId);
+  if (!row && $('wb-approval-all') && !$('wb-approval-all').checked) {
     $('wb-approval-all').checked = true;
     await loadApprovals(true);
-    card = $('approval-card-' + approvalId);
+    row = $('approval-queue-row-' + approvalId);
   }
-  if (!card) { toast(`审批单 #${approvalId} 已不在待审批队列（可能已处理或已过期）`); return; }
-  card.scrollIntoView({behavior: 'smooth', block: 'center'});
-  card.classList.add('highlight');
-  setTimeout(() => card.classList.remove('highlight'), 2600);
+  if (!row) { toast(`审批单 #${approvalId} 已不在待审批队列（可能已处理或已过期）`); return; }
+  row.scrollIntoView({behavior: 'smooth', block: 'center'});
+  row.classList.add('highlight');
+  setTimeout(() => row.classList.remove('highlight'), 2600);
+}
+function approvalConsoleOccupied(a) {
+  return !!(a && consoleWs && String(consoleTermDeviceId) === String(a.device_id));
+}
+function appendApprovalTerminal(id, result, approval) {
+  const deviceId = approval.device_id;
+  const dev = deviceCache.find(d => String(d.id) === String(deviceId));
+  const text = `[审批 #${id} ${result.kind === 'executed' ? '已批准执行' : '执行失败'}] $ ${approval.command || ''}\n`
+    + `${result.output || approval.output || result.reason || approval.error || '（无输出）'}\n`;
+  if (dev && dev.connection_type === 'console') appendConsoleTerm('\n' + text);
+  else wbTranscriptAppend(deviceId, text);
+}
+async function performApproveApproval(id) {
+  id = Number(id);
+  const a = approvalStateCache.get(id)
+    || wbPendingCache.find(x => Number(x.id) === id) || {id};
+  if (approvalActionInFlight.has(id)) {
+    return {ok: false, id, reason: '该审批单正在处理中'};
+  }
+  if (approvalConsoleOccupied(a)) {
+    const reason = '该设备串口正被终端会话占用，请先断开终端';
+    updateApprovalMirrors(id, 'pending', reason, a);
+    return {ok: false, id, reason};
+  }
+  approvalActionInFlight.add(id);
+  updateApprovalMirrors(id, 'pending', '批准执行中…', a);
+  let finalNote = '';
+  try {
+    const r = await postJson(`/api/approvals/${id}/approve`, {});
+    const approval = r.approval || a;
+    appendApprovalTerminal(id, r, approval);
+    const ok = r.kind === 'executed';
+    finalNote = ok ? '已批准并执行，输出已同步到终端区。'
+      : ('执行失败：' + (r.reason || ''));
+    updateApprovalMirrors(id, ok ? 'executed' : 'failed', finalNote, approval);
+    return {ok, id, result: r, approval, reason: r.reason || ''};
+  } catch (e) {
+    finalNote = e.message;
+    updateApprovalMirrors(id, a.status || 'pending', finalNote, a);
+    return {ok: false, id, reason: e.message};
+  } finally {
+    approvalActionInFlight.delete(id);
+    const current = approvalStateCache.get(id);
+    if (current) updateApprovalMirrors(id, current.status, finalNote, current);
+  }
+}
+async function performRejectApproval(id, reason) {
+  id = Number(id);
+  const a = approvalStateCache.get(id)
+    || wbPendingCache.find(x => Number(x.id) === id) || {id};
+  if (approvalActionInFlight.has(id)) {
+    return {ok: false, id, reason: '该审批单正在处理中'};
+  }
+  approvalActionInFlight.add(id);
+  updateApprovalMirrors(id, 'pending', '拒绝处理中…', a);
+  let finalNote = '';
+  try {
+    const r = await postJson(`/api/approvals/${id}/reject`, {reason: reason || ''});
+    const approval = r.approval || a;
+    finalNote = '已拒绝，命令未执行。' + (reason ? `理由：${reason}` : '');
+    updateApprovalMirrors(id, 'rejected', finalNote, approval);
+    return {ok: true, id, result: r, approval};
+  } catch (e) {
+    finalNote = e.message;
+    updateApprovalMirrors(id, a.status || 'pending', finalNote, a);
+    return {ok: false, id, reason: e.message};
+  } finally {
+    approvalActionInFlight.delete(id);
+    const current = approvalStateCache.get(id);
+    if (current) updateApprovalMirrors(id, current.status, finalNote, current);
+  }
 }
 async function approveApproval(id, btn) {
-  const a = wbPendingCache.find(x => x.id === id);
-  if (a && consoleWs && String(consoleTermDeviceId) === String(a.device_id)) {
+  if (bulkApprovalInProgress) { toast('批量批准执行中，请等待完成'); return; }
+  const a = approvalStateCache.get(Number(id))
+    || wbPendingCache.find(x => Number(x.id) === Number(id));
+  if (approvalConsoleOccupied(a)) {
     toast('该设备串口正被终端会话占用：请先断开终端，再批准执行');
     return;
   }
   if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}\n命令：${a ? a.command : ''}\n批准后立即下发到设备执行。`)) return;
-  await busy(btn, async () => {
-    const r = await postJson(`/api/approvals/${id}/approve`, {});
-    const approval = r.approval || a || {};
-    const deviceId = approval.device_id;
-    const dev = deviceCache.find(d => String(d.id) === String(deviceId));
-    const text = `[审批 #${id} ${r.kind === 'executed' ? '已批准执行' : '执行失败'}] $ ${approval.command || ''}\n`
-      + `${r.output || approval.output || r.reason || approval.error || '（无输出）'}\n`;
-    if (dev && dev.connection_type === 'console') appendConsoleTerm('\n' + text);
-    else wbTranscriptAppend(deviceId, text);
-    updateToolCardForApproval(id, r.kind === 'executed' ? 'executed' : 'failed',
-      r.kind === 'executed' ? '管理员已批准并执行，输出已同步到终端区。' : ('执行失败：' + (r.reason || '')));
-    toast(r.kind === 'executed' ? `审批单 #${id} 已执行，输出已进终端区` : `审批单 #${id} 执行失败：${r.reason || ''}`);
-    await loadApprovals(true);
-    loadWorkbenchStatus(true);
-  }, '执行中…');
+  const outcome = await performApproveApproval(id);
+  if (!outcome.ok) toast(`审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
+  await loadApprovals(true);
+  loadWorkbenchStatus(true);
   refreshApprovalBadge();
 }
 async function rejectApproval(id, btn) {
+  if (bulkApprovalInProgress) { toast('批量批准执行中，请等待完成'); return; }
   const reason = prompt(`拒绝审批单 #${id}，可填写拒绝理由（可留空）：`, '');
   if (reason === null) return;
-  await busy(btn, async () => {
-    await postJson(`/api/approvals/${id}/reject`, {reason: reason.trim()});
-    updateToolCardForApproval(id, 'rejected', '管理员已拒绝该提案，命令未执行。' + (reason.trim() ? `理由：${reason.trim()}` : ''));
-    toast(`审批单 #${id} 已拒绝`);
-    await loadApprovals(true);
-    loadWorkbenchStatus(true);
-  }, '处理中…');
+  const outcome = await performRejectApproval(id, reason.trim());
+  if (!outcome.ok) toast(`审批单 #${id} 拒绝失败：${outcome.reason || '未知错误'}`);
+  await loadApprovals(true);
+  loadWorkbenchStatus(true);
   refreshApprovalBadge();
+}
+function updateBulkSelection() {
+  const checked = [...document.querySelectorAll('.approval-batch-check:checked')];
+  const btn = $('btn-approval-batch-confirm');
+  if (btn) {
+    btn.disabled = !checked.length || bulkApprovalInProgress;
+    btn.textContent = checked.length ? `确认批量批准（${checked.length} 条）` : '确认批量批准';
+  }
+  const summary = $('approval-batch-summary');
+  if (summary) {
+    summary.textContent = `共 ${bulkApprovalSnapshot.length} 条待审批，已勾选 ${checked.length} 条。取消勾选的命令不会执行，仍保留在队列中。`;
+  }
+}
+function openBulkApproval() {
+  if (!isAdmin() || bulkApprovalInProgress) return;
+  bulkApprovalSnapshot = [...wbPendingCache];
+  if (bulkApprovalSnapshot.length < 2) { toast('当前待审批少于 2 条，无需批量批准'); return; }
+  $('approval-batch-list').innerHTML = bulkApprovalSnapshot.map(a => `
+    <label class="approval-batch-row">
+      <input type="checkbox" class="approval-batch-check" value="${a.id}" checked
+        onchange="updateBulkSelection()">
+      <span style="flex:1;min-width:0">
+        <code>${esc(a.command)}</code><br>
+        <span class="muted">#${a.id} · ${esc(a.device_name || ('设备 #' + a.device_id))} · ${a.source === 'agent' ? 'Agent 提案' : '手动命令'}${a.context ? ` · ${esc(a.context)}` : ''}${approvalConsoleOccupied(a) ? ' · 终端占用，执行时会失败并记录' : ''}</span>
+      </span>
+    </label>`).join('');
+  updateBulkSelection();
+  $('approval-batch-modal').style.display = 'block';
+}
+async function confirmBulkApproval(btn) {
+  if (bulkApprovalInProgress) return;
+  const ids = [...document.querySelectorAll('.approval-batch-check:checked')]
+    .map(el => Number(el.value));
+  if (!ids.length) { toast('请至少勾选一条待审批命令'); return; }
+  closeModal('approval-batch-modal');
+  bulkApprovalInProgress = true;
+  renderBulkApprovalButton();
+  const hint = $('wb-approval-hint');
+  const results = [];
+  try {
+    for (let i = 0; i < ids.length; i += 1) {
+      if (hint) hint.textContent = `批量批准执行中：${i + 1}/${ids.length}（审批单 #${ids[i]}）`;
+      results.push(await performApproveApproval(ids[i]));
+    }
+  } finally {
+    bulkApprovalInProgress = false;
+  }
+  const ok = results.filter(r => r.ok).length;
+  const failed = results.length - ok;
+  await loadApprovals(true);
+  loadWorkbenchStatus(true);
+  refreshApprovalBadge();
+  toast(`批量批准完成：成功 ${ok} 条${failed ? `，失败/跳过 ${failed} 条（详情见队列与终端）` : ''}`);
 }
 function startWorkbenchPolling() {
   stopWorkbenchPolling();
@@ -3431,6 +3832,11 @@ function exportAudit() {
 
 /* ===== 系统设置 ===== */
 let llmSettings = null;
+let llmModelOptions = [];
+let llmModelProvider = '';
+let ollamaPullJobId = '';
+let ollamaPullTimer = null;
+let ollamaPullPolling = false;
 function currentProvider() {
   const el = document.querySelector('input[name="llm-provider"]:checked');
   return el ? el.value : 'ollama';
@@ -3456,24 +3862,232 @@ function fillProviderFields(provider) {
   $('set-llm_api_key').value = '';
   $('set-llm_api_key').placeholder = cfg.api_key_set
     ? `已保存 ${cfg.api_key_masked || ''}，留空不修改`
-    : (provider === 'ollama' ? 'Ollama 无需 API Key' : '请输入 API Key');
+    : (provider === 'ollama' ? 'Ollama 无需 API Key'
+      : provider === 'custom' ? '云端通常需要；本机兼容服务可留空' : '请输入 API Key');
   $('llm-key-hint').textContent = cfg.api_key_set
-    ? `当前已保存 API Key：${cfg.api_key_masked || ''}（加密存储）` : '当前未保存 API Key';
-  $('btn-ollama-models').style.display = provider === 'ollama' ? '' : 'none';
+    ? `当前已保存 API Key：${cfg.api_key_masked || ''}（加密存储）`
+    : (cfg.key_required ? '当前未保存 API Key' : '当前未保存 API Key（该提供方可留空）');
+  $('btn-llm-models').textContent = provider === 'ollama'
+    ? '获取本地模型列表' : '获取模型列表';
+  $('ollama-pull-panel').classList.toggle('show', provider === 'ollama');
+  if (provider === 'ollama' && !$('ollama-pull-model').value) {
+    $('ollama-pull-model').value = cfg.model || 'qwen3:14b';
+  }
+  resetLlmModelPicker(provider);
   $('llm-test-result').textContent = '';
 }
-async function fetchOllamaModels() {
+function resetLlmModelPicker(provider) {
+  llmModelOptions = [];
+  llmModelProvider = provider || currentProvider();
+  if ($('llm-model-search')) $('llm-model-search').value = '';
+  if ($('llm-model-list')) $('llm-model-list').innerHTML = '';
+  if ($('llm-model-datalist')) $('llm-model-datalist').innerHTML = '';
+  if ($('llm-model-picker')) $('llm-model-picker').classList.remove('show');
+  setLlmModelStatus('', '');
+}
+function setLlmModelStatus(message, kind) {
+  const el = $('llm-model-status');
+  if (!el) return;
+  el.textContent = message || '';
+  el.className = 'llm-model-status ' + (kind || 'muted');
+}
+function formatModelSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!n) return '';
+  if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(1) + ' GB';
+  if (n >= 1024 ** 2) return Math.round(n / 1024 ** 2) + ' MB';
+  return Math.round(n / 1024) + ' KB';
+}
+function llmModelMeta(model) {
+  return [model.owned_by, model.parameter_size, model.quantization,
+          formatModelSize(model.size)].filter(Boolean).join(' · ');
+}
+function renderLlmModelList() {
+  const list = $('llm-model-list');
+  const picker = $('llm-model-picker');
+  if (!list || !picker) return;
+  const query = ($('llm-model-search').value || '').trim().toLowerCase();
+  const current = ($('set-llm_model').value || '').trim();
+  const rows = llmModelOptions.filter(model =>
+    !query || model.id.toLowerCase().includes(query)
+      || (model.name || '').toLowerCase().includes(query)
+      || llmModelMeta(model).toLowerCase().includes(query));
+  picker.classList.toggle('show', llmModelOptions.length > 0);
+  list.innerHTML = rows.length ? rows.map(model => {
+    const meta = llmModelMeta(model);
+    return `<button type="button" class="llm-model-item${model.id === current ? ' selected' : ''}" role="option" aria-selected="${model.id === current}" data-model-id="${esc(model.id)}" onclick="selectLlmModel(this.dataset.modelId)"><span>${esc(model.id)}</span>${meta ? `<span class="llm-model-meta">${esc(meta)}</span>` : ''}</button>`;
+  }).join('') : '<div class="llm-model-empty">没有匹配的模型，可换个关键词，或直接手动填写模型名。</div>';
+}
+function selectLlmModel(modelId) {
+  $('set-llm_model').value = modelId;
+  if (currentProvider() === 'ollama') $('ollama-pull-model').value = modelId;
+  stashProviderFields();
+  renderLlmModelList();
+  setLlmModelStatus('已选择模型：' + modelId + '。保存设置后生效，也可以先测试连接。', 'ok');
+}
+function onLlmModelInput() {
+  if (llmModelOptions.length) renderLlmModelList();
+}
+async function fetchProviderModels(btn, options = {}) {
+  const provider = currentProvider();
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+  setLlmModelStatus('正在用当前 BaseURL 与 API Key 获取模型列表…', 'muted');
   try {
-    const base = encodeURIComponent($('set-llm_base_url').value || 'http://localhost:11434');
-    const r = await api('/api/llm/ollama-models?base_url=' + base);
-    if (r.ok && r.models && r.models.length) {
-      $('ollama-model-list').innerHTML = r.models.map(m => `<option value="${esc(m)}">`).join('');
-      toast('已拉取 ' + r.models.length + ' 个本地模型，点模型名输入框选择');
-    } else {
-      toast(r.ok ? 'Ollama 中暂无已下载模型，请先 ollama pull qwen3:14b，或手动填写模型名'
-                 : '拉取失败：' + (r.message || '') + '（可手动填写模型名）');
+    const r = await postJson('/api/llm/models', {
+      provider,
+      base_url: $('set-llm_base_url').value.trim(),
+      api_key: $('set-llm_api_key').value,
+    });
+    if (currentProvider() !== provider) return r; // 已切换提供方，旧结果不覆盖当前表单
+    if (!r.ok) {
+      llmModelOptions = [];
+      llmModelProvider = provider;
+      $('llm-model-picker').classList.remove('show');
+      $('llm-model-datalist').innerHTML = '';
+      setLlmModelStatus(r.message || '获取模型列表失败，可直接手动填写模型名。', 'error');
+      return r;
     }
-  } catch (e) { toast(e.message); }
+    llmModelOptions = (r.models || []).map(model =>
+      typeof model === 'string' ? {id: model, name: model} : model)
+      .filter(model => model && model.id);
+    llmModelProvider = provider;
+    $('llm-model-datalist').innerHTML = llmModelOptions
+      .map(model => `<option value="${esc(model.id)}">`).join('');
+    if (options.selectModel) {
+      $('set-llm_model').value = options.selectModel;
+      stashProviderFields();
+    }
+    renderLlmModelList();
+    setLlmModelStatus(r.message || ('已获取 ' + llmModelOptions.length + ' 个模型。'),
+      llmModelOptions.length ? 'ok' : 'warn');
+    return r;
+  } catch (e) {
+    if (currentProvider() !== provider) return {ok: false, models: [], message: e.message};
+    llmModelOptions = [];
+    $('llm-model-picker').classList.remove('show');
+    setLlmModelStatus('获取模型列表失败：' + e.message + '。可直接手动填写模型名。', 'error');
+    return {ok: false, models: [], message: e.message};
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = oldText; }
+  }
+}
+async function fetchOllamaModels(btn) {
+  return fetchProviderModels(btn || $('btn-llm-models'));
+}
+function renderOllamaPull(job) {
+  if (!job) return;
+  const percent = Math.max(0, Math.min(100, Number(job.percent || 0)));
+  $('ollama-pull-progress').classList.add('show');
+  $('ollama-pull-status').textContent = job.current_status || job.message || '正在下载';
+  $('ollama-pull-percent').textContent = percent.toFixed(percent % 1 ? 1 : 0) + '%';
+  const fill = $('ollama-pull-fill');
+  fill.style.width = percent + '%';
+  fill.className = 'ollama-pull-fill ' + (job.status || '');
+  const bytes = job.total_bytes
+    ? `（${formatModelSize(job.completed_bytes)} / ${formatModelSize(job.total_bytes)}）` : '';
+  const message = $('ollama-pull-message');
+  message.textContent = (job.message || '') + bytes;
+  message.className = 'llm-model-status ' + (
+    job.status === 'success' ? 'ok'
+      : job.status === 'error' ? 'error'
+      : job.status === 'cancelled' || job.status === 'cancelling' ? 'warn' : 'muted');
+  const active = ['queued', 'running', 'cancelling'].includes(job.status);
+  $('btn-ollama-pull').disabled = active;
+  $('btn-ollama-pull').textContent = active ? '下载中…' : '下载模型';
+  $('btn-ollama-pull-cancel').style.display = active ? '' : 'none';
+  $('btn-ollama-pull-cancel').disabled = job.status === 'cancelling';
+}
+function stopOllamaPullPolling() {
+  if (ollamaPullTimer) clearInterval(ollamaPullTimer);
+  ollamaPullTimer = null;
+}
+async function pollOllamaPull() {
+  if (!ollamaPullJobId || ollamaPullPolling) return;
+  ollamaPullPolling = true;
+  try {
+    const r = await api('/api/llm/ollama/pull/' + encodeURIComponent(ollamaPullJobId));
+    const job = r.job || {};
+    renderOllamaPull(job);
+    if (job.status === 'success') {
+      stopOllamaPullPolling();
+      $('ollama-pull-model').value = job.model;
+      if (currentProvider() === 'ollama') {
+        $('set-llm_model').value = job.model;
+        stashProviderFields();
+        const refreshed = await fetchProviderModels($('btn-llm-models'),
+          {selectModel: job.model});
+        if (!refreshed.ok) {
+          setLlmModelStatus('模型已下载并填入：' + job.model
+            + '；本地列表刷新失败，可稍后重新获取。保存设置后生效。', 'warn');
+        } else {
+          setLlmModelStatus('模型 ' + job.model
+            + ' 下载完成，已刷新本地列表并自动选中。保存设置后生效，也可以先测试连接。', 'ok');
+        }
+      }
+      toast('Ollama 模型下载完成：' + job.model);
+    } else if (job.status === 'error' || job.status === 'cancelled') {
+      stopOllamaPullPolling();
+      toast(job.message || (job.status === 'cancelled' ? '下载已取消' : '下载失败'));
+    }
+  } catch (e) {
+    stopOllamaPullPolling();
+    renderOllamaPull({status: 'error', percent: 0,
+      current_status: '下载进度查询失败',
+      message: '下载进度查询失败：' + e.message + '。请确认程序仍在运行，稍后重新获取本地模型列表确认是否已下载。'});
+  } finally {
+    ollamaPullPolling = false;
+  }
+}
+async function startOllamaPull(btn) {
+  const model = $('ollama-pull-model').value.trim();
+  if (!model) {
+    renderOllamaPull({status: 'error', percent: 0, current_status: '未填写模型名',
+      message: '请先填写要下载的模型名，如 qwen3:14b。'});
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
+  try {
+    const r = await postJson('/api/llm/ollama/pull', {
+      base_url: $('set-llm_base_url').value.trim(),
+      model,
+    });
+    ollamaPullJobId = (r.job || {}).id || '';
+    renderOllamaPull(r.job);
+    stopOllamaPullPolling();
+    ollamaPullTimer = setInterval(pollOllamaPull, 1000);
+    await pollOllamaPull();
+  } catch (e) {
+    renderOllamaPull({status: 'error', percent: 0, current_status: '下载启动失败',
+      message: e.message || '下载启动失败，请检查 Ollama 是否已启动。'});
+    if (btn) { btn.disabled = false; btn.textContent = '下载模型'; }
+  }
+}
+async function cancelOllamaPull(btn) {
+  if (!ollamaPullJobId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await postJson('/api/llm/ollama/pull/'
+      + encodeURIComponent(ollamaPullJobId) + '/cancel', {});
+    renderOllamaPull(r.job);
+    await pollOllamaPull();
+  } catch (e) {
+    toast('取消下载失败：' + e.message);
+    if (btn) btn.disabled = false;
+  }
+}
+async function resumeOllamaPull() {
+  if (!isAdmin() || ollamaPullJobId) return;
+  try {
+    const r = await api('/api/llm/ollama/pull/active');
+    if (!r.job) return;
+    ollamaPullJobId = r.job.id;
+    $('ollama-pull-model').value = r.job.model || $('ollama-pull-model').value;
+    renderOllamaPull(r.job);
+    stopOllamaPullPolling();
+    ollamaPullTimer = setInterval(pollOllamaPull, 1000);
+    await pollOllamaPull();
+  } catch (e) { /* 无进行中任务或无权限时静默，不打扰设置页 */ }
 }
 async function testLLM() {
   const el = $('llm-test-result');
@@ -3503,6 +4117,7 @@ async function loadSettings() {
         el.checked = el.value === llmSettings.provider;
       });
       fillProviderFields(llmSettings.provider || 'ollama');
+      resumeOllamaPull();
     }
     const alerts = s.alerts || {};
     const smtp = alerts.smtp || {};

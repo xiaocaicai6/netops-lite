@@ -1492,13 +1492,108 @@ def llm_test(body: LLMTestBody, request: Request):
     return result
 
 
+class LLMModelsBody(BaseModel):
+    provider: str
+    base_url: str = ""
+    api_key: str = ""
+
+
+@app.post("/api/llm/models")
+def llm_models(body: LLMModelsBody, request: Request):
+    """用当前填写的 BaseURL + Key 实时获取模型列表。
+
+    管理员专用：Key 留空时后端使用已保存 Key，但绝不回传前端明文；
+    失败返回 ok=false + 中文原因，前端仍可手动填写模型名。
+    """
+    sess = require_admin(request)
+    if body.provider not in llm.PROVIDERS:
+        raise HTTPException(400, f"不支持的提供方：{body.provider}")
+    saved = llm.get_llm_config(sess["fernet_key"], body.provider)
+    config = {
+        "provider": body.provider,
+        "protocol": llm.PROVIDERS[body.provider]["protocol"],
+        # BaseURL 以页面当前填写为准（自定义提供方清空时明确报错，不偷用旧地址）；
+        # Key 留空才用已保存 Key，与设置页“留空不修改”口径一致。
+        "base_url": (body.base_url or "").strip(),
+        "model": saved["model"],
+        "api_key": body.api_key or saved["api_key"],
+    }
+    try:
+        models = llm.list_models(config)
+    except llm.LLMError as e:
+        db.audit(sess["username"], "获取LLM模型列表",
+                 f"{body.provider} {config['base_url'] or '（默认地址）'}：失败（{e.category}）")
+        return {"ok": False, "models": [], "message": str(e),
+                "category": e.category, "status": e.status}
+    db.audit(sess["username"], "获取LLM模型列表",
+             f"{body.provider} {config['base_url'] or '（默认地址）'}：成功 {len(models)} 个")
+    message = f"已获取 {len(models)} 个模型，搜索或点选后自动填入模型名。"
+    if not models:
+        message = ("接口返回为空：当前还没有可用模型。"
+                   + ("可在下方下载 Ollama 模型，或手动填写模型名。"
+                      if body.provider == "ollama"
+                      else "请确认账号权限，或直接手动填写模型名。"))
+    return {"ok": True, "models": models, "message": message}
+
+
 @app.get("/api/llm/ollama-models")
 def ollama_models(request: Request, base_url: str = "http://localhost:11434"):
-    current_session(request)
+    """兼容旧入口；与新模型列表接口一样只允许管理员调用。"""
+    require_admin(request)
     try:
-        return {"ok": True, "models": llm.list_ollama_models(base_url)}
+        models = llm.list_models({"provider": "ollama", "base_url": base_url,
+                                  "api_key": ""})
+        return {"ok": True, "models": [m["id"] for m in models],
+                "model_details": models}
     except llm.LLMError as e:
-        return {"ok": False, "models": [], "message": str(e)}
+        return {"ok": False, "models": [], "message": str(e),
+                "category": e.category, "status": e.status}
+
+
+class OllamaPullBody(BaseModel):
+    base_url: str = ""
+    model: str = ""
+
+
+@app.post("/api/llm/ollama/pull")
+def ollama_pull_start(body: OllamaPullBody, request: Request):
+    """启动 Ollama 下载后台任务；页面轮询进度，不被长任务阻塞。"""
+    sess = require_admin(request)
+    try:
+        job = llm.start_ollama_pull(body.base_url, body.model,
+                                    username=sess["username"])
+    except llm.LLMError as e:
+        status = 409 if e.category == "busy" else 400
+        return JSONResponse(
+            {"ok": False, "message": str(e), "category": e.category},
+            status_code=status)
+    return {"ok": True, "job": job,
+            "message": "该模型已在下载中，继续显示当前进度。"
+                       if job.get("already_running") else "下载已开始。"}
+
+
+@app.get("/api/llm/ollama/pull/active")
+def ollama_pull_active(request: Request):
+    require_admin(request)
+    return {"ok": True, "job": llm.get_active_ollama_pull()}
+
+
+@app.get("/api/llm/ollama/pull/{job_id}")
+def ollama_pull_status(job_id: str, request: Request):
+    require_admin(request)
+    job = llm.get_ollama_pull(job_id)
+    if not job:
+        raise HTTPException(404, "下载任务不存在或已过期，请重新发起下载")
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/llm/ollama/pull/{job_id}/cancel")
+def ollama_pull_cancel(job_id: str, request: Request):
+    require_admin(request)
+    job = llm.cancel_ollama_pull(job_id)
+    if not job:
+        raise HTTPException(404, "下载任务不存在或已过期，请重新发起下载")
+    return {"ok": True, "job": job, "message": "已请求取消下载。"}
 
 
 # ------------------------------------------------------------------ 设置

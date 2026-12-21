@@ -92,9 +92,9 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 在线状态/最后在线、最近巡检 CPU/内存/异常数、该设备待审批单数；无巡检数据时字段如实为空）。
 
 - **左：Agent 对话区**（原对话助手，`view-chat` 容器并入工作台）。提问自动带当前设备
-  上下文；回答下方按 `tool_calls` 明细逐条渲染工具卡片：工具名、命令、状态色
-  （成功绿/待审批黄/拦截·无权·失败红）、结果摘要（可展开）、提案卡的审批单号与
-  「去审批」按钮（定位右侧队列对应单）。
+  上下文；回答是视觉主角，`tool_calls` 明细退为紧凑活动流：连续成功只读命令
+  合并为一行，展开看命令/设备/关键字段/摘要；失败、警告、拦截、无权或含异常
+  的条目单独醒目呈现；待审批命令内嵌紧凑审批行，可直接在对话区批准/拒绝。
 - **右上：终端区**。SSH 设备显示命令转录流（手动命令与 Agent 只读/提案动作按时间
   追加，Agent 结果为摘要截断）；Console 设备显示交互终端，与「设备 → Console 直连」
   页**共享同一条 WebSocket 串口会话**（`consoleWs` + `consoleTermOwner` 标记归属，
@@ -144,7 +144,7 @@ diff 由 `difflib` 生成，前端高亮增删行。
 用户在工作台提问（自动带当前设备上下文） → main.py → agent.run_agent()
   → llm.py 按设置页提供方组装请求（带 9 个工具的 schema）
   → 模型返回 tool_call → agent.py 执行对应工具 → 结果回喂模型 → 循环至最终回答
-  → 回答连同 tool_calls 明细返回前端，渲染为工具卡片并在终端转录流留痕
+  → 回答连同 tool_calls 明细返回前端，渲染为紧凑活动流并在终端转录流留痕
 ```
 
 工具共 9 个：8 个只读工具 `list_devices`、`get_device_status`、`run_readonly_command`、
@@ -156,11 +156,14 @@ diff 由 `difflib` 生成，前端高亮增删行。
 设备为 Console 连接时 run_readonly_command 自动走串口，白名单不变。
 
 返回结构：`{reply, tool_trace, tool_calls, llm_available, citations}`。
-`tool_calls` 与旧字段 `tool_trace` 同内容，每条明细含
-`{tool/name, args, status, result_preview/output_summary, approval_id}`；
-status 取值 `ok | pending（提案待审批）| blocked（危险拦截）| forbidden（只读角色提案被拒）| error`，
-`approval_id` 仅 propose_command 建单时非空。前端工具卡片与转录流只消费这一明细，
-不解析回答文本。
+`tool_calls` 与旧字段 `tool_trace` 同内容，每条明细除旧字段
+`{tool/name, args, status, result_preview/output_summary, approval_id}` 外，
+还含 `classification/key_fields/error_classification/parse_status/attention`
+及提案的完整 `approval` 对象；status 取值
+`ok | warning | pending（提案待审批）| blocked（危险拦截）| forbidden（只读角色提案被拒）| error`，
+`approval_id` 仅 propose_command 建单时非空。前端紧凑活动流与转录流只消费
+这一明细，不解析回答文本；对话区展开详情只给摘要与关键字段，完整回显在
+终端与审计中核对。
 
 ### 命令分级与审批（单条变更通道，v1.2.0）
 
@@ -260,6 +263,18 @@ API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只
 模型不支持工具调用时，Agent 降级为普通对话并在回答中明确说明，
 不会编造设备数据。错误（超时/鉴权/模型不存在）统一转中文提示。
 
+模型自助拉取（v1.4.0）：设置页「获取模型列表」走管理员接口
+`POST /api/llm/models`，用页面当前 BaseURL 与 Key（留空用已保存 Key，
+不回传明文）实时请求提供方：Ollama `GET /api/tags`、OpenAI/自定义
+`GET {base}/models`（Bearer）、Anthropic `GET /v1/models`
+（`x-api-key` + `anthropic-version`，自动分页）；结果在页面可搜索点选，
+失败按鉴权/地址或接口不支持/超时/连接等分类给中文提示且不阻塞手动填写。
+Ollama 下载走后台任务 + 轮询：`POST /api/llm/ollama/pull` 启动守护线程
+流式读取 `/api/pull` NDJSON 进度并汇总各层字节，`GET .../pull/{id}`
+查百分比/状态，`POST .../pull/{id}/cancel` 取消；同一时间只跑一个下载，
+完成后前端自动刷新本地列表并选中。模型列表获取与下载开始/完成/失败/取消
+均写审计，只读角色不可调用。
+
 ## 如何扩展
 
 ### 新增厂商（以中兴为例）
@@ -278,7 +293,7 @@ API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只
 在 `TOOLS_SCHEMA` 加 schema（名称、描述、参数）。
 工具内若要下发设备命令，只读命令必须先过 `validate_readonly_command` 并写审计；
 变更命令不得直接执行，只能经 `approvals.submit_command` 建审批单。
-新增工具还要在前端 `TOOL_LABEL` 加中文名，工具卡片才能正确显示。
+新增工具还要在前端 `TOOL_LABEL` 加中文名，紧凑活动行才能正确显示。
 
 ### 调巡检规则/阈值
 
@@ -291,7 +306,7 @@ API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只
 python -m unittest discover -s tests -v
 ```
 
-覆盖（160 个用例）：回显解析器、白名单、加密、巡检规则与模板、
+覆盖（198 个用例）：回显解析器、白名单、加密、巡检规则与模板、
 调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
 6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
 Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，socat 虚拟串口对上的真实 pyserial 通道；以及命令分级与审批全流程

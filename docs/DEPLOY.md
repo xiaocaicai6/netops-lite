@@ -189,7 +189,8 @@ python run.py
 1. 安装 Ollama：https://ollama.com/download
    （有 Windows ARM64 原生版，骁龙 X 直接装；装完托盘里会有图标，
    服务默认监听 http://localhost:11434）
-2. 拉模型（命令行执行，首次下载几个 GB，需联网）：
+2. 拉模型（首次下载几个 GB，需联网）：可回程序设置页在 Ollama 区域输入
+   `qwen3:14b` 点「下载模型」，页面显示后台下载进度；也可命令行执行：
 
    ```bat
    ollama pull qwen3:14b
@@ -201,7 +202,7 @@ python run.py
    - 模型必须支持工具调用（function calling），Qwen3 系列支持；
      不支持的模型会在工作台对话区提示降级为普通对话（不能查设备）
 3. 回程序「系统 → 系统设置」：提供方选 **Ollama 本地**，
-   BaseURL 保持 `http://localhost:11434`，点「拉取本地模型列表」选中刚拉的模型，
+   BaseURL 保持 `http://localhost:11434`，点「获取本地模型列表」搜索并点选刚下载的模型，
    点「测试连接」显示成功后保存。
 
 说明：骁龙 X 上 Ollama 主要用 CPU 推理，首次回答和读长回显较慢，属正常现象；
@@ -326,7 +327,7 @@ QQ/163 邮箱需用授权码而非登录密码）；Webhook（企业微信/钉�
 ### 知识库
 
 「告警报表 → 知识库」上传 PDF/TXT/Markdown 手册即可检索，工作台 Agent 会自动引用并标注来源。
-想用向量检索：本地 Ollama 另拉 embedding 模型 `ollama pull nomic-embed-text`
+想用向量检索：本地 Ollama 另下载 embedding 模型 `nomic-embed-text`（设置页下载或 `ollama pull nomic-embed-text`）
 后新导入的文档自动向量化；没有 Ollama 时自动降级 BM25 关键词检索（界面有标记），
 功能可用、精度略低。
 
