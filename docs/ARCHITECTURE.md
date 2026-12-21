@@ -6,12 +6,12 @@
 ## 总体形态
 
 单进程单机应用：FastAPI 后端同时托管前端单页，SQLite 存结构化数据，
-配置备份存本地文件，设备采集走 SSH，大模型走 HTTP API（本地 Ollama 或云端）。
+配置备份存本地文件，设备采集走 SSH 或 Console 串口，大模型走 HTTP API（本地 Ollama 或云端）。
 无消息队列、无外部服务依赖，`python run.py` 一个进程跑全部。
 
 ```
 浏览器（static/index.html 单页）
-        │  HTTP / JSON（session cookie 鉴权）
+        │  HTTP / JSON + WebSocket 终端（session cookie 鉴权）
         ▼
 app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校验、组装响应）
    ├── app/inspection.py ── 巡检引擎（模板/并发采集/规则判定/趋势/导出/拓扑/批量备份）
@@ -26,16 +26,19 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
    ├── app/reports.py ───── 周报/月报汇总与导出
    ├── app/monitor.py ───── 流量（CLI 计数器差值）/光功率监控
    ├── app/agent.py ─────── 对话 Agent（只读工具 + 白名单 + 知识库引用）
+   ├── app/console_service.py Console 捕获/开局/密码恢复/终端会话与审计
    ├── app/llm.py ───────── LLM 适配层（OpenAI 兼容 / Anthropic 双协议）
    ├── app/crypto.py ────── 主密码哈希、凭证加解密、多管理员密钥包装
    ├── app/db.py ────────── SQLite 数据层（data/netops.db，老库平滑迁移）
    └── app/devices/ ─────── 采集层
-        ├── transport.py   Transport 抽象：SSHTransport(netmiko) / MockTransport
+        ├── transport.py   Transport 抽象：SSH / Serial / Mock（按 connection_type 选择）
+        ├── serial_transport.py pyserial 串口、独占锁、MockSerialTransport、raw 会话
+        ├── console_protocol.py 四厂商登录状态机/提示符/波特率探测/开局命令/恢复引导/开机日志规则
         ├── templates.py   各厂商只读命令模板 + netmiko 驱动类型
         ├── parsers.py     回显文本 → 结构化字段的正则解析器
         └── mock_data.py   演示设备回显数据
         │
-        ├── SSH ──► 交换机 / 路由器（华为/华三/锐捷/思科）
+        ├── SSH / Console 串口 ──► 交换机 / 路由器（华为/华三/锐捷/思科）
         └── HTTP ─► Ollama 本地 / OpenAI / Anthropic / 自定义兼容 API
 ```
 
@@ -45,7 +48,7 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 |---|---|---|
 | `run.py` | 启动入口：端口（`NETOPS_PORT`）、监听 127.0.0.1、开浏览器 | 监听地址是安全决定，不要改 0.0.0.0 |
 | `app/main.py` | 全部 HTTP 接口、双角色鉴权/登录锁定/session、设置读写、整站备份恢复 | 新接口加在这里；写操作走 require_admin 并写审计 |
-| `app/db.py` | 建表与数据访问（22 张表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单 |
+| `app/db.py` | 建表与数据访问（含 Console 会话/捕获表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单 |
 | `app/scheduler.py` | 定时计划计算与到期执行（防重复、无密钥跳过留痕） | 凭证密钥由管理员登录后驻留内存传入 |
 | `app/alerts.py` | 告警产生/去重/恢复、SMTP 与四种 Webhook 通知 | 通知失败不抛异常；内网地址不走代理 |
 | `app/compliance.py` | 合规规则种子与判定（剔除否定/注释行防误判） | seed 不覆盖用户改过的规则 |
@@ -57,11 +60,14 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 | `app/inspection.py` | 线程池并发巡检、规则判定（阈值/异常分级）、LLDP 拓扑构建 | 阈值默认值与设置页联动 |
 | `app/agent.py` | 工具定义与实现、白名单校验、Agent 工具调用循环 | **只读红线所在**，见下 |
 | `app/llm.py` | 提供方配置解析、双协议请求/响应转换、测试连接、Key 掩码 | 新提供方优先走 OpenAI 兼容协议 |
-| `app/devices/transport.py` | Transport 抽象：run_command（只读）/ send_config（变更，仅下发流程） | 上层只依赖接口；Mock 有状态配置支持下发/回滚演示 |
+| `app/devices/transport.py` | Transport 抽象：run_command（只读）/ send_config（变更，仅下发流程） | 上层只依赖接口；按 connection_type 选 SSH/Serial/Mock |
+| `app/console_service.py` | Console 捕获、开局向导、密码恢复、终端录制与审计 | 最高权限通道：仅管理员、独占锁、空闲超时、密码脱敏 |
+| `app/devices/console_protocol.py` | 登录状态机、提示符、波特率探测、开局命令、恢复步骤、开机日志规则 | 改提示符/登录流程必须配模拟回显测试 |
+| `app/devices/serial_transport.py` | pyserial 真串口与 Mock 串口、独占锁、raw 会话 | Mock 与真串口共用状态机代码路径 |
 | `app/devices/templates.py` | 厂商 → netmiko 类型 + 各采集项只读命令 | 新厂商从这里加 |
 | `app/devices/parsers.py` | CPU/内存/接口/路由/日志/LLDP/环境回显解析 | 改解析必须配测试用例 |
-| `app/devices/mock_data.py` | 3 台演示设备的命令回显与预置异常 | 演示与真机同路径，改采集逻辑要同步 |
-| `app/static/index.html` | 前端单页 13 个视图（看板/纳管/巡检/配置/拓扑/监控/对话/剧本/知识库/告警/报表/审计/设置） | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
+| `app/devices/mock_data.py` | 3 台 SSH 演示设备 + 1 台 Console 演示机的回显与预置异常 | 演示与真机同路径，改采集逻辑要同步 |
+| `app/static/index.html` | 前端单页 14 个视图（看板/纳管/Console/巡检/配置/拓扑/监控/对话/剧本/知识库/告警/报表/审计/设置） | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
 
 ## 核心数据流
 
@@ -80,6 +86,13 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
   → 前端渲染报告（总览 / 每台详情 / 异常 / 原始回显）
 ```
 
+Console 设备与 SSH 设备共用同一 Transport 接口：串口层先经登录状态机
+（用户名/密码/特权/改密/分页关闭/提示符判定）建立会话，再逐条执行模板命令；
+同一串口独占锁定，终端/捕获/巡检冲突时明确报错。交互终端走 WebSocket raw 通道，
+不经 Agent 白名单（管理员直连），但全程录制审计、密码脱敏、空闲超时断开；
+Agent 与巡检经 Console 时仍只走 run_command 白名单与模板命令，
+配置变更仍只能经 deploy 下发门禁或开局向导的确认流程。
+
 配置备份是独立流程：拉 `config` 模板命令回显 → 存
 `data/configs/<设备>/时间戳` 文件 → `config_backups` 表记索引；
 diff 由 `difflib` 生成，前端高亮增删行。
@@ -94,8 +107,9 @@ diff 由 `difflib` 生成，前端高亮增删行。
   → 回答连同工具调用轨迹返回前端
 ```
 
-7 个工具：`list_devices`、`get_device_status`、`run_readonly_command`、
-`get_config`、`diff_config`、`get_topology`、`search_inspection`，全部只读。
+工具：`list_devices`、`get_device_status`、`run_readonly_command`、
+`get_config`、`diff_config`、`get_topology`、`search_inspection`、`search_kb`，全部只读；
+设备为 Console 连接时 run_readonly_command 自动走串口，白名单不变。
 
 ### 配置下发（唯一变更通道）
 
@@ -176,8 +190,8 @@ diff 由 `difflib` 生成，前端高亮增删行。
 python -m unittest discover -s tests -v
 ```
 
-覆盖（91 个用例，4 个文件）：回显解析器、白名单、加密、巡检规则与模板、
+覆盖（142 个用例）：回显解析器、白名单、加密、巡检规则与模板、
 调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
 6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
-Anthropic 协议转换与 tool_use 解析。改解析器、白名单、协议适配、
+Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，以及 socat 虚拟串口对上的真实 pyserial 通道。改解析器、白名单、协议适配、
 下发/合规/剧本判定逻辑时必须同步补/改用例。

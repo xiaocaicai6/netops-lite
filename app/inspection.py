@@ -209,7 +209,7 @@ def inspect_one(device: dict, fernet_key: bytes, thresholds: dict,
     password = ""
     if fernet_key and device.get("password_enc"):
         password = decrypt_text(fernet_key, device["password_enc"])
-    transport = make_transport(device, password)
+    transport = make_transport(device, password, fernet_key=fernet_key)
     try:
         raw = transport.collect(device["vendor"], items or INSPECTION_ITEMS)
     finally:
@@ -349,7 +349,7 @@ def backup_one(device_id: int, fernet_key: bytes, username: str,
     password = ""
     if fernet_key and device.get("password_enc"):
         password = decrypt_text(fernet_key, device["password_enc"])
-    transport = make_transport(device, password)
+    transport = make_transport(device, password, fernet_key=fernet_key)
     try:
         config_text = transport.run_command(vendor_commands(device["vendor"])["config"])
     except Exception as e:  # noqa: BLE001

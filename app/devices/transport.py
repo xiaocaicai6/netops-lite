@@ -1,4 +1,4 @@
-"""采集层传输抽象：SSH（netmiko）与 Mock（演示）两种实现，同一接口。
+"""采集层传输抽象：SSH（netmiko）、Console 串口（pyserial）与 Mock（演示），同一接口。
 
 上层（巡检/备份/对话工具/配置下发）只依赖 Transport 接口，
 演示设备与真设备走完全相同的代码路径。
@@ -43,6 +43,16 @@ class Transport(ABC):
 
     def test_connection(self, vendor: str) -> str:
         return self.run_command(vendor_commands(vendor)["version"])
+
+    def close(self):
+        """释放连接；所有实现都必须可重复调用。默认无操作，子类按需覆写。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
 class SSHTransport(Transport):
@@ -225,7 +235,37 @@ class MockTransport(Transport):
         pass
 
 
-def make_transport(device: dict, password: str = "") -> Transport:
+def make_transport(device: dict, password: str = "",
+                   fernet_key: bytes | None = None) -> Transport:
+    """按设备类型创建传输：
+
+    - connection_type='console' 且 is_mock -> MockSerialTransport（演示串口）
+    - connection_type='console' 且非 mock -> SerialTransport（真实串口）
+    - is_mock（SSH 演示）-> MockTransport；其余 -> SSHTransport
+
+    fernet_key 提供时，用它解密 device['enable_password_enc'] 作为
+    Console 特权（enable/super）密码；解密走延迟导入，避免与 crypto 循环依赖。
+    调用方用完应 close()（可重复调用），Console 会释放串口独占锁。
+    """
+    connection_type = str(device.get("connection_type") or "ssh").lower()
+    if connection_type == "console":
+        enable_password = ""
+        enable_enc = device.get("enable_password_enc") or ""
+        new_enc = device.get("console_new_password_enc") or ""
+        new_password = None
+        if fernet_key and (enable_enc or new_enc):
+            from ..crypto import decrypt_text  # 延迟导入，避免循环
+
+            if enable_enc:
+                enable_password = decrypt_text(fernet_key, enable_enc)
+            if new_enc:
+                new_password = decrypt_text(fernet_key, new_enc) or None
+        # 延迟导入：serial_transport 反过来依赖本模块的 Transport 基类
+        from .serial_transport import MockSerialTransport, SerialTransport
+
+        if device.get("is_mock"):
+            return MockSerialTransport(device, password, enable_password, new_password)
+        return SerialTransport(device, password, enable_password, new_password)
     if device.get("is_mock"):
         return MockTransport(device)
     return SSHTransport(device, password)

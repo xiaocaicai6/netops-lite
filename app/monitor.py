@@ -39,7 +39,7 @@ def _get_devices(device_ids) -> list[dict]:
 
 def _open_transport(device: dict, fernet_key):
     password = decrypt_text(fernet_key, device.get("password_enc", "")) if fernet_key else ""
-    return make_transport(device, password)
+    return make_transport(device, password, fernet_key=fernet_key)
 
 
 def _sample_counters(device: dict, transport) -> list[dict]:

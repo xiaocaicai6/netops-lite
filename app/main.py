@@ -17,11 +17,13 @@ import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (FastAPI, File, Form, HTTPException, Request, Response,
+                     UploadFile, WebSocket)
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from . import __version__, agent, crypto, db, inspection, llm
+from . import __version__, agent, console_service, crypto, db, inspection, llm
+from .devices import mock_data as mock_data_module
 from .devices.mock_data import MOCK_DEVICES
 from .devices.templates import ITEM_LABELS, VENDORS, vendor_commands
 from .devices.transport import make_transport
@@ -63,6 +65,10 @@ def _startup():
     try:
         from . import scheduler
         scheduler.start_scheduler(lambda: ADMIN_KEY["key"])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        console_service.recover_stale()
     except Exception:  # noqa: BLE001
         pass
     threading.Thread(target=_health_loop, daemon=True, name="health-probe").start()
@@ -325,19 +331,84 @@ class DeviceBody(BaseModel):
     name: str
     vendor: str = "huawei"
     model: str = ""
-    ip: str
+    ip: str = ""                      # SSH 必填；Console 可为空（开局前无管理 IP）
     port: int = 22
     username: str = ""
-    password: str = ""
+    password: str = ""                # 明文入、加密存、永不回显；更新时留空不改
     group_name: str = "默认分组"
     tags: str = ""
     remark: str = ""
+    # Console（串口）接入字段
+    connection_type: str = "ssh"      # ssh | console
+    serial_port: str = ""             # 如 COM4 / /dev/ttyUSB0
+    baudrate: int = 9600
+    data_bits: int = 8
+    parity: str = "N"                 # N | E | O | M | S
+    stop_bits: int = 1
+    enable_password: str = ""         # enable/super 密码，明文入、加密存、永不回显
+    console_new_password: str = ""    # 首次登录强制改密的新密码，加密存、永不回显
+
+
+def _validate_device_body(body: DeviceBody) -> dict:
+    """校验并归一化设备字段；不合法抛 HTTPException(400) 中文说明。"""
+    if body.vendor not in VENDORS:
+        raise HTTPException(400, f"不支持的厂商：{body.vendor}")
+    if not body.name.strip():
+        raise HTTPException(400, "设备名称不能为空")
+    connection_type = (body.connection_type or "ssh").strip().lower()
+    if connection_type not in ("ssh", "console"):
+        raise HTTPException(400, "连接方式只能是 ssh 或 console")
+    ip = (body.ip or "").strip()
+    if connection_type == "ssh" and not ip:
+        raise HTTPException(400, "SSH 设备必须填写 IP 地址（Console 设备可留空）")
+    serial_port = (body.serial_port or "").strip()
+    if connection_type == "console":
+        if not serial_port:
+            raise HTTPException(
+                400, "Console 设备必须填写串口（如 COM4 或 /dev/ttyUSB0），"
+                     "可在串口列表中查看本机可用串口")
+        if len(serial_port) > 64 or any(
+                ch.isspace() or ord(ch) < 0x20 for ch in serial_port):
+            raise HTTPException(400, f"串口名称不合法：{serial_port}")
+    try:
+        baudrate = 9600 if body.baudrate is None else int(body.baudrate)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"波特率不合法：{body.baudrate}") from None
+    if baudrate <= 0 or baudrate > 10000000:
+        raise HTTPException(
+            400, "波特率必须是正整数（常用 9600/19200/38400/57600/115200）")
+    if body.data_bits not in (5, 6, 7, 8):
+        raise HTTPException(400, "数据位必须是 5/6/7/8")
+    parity = (body.parity or "N").strip().upper()
+    if parity not in ("N", "E", "O", "M", "S"):
+        raise HTTPException(400, "校验位必须是 N/E/O/M/S 之一")
+    if body.stop_bits not in (1, 2):
+        raise HTTPException(400, "停止位必须是 1 或 2")
+    if not 1 <= int(body.port or 22) <= 65535:
+        raise HTTPException(400, "SSH 端口应在 1-65535 之间")
+    return {"connection_type": connection_type, "ip": ip,
+            "serial_port": serial_port, "baudrate": baudrate,
+            "data_bits": body.data_bits, "parity": parity,
+            "stop_bits": body.stop_bits}
 
 
 def _public_device(d: dict) -> dict:
-    return {k: d.get(k) for k in (
+    """台账回显：含连接字段与密码是否已设置，绝不返回任何密码/密文。"""
+    public = {k: d.get(k) for k in (
         "id", "name", "vendor", "model", "ip", "port", "username", "group_name",
         "tags", "status", "last_seen", "last_check", "is_mock", "remark", "created_at")}
+    public.update({
+        "connection_type": d.get("connection_type") or "ssh",
+        "serial_port": d.get("serial_port") or "",
+        "baudrate": d.get("baudrate") or 9600,
+        "data_bits": d.get("data_bits") or 8,
+        "parity": d.get("parity") or "N",
+        "stop_bits": d.get("stop_bits") or 1,
+        "has_password": bool(d.get("password_enc")),
+        "has_enable_password": bool(d.get("enable_password_enc")),
+        "has_console_new_password": bool(d.get("console_new_password_enc")),
+    })
+    return public
 
 
 @app.get("/api/devices")
@@ -350,16 +421,23 @@ def list_devices(request: Request):
 @app.post("/api/devices")
 def create_device(body: DeviceBody, request: Request):
     sess = require_admin(request)
-    if body.vendor not in VENDORS:
-        raise HTTPException(400, f"不支持的厂商：{body.vendor}")
+    fields = _validate_device_body(body)
     device_id = db.execute(
         "INSERT INTO devices(name, vendor, model, ip, port, username, password_enc,"
-        " group_name, tags, is_mock, remark, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-        (body.name.strip(), body.vendor, body.model, body.ip.strip(), body.port,
+        " group_name, tags, is_mock, remark, created_at, connection_type,"
+        " serial_port, baudrate, data_bits, parity, stop_bits, enable_password_enc,"
+        " console_new_password_enc)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (body.name.strip(), body.vendor, body.model, fields["ip"], body.port,
          body.username, crypto.encrypt_text(sess["fernet_key"], body.password),
-         body.group_name or "默认分组", body.tags, body.remark, db.now_iso()))
-    db.audit(sess["username"], "添加设备", f"{body.name}（{body.ip}）")
+         body.group_name or "默认分组", body.tags, body.remark, db.now_iso(),
+         fields["connection_type"], fields["serial_port"], fields["baudrate"],
+         fields["data_bits"], fields["parity"], fields["stop_bits"],
+         crypto.encrypt_text(sess["fernet_key"], body.enable_password),
+         crypto.encrypt_text(sess["fernet_key"], body.console_new_password)))
+    target = fields["ip"] or fields["serial_port"]
+    db.audit(sess["username"], "添加设备",
+             f"{body.name}（{fields['connection_type']} {target}）")
     return {"ok": True, "id": device_id}
 
 
@@ -369,16 +447,31 @@ def update_device(device_id: int, body: DeviceBody, request: Request):
     device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
     if not device:
         raise HTTPException(404, "设备不存在")
+    fields = _validate_device_body(body)
     password_enc = device["password_enc"]
     if body.password:
         password_enc = crypto.encrypt_text(sess["fernet_key"], body.password)
+    enable_password_enc = device.get("enable_password_enc") or ""
+    if body.enable_password:
+        enable_password_enc = crypto.encrypt_text(sess["fernet_key"],
+                                                  body.enable_password)
+    console_new_password_enc = device.get("console_new_password_enc") or ""
+    if body.console_new_password:
+        console_new_password_enc = crypto.encrypt_text(
+            sess["fernet_key"], body.console_new_password)
     db.execute(
         "UPDATE devices SET name=?, vendor=?, model=?, ip=?, port=?, username=?,"
-        " password_enc=?, group_name=?, tags=?, remark=? WHERE id=?",
-        (body.name.strip(), body.vendor, body.model, body.ip.strip(), body.port,
+        " password_enc=?, group_name=?, tags=?, remark=?, connection_type=?,"
+        " serial_port=?, baudrate=?, data_bits=?, parity=?, stop_bits=?,"
+        " enable_password_enc=?, console_new_password_enc=? WHERE id=?",
+        (body.name.strip(), body.vendor, body.model, fields["ip"], body.port,
          body.username, password_enc, body.group_name or "默认分组", body.tags,
-         body.remark, device_id))
-    db.audit(sess["username"], "修改设备", f"{body.name}（{body.ip}）")
+         body.remark, fields["connection_type"], fields["serial_port"],
+         fields["baudrate"], fields["data_bits"], fields["parity"],
+         fields["stop_bits"], enable_password_enc, console_new_password_enc, device_id))
+    target = fields["ip"] or fields["serial_port"]
+    db.audit(sess["username"], "修改设备",
+             f"{body.name}（{fields['connection_type']} {target}）")
     return {"ok": True}
 
 
@@ -388,6 +481,9 @@ def delete_device(device_id: int, request: Request):
     device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
     if not device:
         raise HTTPException(404, "设备不存在")
+    if console_service.port_occupancy(device)["occupied"]:
+        raise HTTPException(
+            409, "该设备串口正被终端/捕获等会话占用，请先结束会话再删除")
     db.execute("DELETE FROM devices WHERE id=?", (device_id,))
     db.audit(sess["username"], "删除设备", f"{device['name']}（{device['ip']}）")
     return {"ok": True}
@@ -400,13 +496,25 @@ def test_device(device_id: int, request: Request):
     if not device:
         raise HTTPException(404, "设备不存在")
     password = crypto.decrypt_text(sess["fernet_key"], device["password_enc"])
-    transport = make_transport(device, password)
+    transport = console_service.make_transport_compat(
+        device, password, sess["fernet_key"])
     try:
         output = transport.test_connection(device["vendor"])
         db.execute("UPDATE devices SET status='online', last_seen=?, last_check=?"
                    " WHERE id=?", (db.now_iso(), db.now_iso(), device_id))
         db.audit(sess["username"], "连通性测试", f"{device['name']} 成功")
-        return {"ok": True, "output": output[:2000]}
+        result = {"ok": True, "output": output[:2000],
+                  "connection_type": device.get("connection_type") or "ssh"}
+        console_info = {}
+        for attr in ("banner", "detected_vendor", "detected_model", "prompt"):
+            value = getattr(transport, attr, "")
+            if value:
+                console_info[attr] = str(value)[:2000]
+        if console_info or result["connection_type"] == "console":
+            result["console"] = console_info
+            result.update({k: console_info.get(k, "") for k in
+                           ("banner", "detected_vendor", "detected_model", "prompt")})
+        return result
     except Exception as e:  # noqa: BLE001
         db.execute("UPDATE devices SET status='offline', last_check=? WHERE id=?",
                    (db.now_iso(), device_id))
@@ -500,19 +608,45 @@ def health_check(request: Request):
 
 @app.post("/api/demo/load")
 def load_demo(request: Request):
-    """一键载入 3 台演示设备，并为每台预置一份配置备份（便于体验 diff）。"""
+    """一键载入演示设备（3 台 SSH + 1 台 Console 演示设备），
+    并为每台预置一份配置备份（便于体验 diff）。"""
     sess = require_admin(request)
+    mocks = list(MOCK_DEVICES)
+    console_mock = getattr(mock_data_module, "MOCK_CONSOLE_DEVICE", None)
+    if isinstance(console_mock, dict) and console_mock.get("mock_key"):
+        mocks.append(console_mock)
     created = []
-    for mock in MOCK_DEVICES:
-        if db.query_one("SELECT id FROM devices WHERE mock_key=?", (mock["mock_key"],)):
+    for mock in mocks:
+        existing = db.query_one("SELECT * FROM devices WHERE mock_key=?",
+                                (mock["mock_key"],))
+        if existing:
+            # 旧版本已载入的演示设备回填 Console 连接字段
+            if mock.get("connection_type") == "console" and \
+                    (existing.get("connection_type") or "ssh") != "console":
+                db.execute(
+                    "UPDATE devices SET connection_type='console', serial_port=?,"
+                    " baudrate=?, data_bits=?, parity=?, stop_bits=? WHERE id=?",
+                    (mock.get("serial_port") or "",
+                     int(mock.get("baudrate") or 9600),
+                     int(mock.get("data_bits") or 8), mock.get("parity") or "N",
+                     int(mock.get("stop_bits") or 1), existing["id"]))
             continue
+        connection_type = mock.get("connection_type") or (
+            "console" if mock["mock_key"] == "mock_console_huawei" else "ssh")
         device_id = db.execute(
             "INSERT INTO devices(name, vendor, model, ip, port, username, password_enc,"
-            " group_name, tags, status, last_seen, is_mock, mock_key, remark, created_at)"
-            " VALUES (?, ?, ?, ?, 22, 'demo', '', ?, '演示', 'online', ?, 1, ?,"
-            " '演示设备（模拟数据）', ?)",
-            (mock["name"], mock["vendor"], mock["model"], mock["ip"],
-             mock["group_name"], db.now_iso(), mock["mock_key"], db.now_iso()))
+            " group_name, tags, status, last_seen, is_mock, mock_key, remark,"
+            " created_at, connection_type, serial_port, baudrate, data_bits,"
+            " parity, stop_bits, enable_password_enc)"
+            " VALUES (?, ?, ?, ?, 22, ?, '', ?, '演示', 'online', ?, 1, ?,"
+            " '演示设备（模拟数据）', ?, ?, ?, ?, ?, ?, ?, '')",
+            (mock.get("name") or mock["mock_key"], mock.get("vendor") or "huawei",
+             mock.get("model") or "", mock.get("ip") or "",
+             mock.get("username") or "demo",
+             mock.get("group_name") or "演示环境", db.now_iso(), mock["mock_key"],
+             db.now_iso(), connection_type, mock.get("serial_port") or "",
+             int(mock.get("baudrate") or 9600), int(mock.get("data_bits") or 8),
+             mock.get("parity") or "N", int(mock.get("stop_bits") or 1)))
         created.append(device_id)
         try:
             inspection.backup_one(device_id, sess["fernet_key"], sess["username"],
@@ -1318,6 +1452,14 @@ class SettingsBody(BaseModel):
     opt_rx_warn: float | None = None
     opt_rx_crit: float | None = None
     kb_embedding_model: str | None = None
+    console_idle_timeout_min: int | None = None
+
+
+def _console_idle_setting(settings: dict) -> int:
+    try:
+        return int(float(settings.get("console_idle_timeout_min") or 15))
+    except (TypeError, ValueError):
+        return 15
 
 
 @app.get("/api/settings")
@@ -1354,6 +1496,7 @@ def get_settings(request: Request):
             "opt_rx_warn": float(s.get("opt_rx_warn") or -24),
             "opt_rx_crit": float(s.get("opt_rx_crit") or -28),
             "kb_embedding_model": s.get("kb_embedding_model", "nomic-embed-text"),
+            "console_idle_timeout_min": _console_idle_setting(s),
         },
     }
 
@@ -1540,6 +1683,183 @@ async def system_restore(request: Request, file: UploadFile = File(...),
              f"已从 {file.filename} 恢复，旧数据保留在 {old_backup.name}")
     return {"ok": True, "message": "恢复完成，请重新登录（账号密码以备份时为准）",
             "old_data_dir": old_backup.name}
+
+
+
+# ------------------------------------------------------------------ Console（串口）
+# 权限：全部管理员；仅会话/捕获列表与详情只读可看。终端/捕获/向导/恢复/
+# 识别/波特率探测仅管理员（后端 403 兜底）。
+
+def _console_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except console_service.ConsoleError as e:
+        raise HTTPException(e.status, e.detail) from e
+
+
+@app.get("/api/console/ports")
+def console_ports(request: Request):
+    require_admin(request)
+    return console_service.list_ports()
+
+
+class ConsoleDeviceBody(BaseModel):
+    device_id: int
+
+
+@app.post("/api/console/identify")
+def console_identify(body: ConsoleDeviceBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.identify_device, body.device_id,
+                         sess["fernet_key"], sess["username"])
+
+
+class BaudDetectBody(BaseModel):
+    device_id: int | None = None
+    serial_port: str = ""
+
+
+@app.post("/api/console/baud-detect")
+def console_baud_detect(body: BaudDetectBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.baud_detect, body.device_id,
+                         body.serial_port, sess["fernet_key"], sess["username"])
+
+
+@app.get("/api/console/status")
+def console_status(request: Request, device_id: int):
+    require_admin(request)
+    return _console_call(console_service.console_status, device_id)
+
+
+@app.post("/api/console/captures/start")
+def console_capture_start(body: ConsoleDeviceBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.start_capture, body.device_id,
+                         sess["fernet_key"], sess["username"])
+
+
+@app.post("/api/console/captures/{capture_id}/stop")
+def console_capture_stop(capture_id: int, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.stop_capture, capture_id, sess["username"])
+
+
+@app.get("/api/console/captures")
+def console_captures(request: Request, limit: int = 50):
+    current_session(request)   # 只读可看捕获列表
+    return console_service.list_captures(limit)
+
+
+@app.get("/api/console/captures/{capture_id}")
+def console_capture_detail(capture_id: int, request: Request):
+    sess = current_session(request)   # 只读可看捕获详情
+    return _console_call(console_service.get_capture, capture_id,
+                         sess.get("fernet_key"))
+
+
+@app.post("/api/console/captures/{capture_id}/analyze")
+def console_capture_analyze(capture_id: int, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.analyze_capture, capture_id,
+                         sess["fernet_key"], sess["username"])
+
+
+class WizardBody(BaseModel):
+    device_id: int
+    hostname: str = ""
+    mgmt_ip: str = ""
+    netmask_or_prefix: str = ""
+    gateway: str = ""
+    username: str = ""
+    password: str = ""
+    enable_ssh: bool = True
+    save_config: bool = True
+    confirm_text: str = ""
+
+
+@app.post("/api/console/wizard/preview")
+def console_wizard_preview(body: WizardBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.wizard_preview, body.device_id,
+                         body.model_dump(), sess["username"])
+
+
+@app.post("/api/console/wizard/execute")
+def console_wizard_execute(body: WizardBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.wizard_execute, body.device_id,
+                         body.model_dump(), body.confirm_text,
+                         sess["fernet_key"], sess["username"])
+
+
+@app.get("/api/console/password-recovery/{vendor}")
+def console_password_recovery_guide(vendor: str, request: Request):
+    require_admin(request)
+    return _console_call(console_service.password_recovery_guide, vendor)
+
+
+class RecoveryStepBody(BaseModel):
+    device_id: int
+    step_id: str
+    confirm: bool = False
+
+
+@app.post("/api/console/password-recovery/step")
+def console_password_recovery_step(body: RecoveryStepBody, request: Request):
+    sess = require_admin(request)
+    return _console_call(console_service.password_recovery_step, body.device_id,
+                         body.step_id, body.confirm, sess["fernet_key"],
+                         sess["username"])
+
+
+@app.get("/api/console/sessions")
+def console_sessions(request: Request, limit: int = 50,
+                     device_id: int | None = None):
+    current_session(request)   # 只读可看会话记录
+    return console_service.list_sessions(limit, device_id)
+
+
+@app.get("/api/console/sessions/{session_id}")
+def console_session_detail(session_id: int, request: Request):
+    sess = current_session(request)   # 只读可看会话详情（transcript 已脱敏）
+    return _console_call(console_service.get_session, session_id,
+                         sess.get("fernet_key"))
+
+
+@app.websocket("/ws/console/{device_id}")
+async def console_terminal_ws(websocket: WebSocket, device_id: int):
+    """Web 终端：cookie 会话鉴权且仅管理员；只读拒绝并关闭、写审计。
+    协议：服务端发文本帧，客户端发文本帧，特殊键以原始控制字符发送。"""
+    await websocket.accept()
+    token = websocket.cookies.get("netops_session", "")
+    sess = SESSIONS.get(token)
+    if not sess or sess["expires"] < time.time():
+        await websocket.send_text("\r\n[拒绝] 未登录或会话已过期，请重新登录。\r\n")
+        await websocket.close(code=4401)
+        return
+    device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
+    device_name = device["name"] if device else f"#{device_id}"
+    if sess.get("role") != "admin":
+        db.audit(sess["username"], "Console终端拒绝",
+                 f"只读账号尝试打开 {device_name} 的 Console 终端，已拒绝")
+        await websocket.send_text(
+            "\r\n[拒绝] 只读账号无权使用 Console 终端，请使用管理员账号。\r\n")
+        await websocket.close(code=4403)
+        return
+    if not device:
+        await websocket.send_text("\r\n[错误] 设备不存在。\r\n")
+        await websocket.close(code=4404)
+        return
+    if not console_service.is_console_device(device):
+        db.audit(sess["username"], "Console终端拒绝",
+                 f"{device_name} 是 SSH 设备，不能打开 Console 终端")
+        await websocket.send_text(
+            "\r\n[拒绝] 该设备是 SSH 接入，Console 终端仅适用于串口设备。\r\n")
+        await websocket.close(code=4400)
+        return
+    await console_service.run_terminal_websocket(
+        websocket, device, sess["username"], sess.get("fernet_key"))
 
 
 # ------------------------------------------------------------------ 前端

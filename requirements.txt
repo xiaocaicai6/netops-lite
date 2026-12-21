@@ -5,3 +5,5 @@ cryptography>=42.0
 httpx>=0.27
 pypdf>=4.0
 python-multipart>=0.0.9
+pyserial>=3.5  # Console 串口；纯 Python 实现，Windows ARM64 可直接安装使用
+websockets>=12.0  # Web 终端（uvicorn WebSocket 支持）

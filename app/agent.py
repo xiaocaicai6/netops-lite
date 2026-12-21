@@ -58,9 +58,22 @@ def _device_or_error(device_id) -> dict | None:
 
 
 def tool_list_devices(ctx, args) -> str:
-    rows = db.query(
-        "SELECT id, name, vendor, model, ip, group_name, is_mock FROM devices ORDER BY group_name, name"
-    )
+    # 含连接方式/串口（Console 设备 ip 可能为空），绝不含任何密码字段
+    try:
+        rows = db.query(
+            "SELECT id, name, vendor, model, ip, group_name, is_mock,"
+            " connection_type, serial_port, baudrate FROM devices"
+            " ORDER BY group_name, name")
+    except Exception:  # noqa: BLE001 - 老库未迁移时降级
+        rows = db.query(
+            "SELECT id, name, vendor, model, ip, group_name, is_mock"
+            " FROM devices ORDER BY group_name, name")
+        for row in rows:
+            row.update({"connection_type": "ssh", "serial_port": "",
+                        "baudrate": 9600})
+    for row in rows:
+        row["connection_type"] = row.get("connection_type") or "ssh"
+        row["serial_port"] = row.get("serial_port") or ""
     return json.dumps(rows, ensure_ascii=False)
 
 
@@ -92,7 +105,13 @@ def tool_run_readonly_command(ctx, args) -> str:
         db.audit(ctx["username"], "命令拦截", f"设备 {device['name']} 命令 {command!r} 被拦截：{reason}")
         return f"命令被安全策略拦截：{reason}。本助手只能执行只读命令。"
     password = decrypt_text(ctx["fernet_key"], device.get("password_enc", ""))
-    transport = make_transport(device, password)
+    # Console 设备需 fernet_key 解密 enable 密码；旧签名自动降级
+    import inspect as _inspect
+    if "fernet_key" in _inspect.signature(make_transport).parameters:
+        transport = make_transport(device, password,
+                                   fernet_key=ctx.get("fernet_key"))
+    else:
+        transport = make_transport(device, password)
     try:
         output = transport.run_command(command)
     except Exception as e:  # noqa: BLE001
@@ -190,7 +209,7 @@ TOOLS_IMPL = {
 
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
-        "name": "list_devices", "description": "列出全部设备台账（id、名称、厂商、型号、IP、分组）",
+        "name": "list_devices", "description": "列出全部设备台账（id、名称、厂商、型号、IP、分组、连接方式 connection_type、串口 serial_port；Console 设备 IP 可能为空）",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "get_device_status", "description": "获取某台设备最近一次巡检的结构化状态与异常",

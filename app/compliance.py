@@ -212,7 +212,7 @@ def _fetch_config(device: dict, fernet_key, source: str) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
     password = decrypt_text(fernet_key, device.get("password_enc", "")) \
         if fernet_key else ""
-    transport = make_transport(device, password)
+    transport = make_transport(device, password, fernet_key=fernet_key)
     try:
         return transport.run_command(vendor_commands(device["vendor"])["config"])
     except Exception as e:  # noqa: BLE001

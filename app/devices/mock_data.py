@@ -5,6 +5,10 @@
 - 接入交换机-华三：GE1/0/12 入方向错包 15234（严重）
 - 汇聚交换机-锐捷：基本正常，日志有一条链路 down 记录
 拓扑：核心-华为 — 汇聚-锐捷 — 接入-华三，另核心与接入有一条直连备份链路。
+
+另有 Console 演示设备 MOCK_CONSOLE_DEVICE（华为串口接入），单独定义、
+不加入 MOCK_DEVICES，避免影响既有演示设备计数/拓扑；只进 MOCK_BY_KEY，
+由上层按需播种为 connection_type='console'、is_mock=1 的设备。
 """
 
 MOCK_DEVICES = [
@@ -318,6 +322,128 @@ return""",
     },
 ]
 
+# Console 演示设备：华为交换机经串口接入（开局/排障场景）。
+# boot_log 含一处风扇告警，供开机日志捕获与规则分析演示；
+# banner 为 Console 登录横幅，MockConsoleStream 登录时原样输出。
+MOCK_CONSOLE_DEVICE = {
+    "mock_key": "mock_console_huawei",
+    "name": "Console演示交换机-华为",
+    "vendor": "huawei",
+    "model": "S5735-L24T4S-A",
+    "ip": "10.0.0.4",
+    "group_name": "演示环境",
+    "connection_type": "console",
+    "serial_port": "COM3（演示）",
+    "baudrate": 9600,
+    "data_bits": 8,
+    "parity": "N",
+    "stop_bits": 1,
+    "username": "admin",
+    "banner": """Huawei Versatile Routing Platform Software
+VRP (R) software, Version 5.170 (S5735 V200R021C00SPC600)
+Copyright (C) 2000-2025 HUAWEI TECH CO., LTD
+Info: The max number of VTY users is 21, and the number
+      of current VTY users on line is 0.""",
+    "boot_log": """BIOS LOADING ...
+Uncompressing VRP software ... done
+Starting VRP software ...
+Info: Checking file system ... ok
+Warning: Fan 2 is absent or failed, please check the fan module.
+Info: Loading configuration file ... done
+Info: Interface GigabitEthernet0/0/1 is up
+Huawei Versatile Routing Platform Software
+VRP (R) software, Version 5.170 (S5735 V200R021C00SPC600)
+Copyright (C) 2000-2025 HUAWEI TECH CO., LTD
+Press ENTER to get started.
+Username:""",
+    "outputs": {
+        "version": """Huawei Versatile Routing Platform Software
+VRP (R) software, Version 5.170 (S5735 V200R021C00SPC600)
+Copyright (C) 2000-2025 HUAWEI TECH CO., LTD
+HUAWEI S5735-L24T4S-A Routing Switch uptime is 3 days, 2 hours, 14 minutes""",
+        "cpu": """CPU Usage: 23% Max: 41%
+CPU utilization for five seconds: 23%; one minute: 21%; five minutes: 19%""",
+        "memory": """Memory Using Percentage Is: 38%
+Total Memory Used Is: 407896064 bytes
+Total Memory Free Is: 665719808 bytes""",
+        "interfaces": """Interface                   PHY   Protocol  InUti OutUti   inErrors  outErrors
+GE0/0/1                     up    up        18%   15%            0          0
+GE0/0/2                     up    up         4%    3%            0          0
+GE0/0/24                    down  down       0%    0%            0          0
+Vlanif1                     up    up         -     -             0          0""",
+        "routes": """Route Flags: R - relay, D - download to fib
+Total routes: 6
+Destination/Mask    Proto   Pre  Cost  Flags NextHop         Interface
+0.0.0.0/0           Static  60   0     RD    10.0.0.254      Vlanif1
+10.0.0.0/24         Direct  0    0     D     10.0.0.4        Vlanif1""",
+        "log": """Dec 20 2026 09:12:03 CONSOLE-HW %%01FAN/4/FAN_ABSENT(l)[10201]: Fan 2 is absent or failed.
+Dec 20 2026 09:13:41 CONSOLE-HW %%01SHELL/5/LOGIN(l)[10210]: User admin logged in from console.
+Dec 20 2026 10:02:17 CONSOLE-HW %%01IFNET/4/LINK_STATE(l)[10218]: Interface GigabitEthernet0/0/1 has turned into UP state.""",
+        "lldp": """Local Interface: GE0/0/1
+Neighbor Device: 核心交换机-华为
+Neighbor Interface: GE0/0/5""",
+        "environment": """Temperature: 39
+Power 1 status: Normal
+Fan 1 status: Normal
+Fan 2 status: Absent""",
+        "optical": """Interface    RxPower(dBm)  TxPower(dBm)  Temperature(C)
+GE0/0/1      -9.85         -6.10         36""",
+        "dhcp": """DHCP server statistics:
+  Discover packets received: 128
+  Offer packets sent: 128
+  Address pool usage: 12%""",
+        "stp": """MSTID 0  Root bridge: 32768.4c1f-cc12-3401
+Topology changes: 1, last change 3 days ago
+GE0/0/1  FORWARDING""",
+        "arp": """IP ADDRESS      MAC ADDRESS     EXPIRE(M) TYPE        INTERFACE
+10.0.0.1        001a-2b3c-4d01  19        D-0         GE0/0/1
+10.0.0.254      001a-2b3c-4dfe  20        D-0         GE0/0/1
+Total: 2""",
+        "mac": """MAC Address    VLAN    Port
+001a-2b3c-4d01 1       GE0/0/1
+Total items: 1""",
+    },
+    "configs": [
+        """!Software Version V200R021C00SPC600
+sysname CONSOLE-HW
+#
+vlan batch 1
+#
+interface Vlanif1
+ ip address 10.0.0.4 255.255.255.0
+#
+interface GigabitEthernet0/0/1
+ description TO-CORE
+#
+ip route-static 0.0.0.0 0.0.0.0 10.0.0.254
+#
+user-interface con 0
+ authentication-mode aaa
+#
+return""",
+        """!Software Version V200R021C00SPC600
+sysname CONSOLE-HW
+#
+vlan batch 1 10
+#
+interface Vlanif1
+ ip address 10.0.0.4 255.255.255.0
+#
+interface GigabitEthernet0/0/1
+ description TO-CORE
+ port link-type trunk
+#
+ip route-static 0.0.0.0 0.0.0.0 10.0.0.254
+#
+stelnet server enable
+#
+user-interface con 0
+ authentication-mode aaa
+#
+return""",
+    ],
+}
+
 # 流量画像：MockTransport 按“基数 + 速率 × 运行秒数”动态生成计数器，
 # 两次采样差值即真实速率，演示流量监控走与真设备相同的差值计算路径。
 TRAFFIC_PROFILES = {
@@ -334,6 +460,10 @@ TRAFFIC_PROFILES = {
         "Ten-GigabitEthernet1/0/25": (88_000_000_000, 95_000_000_000, 72_500_000, 76_250_000, 5, 0),
         "Ten-GigabitEthernet1/0/26": (52_000_000_000, 47_000_000_000, 50_000_000, 55_000_000, 0, 0),
     },
+    "mock_console_huawei": {
+        "GE0/0/1": (1_200_000_000, 980_000_000, 2_250_000, 1_875_000, 0, 0),
+        "GE0/0/2": (310_000_000, 260_000_000, 500_000, 437_500, 0, 0),
+    },
     "mock_h3c_acc": {
         "GE1/0/1": (620_000_000, 480_000_000, 625_000, 500_000, 0, 0),
         "GE1/0/12": (7_800_000_000, 7_200_000_000, 8_875_000, 8_250_000, 15234, 128),
@@ -344,3 +474,5 @@ TRAFFIC_PROFILES = {
 }
 
 MOCK_BY_KEY = {d["mock_key"]: d for d in MOCK_DEVICES}
+# Console 演示设备只进索引、不进 MOCK_DEVICES（见文件头说明）
+MOCK_BY_KEY[MOCK_CONSOLE_DEVICE["mock_key"]] = MOCK_CONSOLE_DEVICE

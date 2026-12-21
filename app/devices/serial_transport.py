@@ -1,0 +1,810 @@
+"""Console 串口传输层：pyserial 真实串口 + Mock 模拟串口，同一 Transport 接口。
+
+- list_serial_ports() / serial_ports_status()：枚举串口，无 pyserial/无串口不崩溃。
+- 串口独占锁注册表：同一物理端口同时只允许一个会话（巡检/终端/捕获互斥），
+  冲突抛 TransportError 中文说明。锁在进程内有效（单机单进程部署）。
+- SerialTransport：真实串口，参数可配（端口/波特率/数据位/校验/停止位），
+  登录后 run_command/send_config；空闲超时自动断开，下次操作自动重连。
+- MockSerialTransport：演示设备，走与真机相同的 ConsoleSession 状态机，
+  模拟横幅/登录/分页/巡检回显/配置有状态下发与回滚/开机日志。
+- make_raw_console()：原始会话（终端直通/开机日志捕获/密码恢复引导用）。
+
+pyserial 延迟导入：未安装时 SSH/Mock 功能不受影响，只有打开真实串口才报错。
+"""
+import threading
+import time
+import uuid
+
+from .console_protocol import (ByteStream, ConsoleError, ConsoleSession,
+                               identify_vendor_model)
+from .mock_data import MOCK_BY_KEY
+from .transport import MockTransport, Transport, TransportError
+
+DEFAULT_IDLE_TIMEOUT = 300.0  # 秒；0/None 表示不自动断开
+
+
+# ---------------------------------------------------------------------------
+# 串口枚举
+# ---------------------------------------------------------------------------
+def list_serial_ports() -> list[dict]:
+    """枚举本机串口：[{device, description, hwid, manufacturer}]。
+
+    无 pyserial 或无串口时返回 []，不抛异常；需要区分原因时用
+    serial_ports_status() 拿 hint。
+    """
+    try:
+        from serial.tools import list_ports
+    except Exception:  # noqa: BLE001 - 未装 pyserial 等情况一律降级为空列表
+        return []
+    ports = []
+    try:
+        for info in list_ports.comports():
+            ports.append({
+                "device": info.device or "",
+                "description": info.description or "",
+                "hwid": info.hwid or "",
+                "manufacturer": getattr(info, "manufacturer", "") or "",
+            })
+    except Exception:  # noqa: BLE001 - 驱动异常不应让设备列表页崩溃
+        return []
+    return ports
+
+
+def serial_ports_status() -> dict:
+    """串口可用性状态：{available, ports, hint}，hint 为中文处理建议。"""
+    try:
+        import serial  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return {"available": False, "ports": [],
+                "hint": "未安装 pyserial，无法使用真实串口 Console。"
+                        "请执行 pip install pyserial（纯 Python，Windows ARM64 可用）后重启。"}
+    ports = list_serial_ports()
+    if not ports:
+        return {"available": True, "ports": [],
+                "hint": "未检测到串口：请确认 USB 转串口线已插入且驱动已安装，"
+                        "或在设备管理器中查看 COM 口是否出现。"}
+    return {"available": True, "ports": ports, "hint": ""}
+
+
+# ---------------------------------------------------------------------------
+# 串口独占锁注册表
+# ---------------------------------------------------------------------------
+_port_locks: dict[str, str] = {}
+_port_locks_guard = threading.Lock()
+
+
+def _normalize_port_key(port: str) -> str:
+    key = str(port or "").strip()
+    # Windows COM 口大小写不敏感；Linux /dev/ttyUSB0 路径大小写敏感，原样保留
+    if key.upper().startswith("COM") and key[3:].strip().isdigit():
+        return key.upper()
+    return key
+
+
+def acquire_serial_port(port: str, owner: str | None = None) -> str:
+    """占用串口，返回 owner 令牌；已被占用抛 TransportError（中文）。"""
+    key = _normalize_port_key(port)
+    if not key:
+        raise TransportError("未指定串口（serial_port 为空），无法打开 Console。")
+    token = owner or uuid.uuid4().hex
+    with _port_locks_guard:
+        if key in _port_locks:
+            raise TransportError(
+                f"串口 {port} 已被占用：可能有终端/巡检/日志捕获会话正在使用，"
+                "请先关闭该会话再重试（同一串口同时只允许一个会话）。")
+        _port_locks[key] = token
+    return token
+
+
+def release_serial_port(port: str, owner: str | None = None) -> None:
+    """释放串口占用；owner 不匹配时不释放他人的锁。可重复调用。"""
+    key = _normalize_port_key(port)
+    with _port_locks_guard:
+        if key in _port_locks and (owner is None or _port_locks[key] == owner):
+            del _port_locks[key]
+
+
+def serial_port_in_use(port: str) -> bool:
+    with _port_locks_guard:
+        return _normalize_port_key(port) in _port_locks
+
+
+# ---------------------------------------------------------------------------
+# pyserial 字节流适配
+# ---------------------------------------------------------------------------
+class SerialStream(ByteStream):
+    """把 pyserial Serial 对象适配为 console_protocol.ByteStream。"""
+
+    def __init__(self, serial_obj):
+        self._ser = serial_obj
+
+    def read_chunk(self, timeout: float) -> bytes:
+        try:
+            self._ser.timeout = max(0.0, float(timeout))
+            first = self._ser.read(1)
+            if not first:
+                return b""
+            waiting = 0
+            try:
+                waiting = int(self._ser.in_waiting or 0)
+            except Exception:  # noqa: BLE001
+                waiting = 0
+            rest = self._ser.read(waiting) if waiting > 0 else b""
+            return first + (rest or b"")
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(f"串口读取失败（线缆可能已拔出）：{e}") from e
+
+    def write(self, data: bytes) -> None:
+        try:
+            self._ser.write(data)
+            self._ser.flush()
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(f"串口写入失败（线缆可能已拔出）：{e}") from e
+
+    def close(self) -> None:
+        try:
+            self._ser.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _serial_params(device: dict) -> dict:
+    """校验并归一化串口参数（端口/波特率/数据位/校验/停止位）。"""
+    port = str(device.get("serial_port") or device.get("port") or "").strip()
+    if not port:
+        raise TransportError("该 Console 设备未配置串口（serial_port），"
+                             "请先在设备设置中选择 COM 口。")
+    try:
+        baudrate = int(device.get("baudrate") or 9600)
+    except (TypeError, ValueError):
+        raise TransportError(f"波特率不合法：{device.get('baudrate')!r}") from None
+    if baudrate <= 0:
+        raise TransportError(f"波特率不合法：{baudrate}")
+    try:
+        data_bits = int(device.get("data_bits") or 8)
+    except (TypeError, ValueError):
+        raise TransportError(f"数据位不合法：{device.get('data_bits')!r}") from None
+    if data_bits not in (5, 6, 7, 8):
+        raise TransportError(f"数据位必须是 5/6/7/8，当前为 {data_bits}。")
+    parity = str(device.get("parity") or "N").strip().upper()
+    if parity not in ("N", "E", "O", "M", "S"):
+        raise TransportError(f"校验位必须是 N/E/O/M/S 之一，当前为 {parity!r}。")
+    try:
+        stop_bits = float(device.get("stop_bits") or 1)
+    except (TypeError, ValueError):
+        raise TransportError(f"停止位不合法：{device.get('stop_bits')!r}") from None
+    if stop_bits not in (1.0, 1.5, 2.0):
+        raise TransportError(f"停止位必须是 1/1.5/2，当前为 {stop_bits:g}。")
+    return {"port": port, "baudrate": baudrate, "data_bits": data_bits,
+            "parity": parity, "stop_bits": stop_bits}
+
+
+def _open_serial_stream(device: dict, serial_factory=None) -> SerialStream:
+    """打开真实串口。serial_factory 供测试注入，签名同 serial.Serial 关键字参数。"""
+    params = _serial_params(device)
+    if serial_factory is not None:
+        try:
+            ser = serial_factory(**params)
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(
+                f"打开串口 {params['port']} 失败：{e}") from e
+        return SerialStream(ser)
+    try:
+        import serial
+    except Exception as e:  # noqa: BLE001
+        raise TransportError(
+            "未安装 pyserial，无法打开真实串口 Console。"
+            "请执行 pip install pyserial（纯 Python，Windows ARM64 可用）后重启。"
+        ) from e
+    bytesize_map = {5: serial.FIVEBITS, 6: serial.SIXBITS,
+                    7: serial.SEVENBITS, 8: serial.EIGHTBITS}
+    parity_map = {"N": serial.PARITY_NONE, "E": serial.PARITY_EVEN,
+                  "O": serial.PARITY_ODD, "M": serial.PARITY_MARK,
+                  "S": serial.PARITY_SPACE}
+    stopbits_map = {1.0: serial.STOPBITS_ONE, 1.5: serial.STOPBITS_ONE_POINT_FIVE,
+                    2.0: serial.STOPBITS_TWO}
+    try:
+        ser = serial.Serial(
+            port=params["port"], baudrate=params["baudrate"],
+            bytesize=bytesize_map[params["data_bits"]],
+            parity=parity_map[params["parity"]],
+            stopbits=stopbits_map[params["stop_bits"]],
+            timeout=0.2, write_timeout=5)
+    except Exception as e:  # noqa: BLE001 - pyserial 抛 SerialException 等
+        message = str(e)
+        hint = ""
+        low = message.lower()
+        if "permission" in low or "access is denied" in low or "拒绝访问" in message:
+            hint = "（该串口可能正被其他程序占用，或当前用户无访问权限）"
+        elif "no such" in low or "not found" in low or "cannot find" in low \
+                or "找不到" in message:
+            hint = "（串口不存在：请确认 USB 转串口线已插入、驱动正常，COM 号无误）"
+        raise TransportError(
+            f"打开串口 {params['port']}（{params['baudrate']} "
+            f"{params['data_bits']}{params['parity']}{params['stop_bits']:g}）"
+            f"失败：{message}{hint}") from e
+    return SerialStream(ser)
+
+
+# ---------------------------------------------------------------------------
+# Console Transport 基类（真实/Mock 共用会话管理）
+# ---------------------------------------------------------------------------
+class _ConsoleTransportBase(Transport):
+    def __init__(self, device: dict, password: str = "",
+                 enable_password: str = "", new_password: str | None = None,
+                 idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+                 command_timeout: float = 60.0, login_timeout: float = 30.0):
+        self.device = device
+        self.password = password or ""
+        self.enable_password = enable_password or ""
+        self.new_password = new_password
+        self.idle_timeout = idle_timeout
+        self.command_timeout = float(command_timeout)
+        self.login_timeout = float(login_timeout)
+        self.session: ConsoleSession | None = None
+        self.last_activity: float | None = None
+        self._lock_owner: str | None = None
+
+    # 子类实现
+    def _port_key(self) -> str:
+        raise NotImplementedError
+
+    def _port_label(self) -> str:
+        return self._port_key()
+
+    def _open_stream(self) -> ByteStream:
+        raise NotImplementedError
+
+    def _default_username(self) -> str:
+        return str(self.device.get("username") or "")
+
+    def _default_password(self) -> str:
+        return self.password
+
+    @property
+    def banner(self) -> str:
+        return self.session.banner if self.session else ""
+
+    @property
+    def prompt(self) -> str:
+        return self.session.prompt if self.session else ""
+
+    @property
+    def detected_vendor(self) -> str:
+        return self.session.detected_vendor if self.session else ""
+
+    @property
+    def detected_model(self) -> str:
+        return self.session.detected_model if self.session else ""
+
+    def _idle_expired(self) -> bool:
+        return bool(self.session and self.idle_timeout
+                    and self.last_activity is not None
+                    and time.time() - self.last_activity > self.idle_timeout)
+
+    def check_idle(self) -> bool:
+        """空闲超时则自动断开并释放串口；返回是否已断开（可由调度器周期调用）。"""
+        if self._idle_expired():
+            self.close()
+            return True
+        return False
+
+    def _connect(self) -> ConsoleSession:
+        if self.session is not None:
+            if not self._idle_expired():
+                return self.session
+            self.close()  # 空闲超时自动断开，下方重新建立会话
+        owner = acquire_serial_port(self._port_key())
+        stream = None
+        try:
+            stream = self._open_stream()
+            session = ConsoleSession(
+                stream, vendor=self.device.get("vendor") or "huawei",
+                username=self._default_username(),
+                password=self._default_password(),
+                enable_password=self.enable_password,
+                new_password=self.new_password,
+                timeout=self.command_timeout,
+                login_timeout=self.login_timeout)
+            session.login()
+        except TransportError:
+            if stream is not None:
+                stream.close()
+            release_serial_port(self._port_key(), owner)
+            raise
+        except ConsoleError as e:
+            if stream is not None:
+                stream.close()
+            release_serial_port(self._port_key(), owner)
+            raise TransportError(str(e)) from e
+        self._lock_owner = owner
+        self.session = session
+        self.last_activity = time.time()
+        return session
+
+    def run_command(self, command: str) -> str:
+        session = self._connect()
+        try:
+            return session.run_command(command)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
+    def send_config(self, lines: list[str]) -> str:
+        session = self._connect()
+        try:
+            return session.send_config(lines)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
+    def close(self) -> None:
+        """可重复调用；释放串口独占锁。"""
+        if self.session is not None:
+            self.session.close()
+            self.session = None
+        if self._lock_owner is not None:
+            release_serial_port(self._port_key(), self._lock_owner)
+            self._lock_owner = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class SerialTransport(_ConsoleTransportBase):
+    """真实串口 Console 传输（pyserial，延迟导入、懒连接）。"""
+
+    def __init__(self, device: dict, password: str = "",
+                 enable_password: str = "", new_password: str | None = None,
+                 idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+                 command_timeout: float = 60.0, login_timeout: float = 30.0,
+                 serial_factory=None):
+        super().__init__(device, password, enable_password, new_password,
+                         idle_timeout, command_timeout, login_timeout)
+        self.serial_factory = serial_factory
+
+    def _port_key(self) -> str:
+        return str(self.device.get("serial_port")
+                   or self.device.get("port") or "").strip()
+
+    def _open_stream(self) -> ByteStream:
+        return _open_serial_stream(self.device, self.serial_factory)
+
+
+# ---------------------------------------------------------------------------
+# Mock Console：模拟华为设备串口（与真机走同一 ConsoleSession 状态机）
+# ---------------------------------------------------------------------------
+class MockConsoleStream(ByteStream):
+    """模拟设备侧串口：横幅/用户名/密码/提示符/分页/确认/开机日志。
+
+    命令回显复用 MockTransport 的演示数据与有状态配置（下发/回滚真实改变
+    当前配置，状态与 SSH 演示共用同一份 _mock_state）。
+    演示口令：任意非空密码均可登录（用户名任意非空），空密码登录失败。
+    """
+
+    _PAGE_LINES = 12
+
+    def __init__(self, device: dict):
+        self.device = device
+        self.data = MOCK_BY_KEY[device["mock_key"]]
+        self.backend = MockTransport(device)
+        self.hostname = "CONSOLE-HW"
+        self._out = bytearray()
+        self._inbuf = b""
+        self._stage = "username"  # username/password/enable_password/logged_in
+        self._view = "user"       # user/system
+        self._subview = ""
+        self._privileged = False
+        self._paging_disabled = False
+        self._waiting_more: str | None = None
+        self._waiting_confirm: str | None = None  # save/reboot
+        self._pending_config: list[str] = []
+        self._closed = False
+        self._last_was_cr = False
+        banner = self.data.get("banner") or "Huawei Versatile Routing Platform Software"
+        self._enqueue(banner + "\r\nUsername:")
+
+    # -- ByteStream 接口 -----------------------------------------------------
+    def read_chunk(self, timeout: float) -> bytes:
+        if self._out:
+            chunk = bytes(self._out[:4096])
+            del self._out[:4096]
+            return chunk
+        if timeout and timeout > 0:
+            time.sleep(min(float(timeout), 0.02))
+        return b""
+
+    def write(self, data: bytes) -> None:
+        if self._closed:
+            raise TransportError("演示串口会话已关闭")
+        if self._waiting_more is not None:
+            if b" " in data or b"\r" in data or b"\n" in data:
+                rest, self._waiting_more = self._waiting_more, None
+                self._enqueue("\r\n" + rest + "\r\n" + self._prompt())
+            return
+        if self._waiting_confirm is not None:
+            answer = data.decode("utf-8", "replace").strip().lower()
+            kind, self._waiting_confirm = self._waiting_confirm, None
+            self._handle_confirm(kind, answer.startswith("y"))
+            return
+        for byte in data:
+            if byte == 0x0A and self._last_was_cr:
+                self._last_was_cr = False
+                continue  # \r\n 只算一次回车
+            self._last_was_cr = byte == 0x0D
+            if byte == 0x03:  # Ctrl-C：中断当前输入，回到提示符/登录提示
+                self._inbuf = b""
+                self._enqueue("^C\r\n" + self._current_prompt())
+            elif byte in (0x0D, 0x0A):
+                line = self._inbuf.decode("utf-8", "replace").strip()
+                self._inbuf = b""
+                if self._stage != "password":
+                    self._enqueue("\r\n")
+                self._handle_line(line)
+            elif byte in (0x7F, 0x08):  # 退格
+                if self._inbuf:
+                    self._inbuf = self._inbuf[:-1]
+                    if self._stage != "password":
+                        self._enqueue("\b \b")
+            else:
+                self._inbuf += bytes([byte])
+                if self._stage != "password":
+                    self._enqueue(bytes([byte]))  # 终端回显（密码不回显）
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._flush_pending_config()
+
+    # -- 捕获开机日志 ---------------------------------------------------------
+    def start_capture(self) -> None:
+        """模拟设备重启：输出开机日志（含风扇告警）并回到登录提示。"""
+        self._flush_pending_config()
+        self._stage = "username"
+        self._view = "user"
+        self._subview = ""
+        self._privileged = False
+        self._paging_disabled = False
+        self._waiting_more = None
+        self._waiting_confirm = None
+        boot_log = self.data.get("boot_log") or ""
+        self._enqueue("\r\n" + boot_log.replace("\n", "\r\n"))
+
+    # -- 内部 -----------------------------------------------------------------
+    def _enqueue(self, data) -> None:
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._out += data
+
+    def _prompt(self) -> str:
+        if self._view == "system":
+            if self._subview:
+                return f"[{self.hostname}-{self._subview}]"
+            return f"[{self.hostname}]"
+        return f"<{self.hostname}>"
+
+    def _current_prompt(self) -> str:
+        if self._stage == "username":
+            return "Username:"
+        if self._stage in ("password", "enable_password"):
+            return "Password:"
+        return self._prompt()
+
+    def _flush_pending_config(self) -> None:
+        if self._pending_config:
+            lines, self._pending_config = self._pending_config, []
+            self.backend.send_config(lines)
+
+    def _handle_confirm(self, kind: str, yes: bool) -> None:
+        if kind == "save":
+            self._enqueue("\r\nInfo: Save succeeded." if yes
+                          else "\r\nInfo: Save cancelled.")
+            self._enqueue("\r\n" + self._prompt())
+        elif kind == "reboot":
+            if yes:
+                self.start_capture()
+            else:
+                self._enqueue("\r\nInfo: Reboot cancelled.\r\n" + self._prompt())
+
+    def _output_with_paging(self, text: str) -> None:
+        lines = text.splitlines()
+        if not self._paging_disabled and len(lines) > self._PAGE_LINES:
+            head = "\r\n".join(lines[:self._PAGE_LINES])
+            self._waiting_more = "\r\n".join(lines[self._PAGE_LINES:])
+            self._enqueue(head + "\r\n---- More ----")
+        else:
+            self._enqueue(text.replace("\n", "\r\n") + "\r\n" + self._prompt())
+
+    def _handle_line(self, line: str) -> None:
+        if self._stage == "username":
+            if not line:
+                self._enqueue("Username:")
+            else:
+                self._stage = "password"
+                self._enqueue("Password:")
+            return
+        if self._stage == "password":
+            if not line:
+                self._stage = "username"
+                self._enqueue("\r\nError: Failed to login. "
+                              "Please check the username and password.\r\nUsername:")
+            else:
+                self._stage = "logged_in"
+                self._enqueue(f"\r\nWelcome to {self.hostname} (演示 Console，"
+                              f"任意非空密码可登录)\r\n" + self._prompt())
+            return
+        if self._stage == "enable_password":
+            self._stage = "logged_in"
+            if line:
+                self._privileged = True
+                self._enqueue("\r\n" + self._prompt())
+            else:
+                self._enqueue("\r\nError: Failed to login.\r\n" + self._prompt())
+            return
+
+        low = line.lower()
+        if not line:
+            self._enqueue(self._prompt())
+        elif low.startswith("screen-length 0") or low == "screen-length disable" \
+                or low == "terminal length 0":
+            self._paging_disabled = True
+            self._enqueue(self._prompt())
+        elif low in ("system-view", "sys", "configure terminal", "conf t"):
+            self._view = "system"
+            self._subview = ""
+            self._enqueue(self._prompt())
+        elif low in ("return", "end"):
+            self._flush_pending_config()
+            self._view = "user"
+            self._subview = ""
+            self._enqueue(self._prompt())
+        elif low in ("quit", "exit"):
+            if self._subview:
+                self._subview = ""
+            elif self._view == "system":
+                self._flush_pending_config()
+                self._view = "user"
+            self._enqueue(self._prompt())
+        elif low in ("super", "enable") or low.startswith("super "):
+            if self._privileged:
+                self._enqueue(self._prompt())
+            else:
+                self._stage = "enable_password"
+                self._enqueue("Password:")
+        elif low in ("save", "write", "write memory", "save force"):
+            self._waiting_confirm = "save"
+            self._enqueue("Warning: All the configuration will be saved. "
+                          "Continue? [Y/N]:")
+        elif low == "reboot":
+            self._waiting_confirm = "reboot"
+            self._enqueue("Warning: System will reboot. Continue? [Y/N]:")
+        elif self._view == "system":
+            # 配置行：缓冲到退出配置时一次性合并进演示配置（支持回滚全文替换）
+            self._pending_config.append(line)
+            if low.startswith("sysname "):
+                self.hostname = line.split(None, 1)[1].strip() or self.hostname
+                self._subview = ""
+            elif low.startswith("interface "):
+                self._subview = line.split(None, 1)[1].strip()
+            elif low.startswith(("vlan ", "aaa", "user-interface", "local-user")):
+                self._subview = line.split()[0]
+            self._enqueue(self._prompt())
+        else:
+            output = self.backend.run_command(line)
+            self._output_with_paging(output)
+
+
+class MockSerialTransport(_ConsoleTransportBase):
+    """演示 Console 传输：模拟串口 + 与真机相同的登录状态机。"""
+
+    def _port_key(self) -> str:
+        # 演示端口与真实 COM 口隔离命名，避免与真机串口锁互相误伤
+        return f"mock:{self.device.get('mock_key') or 'console'}"
+
+    def _port_label(self) -> str:
+        return str(self.device.get("serial_port") or "COM3（演示）")
+
+    def _open_stream(self) -> ByteStream:
+        return MockConsoleStream(self.device)
+
+    def _default_username(self) -> str:
+        return str(self.device.get("username") or "admin")
+
+    def _default_password(self) -> str:
+        return self.password or "Admin@123"
+
+
+# ---------------------------------------------------------------------------
+# 原始 Console 会话（终端直通 / 开机日志捕获 / 密码恢复）
+# ---------------------------------------------------------------------------
+class RawConsoleSession:
+    """原始字节会话：供 Web 终端、开机日志捕获、密码恢复引导使用。
+
+    - read_available(timeout)->bytes / write(data)：终端直通；
+    - login() / run_command() / send_config()：结构化操作（与 Transport 相同）；
+    - start_capture() / get_capture() / stop_capture()：捕获输出文本
+      （Mock 设备 start_capture 会模拟重启并输出开机日志）；
+    - banner / detected_vendor / detected_model / prompt 属性；
+    - 空闲超时自动断开：超时后再操作抛 TransportError；
+    - close() 可重复调用，释放串口独占锁。
+    """
+
+    def __init__(self, stream: ByteStream, session: ConsoleSession,
+                 port_key: str, lock_owner: str,
+                 idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT):
+        self.stream = stream
+        self.session = session
+        self.idle_timeout = idle_timeout
+        self.last_activity = time.time()
+        self._port_key = port_key
+        self._lock_owner = lock_owner
+        self._closed = False
+        self._seen_text = ""
+        self._capturing = False
+        self._capture_buf = ""
+
+    @property
+    def banner(self) -> str:
+        return self.session.banner or self._seen_text.strip()
+
+    @property
+    def prompt(self) -> str:
+        return self.session.prompt
+
+    @property
+    def detected_vendor(self) -> str:
+        if self.session.detected_vendor:
+            return self.session.detected_vendor
+        return identify_vendor_model(self._seen_text)["vendor"]
+
+    @property
+    def detected_model(self) -> str:
+        if self.session.detected_model:
+            return self.session.detected_model
+        return identify_vendor_model(self._seen_text)["model"]
+
+    @property
+    def logged_in(self) -> bool:
+        return self.session.logged_in
+
+    def _check_idle(self) -> None:
+        if self._closed:
+            raise TransportError("Console 会话已关闭")
+        if self.idle_timeout and \
+                time.time() - self.last_activity > self.idle_timeout:
+            self.close()
+            raise TransportError(
+                f"Console 会话空闲超过 {self.idle_timeout:g} 秒，已自动断开并释放串口。")
+
+    def read_available(self, timeout: float = 0.1) -> bytes:
+        self._check_idle()
+        data = self.session.read_available(timeout)
+        if data:
+            self.last_activity = time.time()
+            text = data.decode("utf-8", "replace")
+            self._seen_text = (self._seen_text + text)[-8000:]
+            if self._capturing:
+                self._capture_buf += text
+        return data
+
+    def write(self, data) -> None:
+        self._check_idle()
+        self.session.write(data)
+        self.last_activity = time.time()
+
+    def login(self) -> str:
+        self._check_idle()
+        try:
+            prompt = self.session.login()
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        self.last_activity = time.time()
+        return prompt
+
+    def run_command(self, command: str) -> str:
+        self._check_idle()
+        try:
+            return self.session.run_command(command)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
+    def send_config(self, lines: list[str]) -> str:
+        self._check_idle()
+        try:
+            return self.session.send_config(lines)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
+    def start_capture(self) -> None:
+        """开始捕获输出；Mock 设备同时模拟重启输出开机日志。"""
+        self._check_idle()
+        self._capturing = True
+        self._capture_buf = ""
+        hook = getattr(self.stream, "start_capture", None)
+        if callable(hook):
+            hook()
+            # 模拟重启后登录状态失效，结构化操作需重新登录
+            self.session.logged_in = False
+            self.session.prompt = ""
+            self.session.mode = ""
+
+    def get_capture(self) -> str:
+        return self._capture_buf
+
+    def stop_capture(self) -> str:
+        self._capturing = False
+        return self._capture_buf
+
+    def close(self) -> None:
+        """可重复调用。"""
+        if self._closed:
+            return
+        self._closed = True
+        self.session.close()
+        release_serial_port(self._port_key, self._lock_owner)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def make_raw_console(device: dict, password: str = "",
+                     enable_password: str = "", auto_login: bool = False,
+                     new_password: str | None = None,
+                     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+                     command_timeout: float = 60.0,
+                     login_timeout: float = 30.0,
+                     serial_factory=None) -> RawConsoleSession:
+    """打开原始 Console 会话（立即占用串口独占锁）。
+
+    device 为演示设备（is_mock 或 mock_key=mock_console_huawei）时返回
+    Mock 原始会话；否则打开真实串口。auto_login=True 时立即走登录状态机，
+    失败则释放串口并抛 TransportError。调用方用完必须 close()。
+    """
+    is_mock = bool(device.get("is_mock")) or \
+        device.get("mock_key") == "mock_console_huawei"
+    if is_mock:
+        port_key = f"mock:{device.get('mock_key') or 'mock_console_huawei'}"
+        username = str(device.get("username") or "admin")
+        effective_password = password or "Admin@123"
+    else:
+        port_key = _normalize_port_key(
+            str(device.get("serial_port") or device.get("port") or ""))
+        username = str(device.get("username") or "")
+        effective_password = password or ""
+    owner = acquire_serial_port(port_key)
+    stream = None
+    try:
+        if is_mock:
+            stream = MockConsoleStream(device)
+        else:
+            stream = _open_serial_stream(device, serial_factory)
+        session = ConsoleSession(
+            stream, vendor=device.get("vendor") or "huawei",
+            username=username, password=effective_password,
+            enable_password=enable_password or "", new_password=new_password,
+            timeout=command_timeout, login_timeout=login_timeout)
+        raw = RawConsoleSession(stream, session, port_key, owner,
+                                idle_timeout=idle_timeout)
+        if auto_login:
+            raw.login()
+        return raw
+    except BaseException:
+        if stream is not None:
+            stream.close()
+        release_serial_port(port_key, owner)
+        raise

@@ -95,6 +95,18 @@
            padding: 10px 20px; border-radius: 8px; display: none; z-index: 200; font-size: 14px; max-width: 84vw; white-space: pre-wrap; }
   body.readonly .write-only { display: none !important; }
   body:not(.is-admin) .admin-only { display: none !important; }
+  .tag-console { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; }
+  .tag-ssh { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; }
+  #console-term { background: #0c0c0c; color: #d6deeb; border-radius: 8px; padding: 12px 14px; height: 420px;
+    overflow-y: auto; font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 13.5px;
+    line-height: 1.55; white-space: pre-wrap; word-break: break-all; outline: none; cursor: text; }
+  #console-term:focus { box-shadow: 0 0 0 2px #1668dc inset; }
+  #console-term .term-cursor { display: inline-block; width: 8px; height: 15px; background: #d6deeb;
+    vertical-align: text-bottom; animation: term-blink 1.1s steps(1) infinite; }
+  @keyframes term-blink { 50% { opacity: 0; } }
+  .console-step { border: 1px solid #f0f0f0; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+  .console-step .step-warning { color: #cf1322; background: #fff1f0; border: 1px solid #ffa39e;
+    border-radius: 6px; padding: 8px 10px; margin: 8px 0; font-size: 13.5px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -120,6 +132,7 @@
       <div class="who" id="who-box">—</div>
       <div class="nav-item active" data-view="dashboard">总览看板</div>
       <div class="nav-item" data-view="devices">设备纳管</div>
+      <div class="nav-item" data-view="console">Console 直连</div>
       <div class="nav-item" data-view="inspection">巡检中心</div>
       <div class="nav-item" data-view="config">配置管理</div>
       <div class="nav-item" data-view="topology">拓扑图</div>
@@ -168,7 +181,7 @@
             <input id="device-search" placeholder="搜索名称/IP/标签" style="width:190px" oninput="renderDevices()">
             <button class="btn-ghost" onclick="loadDevices()">刷新</button>
           </div>
-          <table><thead><tr><th>状态</th><th>名称</th><th>厂商</th><th>型号</th><th>IP</th><th>分组</th><th>标签</th><th>最后在线</th><th>操作</th></tr></thead>
+          <table><thead><tr><th>状态</th><th>名称</th><th>厂商</th><th>型号</th><th>连接方式</th><th>IP / 串口</th><th>分组</th><th>标签</th><th>最后在线</th><th>操作</th></tr></thead>
           <tbody id="device-rows"></tbody></table>
         </div>
         <div class="card write-only">
@@ -190,6 +203,121 @@
             <span class="muted" id="scan-msg"></span>
           </div>
           <div id="scan-result"></div>
+        </div>
+      </div>
+
+      <!-- ===== Console 直连 ===== -->
+      <div class="view" id="view-console">
+        <h2>Console 直连（串口）</h2>
+        <div class="danger-banner"><b>⚠ 物理接触风险提示：</b>Console 口是设备的最高权限入口，<b>能摸到设备 / 串口线的人通常就能绕过网络侧防护</b>（含密码恢复流程）。请确认串口线只接在你本人可控的电脑上、机房与机柜门禁正常；操作前核对目标设备与串口，避免误连现网设备；开局下发、密码恢复等操作可能导致设备重启、配置丢失或业务中断，<b>务必先备份、再操作</b>。终端会话会被记录（见下方「会话记录」），请勿在终端里输入与本设备无关的敏感口令。</div>
+        <div class="info-banner" id="console-readonly-hint" style="display:none"><b>只读模式：</b>终端连接、开机日志捕获、开局配置向导、密码恢复发送等写操作<b>仅管理员</b>可用，相关按钮已隐藏；你仍可查看串口枚举、连接状态、捕获列表与会话记录。</div>
+
+        <div class="card">
+          <h3>Console 设备与串口</h3>
+          <div class="row">
+            <label style="margin:0">Console 设备</label>
+            <select id="console-device" style="width:300px" onchange="onConsoleDeviceChange()"></select>
+            <button class="btn-ghost" onclick="loadConsole()">刷新</button>
+            <button class="btn write-only" onclick="openDeviceModal(null,'console')">添加 Console 设备</button>
+            <button class="btn-ghost write-only" onclick="loadDemo(this)">载入演示设备</button>
+          </div>
+          <div id="console-no-device" style="display:none;margin-top:12px">
+            <div class="info-banner" style="margin:0">暂无连接方式为 Console 的设备。请先点上方「添加 Console 设备」，在设备表单里选择连接方式 = Console 并填写串口（如 COM3 / /dev/ttyUSB0）；或先「载入演示设备」体验界面（演示设备若为 SSH 方式，仍需另加一台 Console 设备才能连终端）。</div>
+          </div>
+          <div id="console-device-info" class="muted" style="margin-top:10px;line-height:1.8"></div>
+          <div class="row" style="margin-top:12px">
+            <button class="btn-ghost" onclick="loadConsolePorts(this)">刷新串口枚举</button>
+            <button class="btn-ghost" onclick="loadConsoleStatus(this)">查询连接状态</button>
+            <button class="btn-ghost write-only" onclick="identifyConsoleDevice(this)">自动识别设备</button>
+            <button class="btn-ghost write-only" onclick="detectConsoleBaud(this)">波特率探测</button>
+            <span class="muted">自动识别 / 波特率探测会短暂打开串口，请先断开终端连接再执行。</span>
+          </div>
+          <div id="console-ports" style="margin-top:12px"></div>
+          <div id="console-status" style="margin-top:10px"></div>
+          <div id="console-identify-result" style="margin-top:10px"></div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <h3 style="margin:0;flex:1">交互式终端</h3>
+            <span id="console-term-status"><span class="dot dot-unknown"></span>未连接</span>
+            <button class="btn write-only" id="btn-console-connect" onclick="connectConsoleTerm(this)">连接终端</button>
+            <button class="btn-danger write-only" id="btn-console-disconnect" onclick="disconnectConsoleTerm()" disabled>断开</button>
+            <button class="btn-ghost" onclick="clearConsoleTerm()">清屏</button>
+          </div>
+          <div class="row write-only" style="margin:12px 0">
+            <span class="muted">特殊键：</span>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\r')">Enter</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x03')">Ctrl-C</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1a')">Ctrl-Z</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x04')">Ctrl-D</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\t')">Tab 补全</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1b[A')">↑ 历史</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1b[B')">↓ 历史</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ')">空格（翻页）</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q')">q（退出翻页）</button>
+          </div>
+          <div id="console-term" tabindex="0" title="点击后直接键盘输入"><span id="console-term-output"></span><span class="term-cursor"></span></div>
+          <p class="muted" style="margin-top:8px">点击终端区域后直接键盘输入（含 Enter / Backspace / Tab / Ctrl-C / Ctrl-Z / 方向键，支持粘贴）。输入由设备回显，密码输入时不回显属正常；若长时间无回显，先按一次 Enter，再核对串口与波特率。连接终端仅管理员可用。</p>
+        </div>
+
+        <div class="card">
+          <h3>开机日志捕获</h3>
+          <p class="muted">开始捕获后给设备上电 / 重启，串口输出会被完整记录；停止后可查看文本并做规则 + 大模型分析（识别启动失败、硬件告警等）。捕获期间请勿同时连接终端占用同一串口。</p>
+          <div class="row" style="margin-top:10px">
+            <button class="btn write-only" id="btn-capture-start" onclick="startConsoleCapture(this)">开始捕获</button>
+            <button class="btn-danger write-only" id="btn-capture-stop" onclick="stopConsoleCapture(this)" disabled>停止捕获</button>
+            <button class="btn-ghost" onclick="loadConsoleCaptures(this)">刷新捕获列表</button>
+            <span class="muted" id="console-capture-hint"></span>
+          </div>
+          <div id="console-captures" style="margin-top:12px"></div>
+          <div id="console-capture-detail" style="margin-top:12px"></div>
+        </div>
+
+        <div class="card">
+          <h3>开局配置向导</h3>
+          <div class="danger-banner"><b>下发风险：</b>向导会通过 Console 向设备写入主机名、管理 IP、本地账号等开局配置，写错管理 IP / 账号可能导致设备失联（只能再靠 Console 救回）。请先「预览命令」逐行核对（预览中密码已脱敏），再输入「确认下发」执行；建议在设备未上现网时完成开局。</div>
+          <div class="grid">
+            <div><label>主机名 hostname *</label><input id="wiz-hostname" class="console-write-input" placeholder="如 CORE-SW-01"></div>
+            <div><label>管理 IP *</label><input id="wiz-mgmt-ip" class="console-write-input" placeholder="如 10.0.0.2"></div>
+            <div><label>掩码或前缀 *</label><input id="wiz-netmask" class="console-write-input" placeholder="如 255.255.255.0 或 /24"></div>
+            <div><label>网关</label><input id="wiz-gateway" class="console-write-input" placeholder="如 10.0.0.1（可空）"></div>
+            <div><label>本地用户名 *</label><input id="wiz-username" class="console-write-input" placeholder="如 admin"></div>
+            <div><label>本地用户密码 *</label><input id="wiz-password" class="console-write-input" type="password" placeholder="下发时写入设备，预览脱敏"></div>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <label style="margin:0"><input type="checkbox" id="wiz-enable-ssh" class="console-write-input" checked> 同时开启 SSH 远程管理</label>
+            <label style="margin:0"><input type="checkbox" id="wiz-save-config" class="console-write-input" checked> 下发后保存配置</label>
+          </div>
+          <div class="row" style="margin-top:14px">
+            <button class="btn-ghost write-only" onclick="previewConsoleWizard(this)">预览命令</button>
+            <input id="wiz-confirm-text" class="console-write-input" placeholder="执行前输入：确认下发" style="width:210px">
+            <button class="btn-danger write-only" onclick="executeConsoleWizard(this)">执行开局下发</button>
+          </div>
+          <div id="wiz-result" style="margin-top:12px"></div>
+        </div>
+
+        <div class="card">
+          <h3>密码恢复引导</h3>
+          <div class="danger-banner"><b>红色风险警告：密码恢复通常需要重启设备并中断启动流程，可能造成业务中断、配置被跳过 / 清除，甚至设备无法正常启动。</b>仅在确认设备归属与授权、已安排停机窗口、并尽量备份现有配置后操作；每一步发送前请逐字核对，勾选确认后才能发送。不同型号 / 版本的按键时机与菜单差异很大，请同时对照厂商官方手册。</div>
+          <div class="row">
+            <label style="margin:0">厂商</label>
+            <select id="rec-vendor" style="width:180px">
+              <option value="huawei">华为</option><option value="h3c">华三 H3C</option>
+              <option value="ruijie">锐捷</option><option value="cisco">思科 Cisco</option>
+            </select>
+            <button class="btn-ghost" onclick="loadRecoverySteps(this)">查看恢复步骤</button>
+            <span class="muted">发送步骤到当前所选 Console 设备；请先断开终端连接，避免串口占用。</span>
+          </div>
+          <div id="rec-steps" style="margin-top:14px"></div>
+          <div id="rec-result" style="margin-top:10px"></div>
+        </div>
+
+        <div class="card">
+          <div class="row"><h3 style="margin:0;flex:1">会话记录</h3>
+            <button class="btn-ghost btn-sm" onclick="loadConsoleSessions(this)">刷新</button></div>
+          <p class="muted" style="margin:6px 0">每次终端连接的完整 transcript 会被记录，用于审计与排障复盘。</p>
+          <div id="console-sessions"></div>
         </div>
       </div>
 
@@ -624,8 +752,57 @@
       <option value="ruijie">锐捷</option><option value="cisco">思科 Cisco</option>
     </select>
     <label>型号</label><input id="dev-model" placeholder="如：S12700E">
-    <label>管理 IP *</label><input id="dev-ip" placeholder="10.0.0.1">
-    <label>SSH 端口</label><input id="dev-port" type="number" value="22">
+    <label>连接方式</label>
+    <select id="dev-connection-type" onchange="onDeviceConnTypeChange()">
+      <option value="ssh">SSH（网络远程管理）</option>
+      <option value="console">Console（串口直连）</option>
+    </select>
+    <label id="dev-ip-label">管理 IP *</label><input id="dev-ip" placeholder="10.0.0.1">
+    <p class="muted" id="dev-ip-hint" style="margin-top:4px;display:none">Console 设备管理 IP 可空（开局配置后再补填即可）；填了也不影响串口连接。</p>
+    <div id="dev-ssh-fields">
+      <label>SSH 端口</label><input id="dev-port" type="number" value="22">
+    </div>
+    <div id="dev-console-fields" style="display:none">
+      <label>串口 *（下拉选择本机枚举到的串口，或在下方手动输入）</label>
+      <div class="row">
+        <select id="dev-serial-select" style="flex:1" onchange="onDevSerialSelectChange()">
+          <option value="">（先点刷新枚举，或直接手动输入）</option>
+        </select>
+        <button class="btn-ghost" type="button" onclick="loadDevSerialPorts(this)">刷新枚举</button>
+      </div>
+      <label>串口名（手动输入优先，如 COM3 / /dev/ttyUSB0 / /dev/tty.usbserial-110）</label>
+      <input id="dev-serial-port" placeholder="COM3">
+      <p class="muted" id="dev-serial-hint" style="margin-top:4px"></p>
+      <div class="grid">
+        <div><label>波特率</label>
+          <select id="dev-baudrate">
+            <option value="9600" selected>9600（默认）</option><option value="19200">19200</option>
+            <option value="38400">38400</option><option value="57600">57600</option>
+            <option value="115200">115200</option>
+          </select></div>
+        <div><label>数据位</label>
+          <select id="dev-data-bits">
+            <option value="8" selected>8</option><option value="7">7</option>
+            <option value="6">6</option><option value="5">5</option>
+          </select></div>
+        <div><label>校验位</label>
+          <select id="dev-parity">
+            <option value="N" selected>N（无校验）</option><option value="E">E（偶校验）</option>
+            <option value="O">O（奇校验）</option>
+          </select></div>
+        <div><label>停止位</label>
+          <select id="dev-stop-bits">
+            <option value="1" selected>1</option><option value="2">2</option>
+          </select></div>
+      </div>
+      <p class="muted" style="margin-top:6px">绝大多数网络设备 Console 口为 9600 / 8N1（8 数据位、无校验、1 停止位），不确定时保持默认，可在「Console 直连」里做波特率探测。</p>
+      <label>Enable / Super 特权密码（加密存储；编辑时留空表示不修改）</label>
+      <input id="dev-enable-password" type="password" placeholder="华为 super / 思科 enable 密码">
+      <p class="muted" id="dev-enable-hint" style="margin-top:4px"></p>
+      <label>首次登录新密码（可选，加密存储；设备强制改密时自动使用，编辑时留空不修改）</label>
+      <input id="dev-console-new-password" type="password" placeholder="仅新设备首次登录强制改密时填写">
+      <p class="muted" id="dev-console-new-hint" style="margin-top:4px"></p>
+    </div>
     <label>登录账号</label><input id="dev-username">
     <label>登录密码（加密存储；编辑时留空表示不修改）</label><input id="dev-password" type="password">
     <label>分组</label><input id="dev-group" value="默认分组">
@@ -783,6 +960,16 @@ let selectedPlaybook = null;
 let scanCandidates = [];
 let pendingDeployJobId = null;
 let alertTimer = null;
+let consolePortsCache = [];
+let consoleWs = null;
+let consoleTermDeviceId = null;
+let consoleActiveCaptureId = null;
+let consoleCaptureCache = [];
+let consoleSessionCache = [];
+let recoveryStepCache = [];
+let termAnsiLeftover = '';
+let termPendingCr = false;
+let pendingConsoleDeviceId = null;
 const isAdmin = () => me.role === 'admin';
 
 function toast(msg) {
@@ -877,7 +1064,7 @@ function fillDeviceSelect(elId, keepValue) {
   const el = $(elId); if (!el) return;
   const cur = keepValue ? el.value : '';
   el.innerHTML = deviceCache.map(d =>
-    `<option value="${d.id}">${esc(d.name)}（${esc(d.ip)}）</option>`).join('')
+    `<option value="${d.id}">${esc(d.name)}（${esc(d.ip || d.serial_port || '—')}${d.connection_type === 'console' ? ' · Console' : ''}）</option>`).join('')
     || '<option value="">暂无设备</option>';
   if (cur) el.value = cur;
 }
@@ -891,6 +1078,7 @@ function refreshDeviceWidgets() {
   fillDeviceSelect('optical-device', true);
   fillDeviceSelect('mon-device', true);
   fillDeviceSelect('playbook-device', true);
+  if (typeof fillConsoleDeviceSelect === 'function') fillConsoleDeviceSelect();
 }
 
 /* ===== 鉴权 ===== */
@@ -944,7 +1132,7 @@ function switchView(name) {
     el.classList.toggle('active', el.dataset.view === name));
   document.querySelectorAll('.view').forEach(el =>
     el.classList.toggle('active', el.id === 'view-' + name));
-  const loaders = {dashboard: loadDashboard, devices: loadDevices, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
+  const loaders = {dashboard: loadDashboard, devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
     config: () => { loadBackups(); loadCompliance(); loadDeployJobs(); }, topology: () => { loadTopology(); loadOverrides(); },
     playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
     audit: loadAudit, settings: () => { loadSettings(); renderSettingsSchedules(); }};
@@ -1010,52 +1198,114 @@ async function loadDevices() {
     refreshDeviceWidgets();
   } catch (e) { toast(e.message); }
 }
+function connTypeTag(d) {
+  if (d && d.connection_type === 'console') {
+    return `<span class="tag tag-console">Console${d.serial_port ? ' · ' + esc(d.serial_port) : ''}</span>`;
+  }
+  return '<span class="tag tag-ssh">SSH</span>';
+}
 function renderDevices() {
   const group = $('device-group-filter').value;
   const kw = ($('device-search').value || '').trim().toLowerCase();
   const rows = deviceCache.filter(d =>
     (!group || d.group_name === group) &&
-    (!kw || [d.name, d.ip, d.tags, d.model].join(' ').toLowerCase().includes(kw)));
+    (!kw || [d.name, d.ip, d.tags, d.model, d.serial_port, d.connection_type].join(' ').toLowerCase().includes(kw)));
   $('device-rows').innerHTML = rows.map(d => `<tr>
     <td>${statusDot(d.status)}</td>
     <td>${esc(d.name)} ${d.is_mock ? '<span class="tag tag-mock">演示</span>' : ''}</td>
     <td>${esc(VENDOR_LABEL[d.vendor] || d.vendor)}</td><td>${esc(d.model)}</td>
-    <td>${esc(d.ip)}:${d.port}</td><td>${esc(d.group_name)}</td>
+    <td>${connTypeTag(d)}</td>
+    <td>${d.ip ? esc(d.ip) + (d.connection_type === 'console' ? '' : ':' + esc(d.port)) : '<span class="muted">—（Console 可空）</span>'}</td><td>${esc(d.group_name)}</td>
     <td>${String(d.tags || '').split(/[,，]/).filter(t => t.trim()).map(t => `<span class="tag tag-gray">${esc(t.trim())}</span>`).join('') || '<span class="muted">—</span>'}</td>
     <td>${esc(d.last_seen || '—')}${d.last_check ? `<div class="muted">探活 ${esc(d.last_check)}</div>` : ''}</td>
     <td><div class="row">
+      ${d.connection_type === 'console' ? `<button class="btn-ghost btn-sm" onclick="gotoConsole(${d.id})">去 Console</button>` : ''}
       <button class="btn-ghost btn-sm write-only" onclick="testDevice(${d.id},this)">连通性测试</button>
       <button class="btn-ghost btn-sm write-only" onclick="backupDevice(${d.id},this)">备份</button>
       <button class="btn-ghost btn-sm write-only" onclick="openDeviceModal(${d.id})">编辑</button>
       <button class="btn-danger btn-sm write-only" onclick="deleteDevice(${d.id})">删除</button>
     </div></td></tr>`).join('')
-    || '<tr><td colspan="9" class="muted">暂无符合条件的设备</td></tr>';
+    || '<tr><td colspan="10" class="muted">暂无符合条件的设备</td></tr>';
 }
-function openDeviceModal(id) {
+function onDeviceConnTypeChange() {
+  const isConsole = $('dev-connection-type').value === 'console';
+  $('dev-console-fields').style.display = isConsole ? 'block' : 'none';
+  $('dev-ssh-fields').style.display = isConsole ? 'none' : 'block';
+  $('dev-ip-label').textContent = isConsole ? '管理 IP（Console 可选）' : '管理 IP *';
+  $('dev-ip-hint').style.display = isConsole ? 'block' : 'none';
+  if (isConsole) loadDevSerialPorts();
+}
+function onDevSerialSelectChange() {
+  const v = $('dev-serial-select').value;
+  if (v) $('dev-serial-port').value = v;
+}
+async function loadDevSerialPorts(btn) {
+  const fill = ports => {
+    const cur = $('dev-serial-port').value.trim();
+    $('dev-serial-select').innerHTML = '<option value="">（选择枚举到的串口）</option>' +
+      ports.map(p => `<option value="${esc(p.device)}">${esc(p.device)}${p.description ? ' — ' + esc(p.description) : ''}</option>`).join('');
+    if (cur && ports.some(p => p.device === cur)) $('dev-serial-select').value = cur;
+  };
+  const run = async () => {
+    const r = await api('/api/console/ports');
+    const ports = (r && r.ports) || [];
+    consolePortsCache = ports;
+    fill(ports);
+    $('dev-serial-hint').textContent = ports.length
+      ? `本机枚举到 ${ports.length} 个串口${r.hint ? '；' + r.hint : ''}`
+      : ('本机未枚举到串口，可手动输入串口名。' + (r && r.hint ? r.hint : '请检查 USB 转串口线驱动、线缆与权限。'));
+  };
+  if (btn) await busy(btn, run, '枚举中…');
+  else { try { await run(); } catch (e) { $('dev-serial-hint').textContent = '串口枚举失败：' + e.message + '（可手动输入串口名）'; } }
+}
+function openDeviceModal(id, presetConnType) {
   const d = deviceCache.find(x => x.id === id);
   $('device-modal-title').textContent = d ? '编辑设备' : '添加设备';
   $('dev-id').value = d ? d.id : '';
   $('dev-name').value = d ? d.name : '';
   $('dev-vendor').value = d ? d.vendor : 'huawei';
   $('dev-model').value = d ? (d.model || '') : '';
-  $('dev-ip').value = d ? d.ip : '';
-  $('dev-port').value = d ? d.port : 22;
+  $('dev-connection-type').value = d ? (d.connection_type || 'ssh') : (presetConnType || 'ssh');
+  $('dev-ip').value = d ? (d.ip || '') : '';
+  $('dev-port').value = d ? (d.port || 22) : 22;
+  $('dev-serial-port').value = d ? (d.serial_port || '') : '';
+  $('dev-baudrate').value = String(d && d.baudrate ? d.baudrate : 9600);
+  $('dev-data-bits').value = String(d && d.data_bits ? d.data_bits : 8);
+  $('dev-parity').value = (d && d.parity) || 'N';
+  $('dev-stop-bits').value = String(d && d.stop_bits ? d.stop_bits : 1);
+  $('dev-enable-password').value = '';
+  $('dev-enable-hint').textContent = d && d.has_enable_password ? '已保存 Enable / Super 密码，留空不修改。' : '';
+  $('dev-console-new-password').value = '';
+  $('dev-console-new-hint').textContent = d && d.has_console_new_password ? '已保存首次登录新密码，留空不修改。' : '';
   $('dev-username').value = d ? (d.username || '') : '';
   $('dev-password').value = '';
   $('dev-group').value = d ? (d.group_name || '默认分组') : '默认分组';
   $('dev-tags').value = d ? (d.tags || '') : '';
   $('dev-remark').value = d ? (d.remark || '') : '';
   $('device-modal').style.display = 'block';
+  onDeviceConnTypeChange();
 }
 async function saveDevice(btn) {
   const id = $('dev-id').value;
+  const connectionType = $('dev-connection-type').value;
   const body = {
     name: $('dev-name').value.trim(), vendor: $('dev-vendor').value, model: $('dev-model').value.trim(),
+    connection_type: connectionType,
     ip: $('dev-ip').value.trim(), port: parseInt($('dev-port').value) || 22,
+    serial_port: $('dev-serial-port').value.trim(),
+    baudrate: parseInt($('dev-baudrate').value) || 9600,
+    data_bits: parseInt($('dev-data-bits').value) || 8,
+    parity: $('dev-parity').value,
+    stop_bits: parseInt($('dev-stop-bits').value) || 1,
+    enable_password: $('dev-enable-password').value,
+    console_new_password: $('dev-console-new-password').value,
     username: $('dev-username').value.trim(), password: $('dev-password').value,
     group_name: $('dev-group').value.trim() || '默认分组', tags: $('dev-tags').value.trim(),
     remark: $('dev-remark').value.trim(),
   };
+  if (!body.name) { toast('请填写设备名称'); return; }
+  if (connectionType === 'console' && !body.serial_port) { toast('Console 设备请填写串口（如 COM3 / /dev/ttyUSB0）'); return; }
+  if (connectionType === 'ssh' && !body.ip) { toast('SSH 设备请填写管理 IP'); return; }
   await busy(btn, async () => {
     await api(id ? '/api/devices/' + id : '/api/devices',
       {method: id ? 'PUT' : 'POST', body: JSON.stringify(body)});
@@ -1880,7 +2130,8 @@ function selectTopoNode(id) {
       状态：${statusDot(n.status)}<br>
       厂商：${esc(VENDOR_LABEL[n.vendor] || n.vendor || '未知')}<br>
       型号：${esc(n.model || '—')}<br>
-      IP：${esc(n.ip || '—')}<br>
+      连接方式：${dev ? connTypeTag(dev) : '—'}<br>
+      IP：${esc(n.ip || (dev && dev.ip) || '—')}<br>
       分组：${esc(n.group_name || (dev && dev.group_name) || '—')}<br>
       标签：${esc((dev && dev.tags) || '—')}<br>
       最后在线：${esc((dev && dev.last_seen) || '—')}<br>
@@ -2679,6 +2930,575 @@ async function restoreSystem(btn) {
     toast(r.message || '数据恢复完成，建议退出后重新登录');
     $('restore-confirm').value = '';
   }, '恢复中…');
+}
+
+/* ===== Console 直连 ===== */
+function consoleDevices() { return deviceCache.filter(d => d.connection_type === 'console'); }
+function selectedConsoleDevice() {
+  const id = $('console-device') ? $('console-device').value : '';
+  return deviceCache.find(d => String(d.id) === String(id)) || null;
+}
+function requireConsoleAdmin() {
+  if (isAdmin()) return true;
+  toast('仅管理员可执行该操作（只读角色已禁用）');
+  return false;
+}
+function requireConsoleDevice() {
+  const d = selectedConsoleDevice();
+  if (!d) toast('请先选择一台 Console 设备（没有时先添加或载入演示设备）');
+  return d;
+}
+/* 容错取列表：兼容数组 / {items|captures|sessions|list:[...]} */
+function asList(r, keys) {
+  if (Array.isArray(r)) return r;
+  if (r && typeof r === 'object') {
+    for (const k of (keys || ['items', 'list', 'data'])) if (Array.isArray(r[k])) return r[k];
+  }
+  return [];
+}
+function fmtConsoleVal(v) {
+  if (v == null || v === '') return '—';
+  if (typeof v === 'boolean') return v ? '是' : '否';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+function consoleKvHtml(obj, fields) {
+  const rows = fields.filter(([k]) => obj && obj[k] != null && obj[k] !== '')
+    .map(([k, label]) => `<tr><th style="width:170px">${esc(label)}</th><td>${esc(fmtConsoleVal(obj[k]))}</td></tr>`).join('');
+  return rows ? `<table><tbody>${rows}</tbody></table>` : '';
+}
+function gotoConsole(deviceId) {
+  if (deviceId != null) pendingConsoleDeviceId = deviceId;
+  switchView('console');
+}
+function fillConsoleDeviceSelect() {
+  const el = $('console-device'); if (!el) return;
+  const cur = el.value;
+  const list = consoleDevices();
+  el.innerHTML = list.map(d =>
+    `<option value="${d.id}">${esc(d.name)}（${esc(d.serial_port || '未填串口')} · ${esc(d.baudrate || 9600)}）</option>`).join('')
+    || '<option value="">暂无 Console 设备</option>';
+  if (pendingConsoleDeviceId != null && list.some(d => String(d.id) === String(pendingConsoleDeviceId))) {
+    el.value = String(pendingConsoleDeviceId);
+    pendingConsoleDeviceId = null;
+  } else if (cur && list.some(d => String(d.id) === String(cur))) el.value = cur;
+  const noDev = $('console-no-device');
+  if (noDev) noDev.style.display = list.length ? 'none' : 'block';
+  renderConsoleDeviceInfo();
+}
+function renderConsoleDeviceInfo() {
+  const el = $('console-device-info'); if (!el) return;
+  const d = selectedConsoleDevice();
+  el.innerHTML = d
+    ? `${connTypeTag(d)} <b>${esc(d.name)}</b> · ${esc(VENDOR_LABEL[d.vendor] || d.vendor || '未知')} ${esc(d.model || '')}`
+      + ` · 串口 ${esc(d.serial_port || '—')} · ${esc(d.baudrate || 9600)} / ${esc(d.data_bits || 8)}${esc(d.parity || 'N')}${esc(d.stop_bits || 1)}`
+      + ` · 管理 IP ${esc(d.ip || '—（可空）')} · 登录账号 ${esc(d.username || '—')}`
+      + ` · Enable/Super 密码 ${d.has_enable_password ? '已保存' : '未保存'}`
+    : '尚未选择 Console 设备。';
+}
+async function loadConsole() {
+  bindConsoleTerm();
+  $('console-readonly-hint').style.display = isAdmin() ? 'none' : 'block';
+  document.querySelectorAll('#view-console .console-write-input').forEach(el => { el.disabled = !isAdmin(); });
+  if (!deviceCache.length) await loadDevices();
+  fillConsoleDeviceSelect();
+  const d = selectedConsoleDevice();
+  if (d && d.vendor && $('rec-vendor').querySelector(`option[value="${d.vendor}"]`)) {
+    $('rec-vendor').value = d.vendor;
+  }
+  updateConsoleTermButtons();
+  loadConsolePorts();
+  if (d) loadConsoleStatus();
+  loadConsoleCaptures();
+  loadConsoleSessions();
+}
+function onConsoleDeviceChange() {
+  if (consoleWs && String(consoleTermDeviceId) !== String($('console-device').value)) {
+    disconnectConsoleTerm();
+    toast('已切换设备，原终端连接已断开');
+  }
+  renderConsoleDeviceInfo();
+  const d = selectedConsoleDevice();
+  if (d && d.vendor && $('rec-vendor').querySelector(`option[value="${d.vendor}"]`)) {
+    $('rec-vendor').value = d.vendor;
+  }
+  $('console-identify-result').innerHTML = '';
+  if (d) loadConsoleStatus(); else $('console-status').innerHTML = '';
+  renderConsolePorts();
+}
+async function loadConsolePorts(btn) {
+  const run = async () => {
+    const r = await api('/api/console/ports');
+    consolePortsCache = (r && r.ports) || [];
+    renderConsolePorts(r && r.hint);
+  };
+  if (btn) await busy(btn, run, '枚举中…');
+  else { try { await run(); } catch (e) { $('console-ports').innerHTML = '<div class="anomaly warn">串口枚举失败：' + esc(e.message) + '</div>'; } }
+}
+function renderConsolePorts(hint) {
+  const el = $('console-ports'); if (!el) return;
+  const d = selectedConsoleDevice();
+  if (!consolePortsCache.length) {
+    el.innerHTML = `<div class="anomaly warn"><b>本机未枚举到任何串口。</b>${hint ? esc(hint) : ''}</div>
+      <div class="muted" style="line-height:1.9;margin-top:6px">无串口排查：① USB 转串口线是否插紧、Console 线序是否正确（不同厂商线序不同）；② 是否装了芯片驱动（CH340 / CP210x / PL2303 / FTDI，Windows 设备管理器看 COM 口、Linux 看 /dev/ttyUSB*、macOS 看 /dev/tty.usbserial*）；③ 串口是否被 SecureCRT / PuTTY / minicom 等其它程序占用；④ Linux 下当前用户是否有串口权限（dialout 组）；⑤ 换一个 USB 口或换一根线再刷新枚举。枚举不到也可以在设备表单里手动输入串口名后重试。</div>`;
+    return;
+  }
+  el.innerHTML = `<table><thead><tr><th>串口</th><th>描述</th><th>厂商</th><th>硬件 ID</th><th></th></tr></thead><tbody>
+    ${consolePortsCache.map(p => `<tr><td>${esc(p.device)}</td><td>${esc(p.description || '—')}</td>
+      <td>${esc(p.manufacturer || '—')}</td><td class="muted">${esc(p.hwid || '—')}</td>
+      <td>${d && d.serial_port === p.device ? '<span class="tag tag-ok">当前设备串口</span>' : ''}</td></tr>`).join('')}
+    </tbody></table>
+    ${hint ? `<p class="muted" style="margin-top:6px">${esc(hint)}</p>` : ''}
+    ${d && d.serial_port && !consolePortsCache.some(p => p.device === d.serial_port)
+      ? `<div class="anomaly warn" style="margin-top:8px">当前设备配置的串口「${esc(d.serial_port)}」未在本机枚举结果中，连接多半会失败：请核对线缆 / 驱动，或到设备纳管里编辑该设备改串口。</div>` : ''}`;
+}
+async function loadConsoleStatus(btn) {
+  const d = selectedConsoleDevice();
+  if (!d) { $('console-status').innerHTML = ''; return; }
+  const run = async () => {
+    const r = await api('/api/console/status?device_id=' + encodeURIComponent(d.id));
+    $('console-status').innerHTML = '<h3 style="font-size:14px;margin-bottom:6px">连接状态</h3>' + (consoleKvHtml(r, [
+      ['connection_type', '连接方式'], ['serial_port', '串口'], ['baudrate', '波特率'],
+      ['in_use', '串口占用中'], ['detail', '详情'], ['message', '说明'],
+    ]) || `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`);
+  };
+  if (btn) await busy(btn, run, '查询中…');
+  else { try { await run(); } catch (e) { $('console-status').innerHTML = '<div class="anomaly warn">连接状态查询失败：' + esc(e.message) + '</div>'; } }
+}
+async function identifyConsoleDevice(btn) {
+  if (!requireConsoleAdmin()) return;
+  const d = requireConsoleDevice(); if (!d) return;
+  if (consoleWs) { toast('请先断开终端连接再自动识别（串口不能同时占用）'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/identify', {device_id: d.id});
+    $('console-identify-result').innerHTML = '<h3 style="font-size:14px;margin-bottom:6px">自动识别结果</h3>'
+      + `<p>${r.ok ? '<span class="tag tag-ok">识别成功</span>' : '<span class="tag tag-warn">未识别</span>'}</p>`
+      + consoleKvHtml(r, [['detected_vendor', '识别厂商'], ['detected_model', '识别型号'],
+          ['prompt', '设备提示符'], ['suggestion', '建议'], ['detail', '详情'], ['message', '说明']])
+      + (r.banner ? `<label>设备 Banner / 回显</label><pre>${esc(r.banner)}</pre>` : '')
+      + '<p class="muted" style="margin-top:6px">识别结果不会自动改台账；如与当前设备厂商 / 型号不一致，请到设备纳管里手动编辑修正。</p>';
+    loadConsoleStatus();
+  }, '识别中…');
+}
+async function detectConsoleBaud(btn) {
+  if (!requireConsoleAdmin()) return;
+  const d = requireConsoleDevice(); if (!d) return;
+  if (consoleWs) { toast('请先断开终端连接再做波特率探测（串口不能同时占用）'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/baud-detect', {device_id: d.id});
+    $('console-identify-result').innerHTML = '<h3 style="font-size:14px;margin-bottom:6px">波特率探测结果</h3>'
+      + (r.ok && r.baudrate
+        ? `<p><span class="tag tag-ok">探测成功</span> 建议波特率 <b>${esc(r.baudrate)}</b>`
+          + (Number(r.baudrate) !== Number(d.baudrate || 9600)
+            ? `，与当前配置 ${esc(d.baudrate || 9600)} 不一致，请到设备纳管里编辑该设备改波特率后再连终端。` : '，与当前配置一致。') + '</p>'
+        : '<p><span class="tag tag-warn">未探测到可用波特率</span>请确认设备已上电、Console 线接对、并按一次 Enter 唤醒提示符后重试；常见波特率为 9600 / 115200。</p>')
+      + consoleKvHtml(r, [['detail', '详情'], ['message', '说明'], ['suggestion', '建议']]);
+    loadConsoleStatus();
+  }, '探测中…');
+}
+/* 交互式终端：自研简易实现（离线无 CDN）。
+   输出走 textContent 纯文本追加（天然防 XSS）；ANSI 转义基本剥离（颜色简化为单色），
+   处理 \r\n / 单独 \r 回行首覆盖、退格、响铃忽略；跨帧截断的转义序列留到下一帧拼接。
+   输入逐键经 WebSocket 文本帧发送，特殊键发控制字符；不做本地回显（以设备回显为准）。 */
+function setConsoleTermStatus(state, text) {
+  const dot = {connected: 'dot-online', connecting: 'dot-unknown', disconnected: 'dot-offline'}[state] || 'dot-unknown';
+  $('console-term-status').innerHTML = `<span class="dot ${dot}"></span>${esc(text)}`;
+  updateConsoleTermButtons();
+}
+function updateConsoleTermButtons() {
+  const c = $('btn-console-connect'), dc = $('btn-console-disconnect');
+  if (!c || !dc) return;
+  c.disabled = !!consoleWs;
+  dc.disabled = !consoleWs;
+}
+function stripAnsiChunk(chunk) {
+  let s = termAnsiLeftover + chunk;
+  termAnsiLeftover = '';
+  const tail = s.match(/\x1b(?:\[[0-9;?]*|\][^\x07\x1b]*)?$/);
+  if (tail && tail.index > 0 || (tail && s.length <= 12 && tail[0].length === s.length && s.includes('\x1b'))) {
+    termAnsiLeftover = tail[0];
+    s = s.slice(0, tail.index);
+  }
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\x07/g, '');
+}
+function appendConsoleTerm(raw) {
+  const out = $('console-term-output');
+  let text = out.textContent;
+  let clean = stripAnsiChunk(String(raw ?? ''));
+  if (termPendingCr) { clean = '\r' + clean; termPendingCr = false; }
+  if (clean.endsWith('\r')) { termPendingCr = true; clean = clean.slice(0, -1); }
+  clean = clean.replace(/\r\n/g, '\n');
+  for (const ch of clean) {
+    if (ch === '\r') {
+      const nl = text.lastIndexOf('\n');
+      text = text.slice(0, nl + 1);
+    } else if (ch === '\x08' || ch === '\x7f') {
+      if (text && !text.endsWith('\n')) text = text.slice(0, -1);
+    } else if (ch >= ' ' || ch === '\n' || ch === '\t') {
+      text += ch;
+    }
+  }
+  if (text.length > 200000) text = text.slice(text.length - 200000);
+  out.textContent = text;
+  const term = $('console-term');
+  term.scrollTop = term.scrollHeight;
+}
+function clearConsoleTerm() {
+  $('console-term-output').textContent = '';
+  termAnsiLeftover = '';
+  termPendingCr = false;
+}
+function sendConsoleRaw(data) {
+  if (!consoleWs || consoleWs.readyState !== WebSocket.OPEN) {
+    toast('终端未连接，请先点「连接终端」');
+    return false;
+  }
+  consoleWs.send(data);
+  return true;
+}
+function sendConsoleKey(data) {
+  if (!requireConsoleAdmin()) return;
+  if (sendConsoleRaw(data)) $('console-term').focus();
+}
+function connectConsoleTerm(btn) {
+  if (!requireConsoleAdmin()) return;
+  const d = requireConsoleDevice(); if (!d) return;
+  if (consoleWs) { toast('终端已连接'); return; }
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = proto + location.host + '/ws/console/' + encodeURIComponent(d.id);
+  setConsoleTermStatus('connecting', '连接中…');
+  appendConsoleTerm(`\n[正在连接 ${d.name} · ${d.serial_port || ''} @ ${d.baudrate || 9600} …]\n`);
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) {
+    setConsoleTermStatus('disconnected', '连接失败');
+    toast('终端连接失败：' + e.message);
+    return;
+  }
+  consoleWs = ws;
+  consoleTermDeviceId = d.id;
+  updateConsoleTermButtons();
+  ws.onopen = () => {
+    setConsoleTermStatus('connected', `已连接 · ${d.name}（${d.serial_port || ''}）`);
+    appendConsoleTerm('[已连接，按 Enter 唤醒提示符；Ctrl-C 中断、Ctrl-Z 回特权模式]\n');
+    $('console-term').focus();
+    loadConsoleStatus();
+  };
+  ws.onmessage = ev => {
+    if (typeof ev.data === 'string') appendConsoleTerm(ev.data);
+    else if (ev.data instanceof Blob) ev.data.text().then(t => appendConsoleTerm(t)).catch(() => {});
+    else if (ev.data instanceof ArrayBuffer) appendConsoleTerm(new TextDecoder().decode(ev.data));
+  };
+  ws.onerror = () => appendConsoleTerm('\n[终端连接出错：请核对串口、波特率与占用情况]\n');
+  ws.onclose = ev => {
+    if (consoleWs === ws) { consoleWs = null; consoleTermDeviceId = null; }
+    setConsoleTermStatus('disconnected', '已断开');
+    appendConsoleTerm(`\n[连接已断开${ev && ev.code ? '（code ' + ev.code + '）' : ''}]\n`);
+    loadConsoleStatus();
+    loadConsoleSessions();
+  };
+}
+function disconnectConsoleTerm() {
+  if (!consoleWs) { updateConsoleTermButtons(); return; }
+  const ws = consoleWs;
+  consoleWs = null; consoleTermDeviceId = null;
+  try { ws.close(); } catch (e) { /* 已断开则忽略 */ }
+  setConsoleTermStatus('disconnected', '已断开');
+}
+function bindConsoleTerm() {
+  const term = $('console-term');
+  if (!term || term._bound) return;
+  term._bound = true;
+  term.addEventListener('keydown', ev => {
+    if (ev.isComposing) return;
+    if (!consoleWs) return;
+    if (!isAdmin()) return;
+    const ctrlMap = {c: '\x03', z: '\x1a', d: '\x04', u: '\x15', w: '\x17', a: '\x01', e: '\x05', k: '\x0b', l: '\x0c', r: '\x12'};
+    const keyMap = {Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b', Delete: '\x1b[3~',
+      ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
+      Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~'};
+    let data = null;
+    if ((ev.ctrlKey || ev.metaKey) && ctrlMap[ev.key.toLowerCase()]) data = ctrlMap[ev.key.toLowerCase()];
+    else if (keyMap[ev.key]) data = keyMap[ev.key];
+    else if (ev.key.length === 1 && !ev.altKey) data = ev.key;
+    if (data !== null) { ev.preventDefault(); sendConsoleRaw(data); }
+  });
+  term.addEventListener('paste', ev => {
+    if (!consoleWs || !isAdmin()) return;
+    const text = (ev.clipboardData || window.clipboardData).getData('text');
+    if (text) { ev.preventDefault(); sendConsoleRaw(text.replace(/\r\n/g, '\r').replace(/\n/g, '\r')); }
+  });
+}
+bindConsoleTerm();
+/* 开机日志捕获 */
+function captureText(c) { return (c && (c.text ?? c.content ?? c.transcript ?? c.log ?? c.output)) || ''; }
+function captureStatusTag(c) {
+  const s = String((c && c.status) || '').toLowerCase();
+  if (['running', 'capturing', 'active', 'started'].includes(s)) return '<span class="tag tag-warn">捕获中</span>';
+  if (['done', 'stopped', 'finished', 'completed'].includes(s)) return '<span class="tag tag-ok">已停止</span>';
+  if (['error', 'failed'].includes(s)) return '<span class="tag tag-crit">异常</span>';
+  return `<span class="tag tag-gray">${esc((c && c.status) || '—')}</span>`;
+}
+function updateCaptureButtons() {
+  const start = $('btn-capture-start'), stop = $('btn-capture-stop');
+  if (!start || !stop) return;
+  start.disabled = consoleActiveCaptureId != null;
+  stop.disabled = consoleActiveCaptureId == null;
+  $('console-capture-hint').textContent = consoleActiveCaptureId != null
+    ? `正在捕获（#${consoleActiveCaptureId}），现在可给设备上电 / 重启，完成后点「停止捕获」。` : '';
+}
+async function startConsoleCapture(btn) {
+  if (!requireConsoleAdmin()) return;
+  const d = requireConsoleDevice(); if (!d) return;
+  if (consoleWs) { toast('终端连接占用串口，请先断开终端再开始捕获'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/captures/start', {device_id: d.id});
+    consoleActiveCaptureId = r.id ?? r.capture_id ?? null;
+    toast('已开始捕获开机日志' + (consoleActiveCaptureId != null ? '（#' + consoleActiveCaptureId + '）' : ''));
+    updateCaptureButtons();
+    loadConsoleCaptures();
+    loadConsoleStatus();
+  }, '启动中…');
+}
+async function stopConsoleCapture(btn) {
+  if (!requireConsoleAdmin()) return;
+  if (consoleActiveCaptureId == null) { toast('当前没有进行中的捕获'); return; }
+  await busy(btn, async () => {
+    const id = consoleActiveCaptureId;
+    await postJson(`/api/console/captures/${encodeURIComponent(id)}/stop`, {});
+    consoleActiveCaptureId = null;
+    toast('捕获已停止（#' + id + '）');
+    updateCaptureButtons();
+    await loadConsoleCaptures();
+    viewConsoleCapture(id);
+    loadConsoleStatus();
+  }, '停止中…');
+}
+async function loadConsoleCaptures(btn) {
+  const run = async () => {
+    const r = await api('/api/console/captures');
+    consoleCaptureCache = asList(r, ['captures', 'items', 'list', 'data']);
+    const running = consoleCaptureCache.find(c =>
+      ['running', 'capturing', 'active', 'started'].includes(String(c.status || '').toLowerCase()));
+    if (running && consoleActiveCaptureId == null) consoleActiveCaptureId = running.id;
+    if (!running && consoleActiveCaptureId != null
+        && consoleCaptureCache.some(c => String(c.id) === String(consoleActiveCaptureId))) {
+      consoleActiveCaptureId = null;
+    }
+    updateCaptureButtons();
+    $('console-captures').innerHTML = consoleCaptureCache.length ? `
+      <table><thead><tr><th>#</th><th>设备</th><th>开始</th><th>结束</th><th>状态</th><th>大小</th><th>操作</th></tr></thead><tbody>
+      ${consoleCaptureCache.map(c => `<tr><td>${esc(c.id)}</td>
+        <td>${esc(c.device_name || (deviceCache.find(x => String(x.id) === String(c.device_id)) || {}).name || c.device_id || '—')}</td>
+        <td>${esc(c.started_at || c.created_at || '—')}</td><td>${esc(c.stopped_at || c.ended_at || c.finished_at || '—')}</td>
+        <td>${captureStatusTag(c)}</td>
+        <td>${esc(c.size ?? c.bytes ?? c.length ?? (captureText(c) ? captureText(c).length : '—'))}</td>
+        <td><div class="row">
+          <button class="btn-ghost btn-sm" onclick="viewConsoleCapture(${esc(JSON.stringify(c.id))})">查看文本</button>
+          <button class="btn-ghost btn-sm write-only" onclick="analyzeConsoleCapture(${esc(JSON.stringify(c.id))},this)">分析</button>
+        </div></td></tr>`).join('')}
+      </tbody></table>` : '<p class="muted">暂无捕获记录</p>';
+  };
+  if (btn) await busy(btn, run, '刷新中…');
+  else { try { await run(); } catch (e) { $('console-captures').innerHTML = '<p class="muted">捕获列表加载失败：' + esc(e.message) + '</p>'; } }
+}
+async function viewConsoleCapture(id) {
+  try {
+    const c = await api('/api/console/captures/' + encodeURIComponent(id));
+    const text = captureText(c);
+    $('console-capture-detail').innerHTML = `<h3 style="font-size:14px">捕获 #${esc(c.id ?? id)} ${captureStatusTag(c)}</h3>`
+      + consoleKvHtml(c, [['device_name', '设备'], ['serial_port', '串口'], ['baudrate', '波特率'],
+          ['started_at', '开始'], ['stopped_at', '结束'], ['detail', '详情']])
+      + `<div class="row" style="margin:10px 0"><button class="btn-ghost btn-sm write-only" onclick="analyzeConsoleCapture(${esc(JSON.stringify(c.id ?? id))},this)">分析这份日志</button></div>`
+      + (text ? `<pre>${esc(text)}</pre>` : '<p class="muted">该捕获暂无文本（设备可能尚未输出，或捕获仍在进行）。</p>');
+  } catch (e) { toast(e.message); }
+}
+function renderAnalysisPart(title, v) {
+  if (v == null || v === '') return '';
+  if (typeof v === 'string') return `<h3 style="font-size:14px;margin:12px 0 6px">${esc(title)}</h3><div class="md-body">${esc(v).replace(/\n/g, '<br>')}</div>`;
+  if (Array.isArray(v)) {
+    if (!v.length) return '';
+    return `<h3 style="font-size:14px;margin:12px 0 6px">${esc(title)}</h3>` + v.map(item => {
+      if (item && typeof item === 'object') {
+        const head = item.title || item.name || item.rule || item.level || item.severity || '';
+        const body = item.detail || item.description || item.message || item.suggestion || item.evidence || '';
+        return `<div class="anomaly ${/crit|high|严重|error/i.test(JSON.stringify(item)) ? 'crit' : 'warn'}">`
+          + (head ? `<b>${esc(fmtConsoleVal(head))}</b>` : '')
+          + (body ? `<div>${esc(fmtConsoleVal(body))}</div>` : '')
+          + (!head && !body ? esc(JSON.stringify(item)) : '') + '</div>';
+      }
+      return `<div class="anomaly warn">${esc(fmtConsoleVal(item))}</div>`;
+    }).join('');
+  }
+  if (typeof v === 'object') {
+    const inner = ['summary', 'conclusion', 'detail', 'message', 'suggestion', 'findings', 'issues', 'items']
+      .filter(k => v[k] != null && v[k] !== '')
+      .map(k => renderAnalysisPart(k === 'summary' ? title + ' · 摘要' : title + ' · ' + k, v[k])).join('');
+    return inner || `<h3 style="font-size:14px;margin:12px 0 6px">${esc(title)}</h3><pre>${esc(JSON.stringify(v, null, 2))}</pre>`;
+  }
+  return `<h3 style="font-size:14px;margin:12px 0 6px">${esc(title)}</h3><p>${esc(fmtConsoleVal(v))}</p>`;
+}
+async function analyzeConsoleCapture(id, btn) {
+  if (!requireConsoleAdmin()) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/console/captures/${encodeURIComponent(id)}/analyze`, {});
+    const html = renderAnalysisPart('分析摘要', r.summary)
+      + renderAnalysisPart('规则分析', r.rule ?? r.rules ?? r.rule_result)
+      + renderAnalysisPart('大模型分析', r.llm ?? r.llm_result ?? r.ai)
+      + renderAnalysisPart('建议', r.suggestion ?? r.suggestions ?? r.recommendation);
+    $('console-capture-detail').innerHTML = `<h3 style="font-size:14px">捕获 #${esc(id)} 分析结果</h3>`
+      + (html || `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`);
+    $('console-capture-detail').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  }, '分析中…');
+}
+/* 开局配置向导 */
+function wizardBody() {
+  const d = requireConsoleDevice();
+  if (!d) return null;
+  const body = {
+    device_id: d.id,
+    hostname: $('wiz-hostname').value.trim(),
+    mgmt_ip: $('wiz-mgmt-ip').value.trim(),
+    netmask_or_prefix: $('wiz-netmask').value.trim(),
+    gateway: $('wiz-gateway').value.trim(),
+    username: $('wiz-username').value.trim(),
+    password: $('wiz-password').value,
+    enable_ssh: $('wiz-enable-ssh').checked,
+    save_config: $('wiz-save-config').checked,
+  };
+  const missing = [['hostname', '主机名'], ['mgmt_ip', '管理 IP'], ['netmask_or_prefix', '掩码或前缀'],
+    ['username', '本地用户名'], ['password', '本地用户密码']]
+    .filter(([k]) => !body[k]).map(([, label]) => label);
+  if (missing.length) { toast('请填写：' + missing.join('、')); return null; }
+  return body;
+}
+function renderWizardResult(r, title) {
+  const commands = asList(r, ['commands', 'items', 'list']);
+  const warnings = asList(r, ['warnings', 'warning', 'notes']);
+  let html = `<h3 style="font-size:14px;margin-bottom:6px">${esc(title)}</h3>`;
+  if (r && r.ok != null) html += `<p>${r.ok ? '<span class="tag tag-ok">成功</span>' : '<span class="tag tag-crit">失败</span>'}</p>`;
+  html += consoleKvHtml(r || {}, [['message', '说明'], ['detail', '详情'], ['summary', '摘要']]);
+  if (warnings.length) {
+    html += warnings.map(w => `<div class="anomaly warn">${esc(fmtConsoleVal(w && typeof w === 'object' ? (w.message || w.detail || w) : w))}</div>`).join('');
+  }
+  if (commands.length) {
+    html += '<label>命令（预览已脱敏，执行时写入真实密码）</label><pre>'
+      + esc(commands.map(c => typeof c === 'object' ? (c.command || c.cmd || c.text || JSON.stringify(c)) : String(c)).join('\n'))
+      + '</pre>';
+  }
+  const output = r && (r.output ?? r.transcript ?? r.result ?? r.results);
+  if (output != null && output !== '') {
+    html += '<label>执行回显 / 结果</label><pre>'
+      + esc(typeof output === 'string' ? output : JSON.stringify(output, null, 2)) + '</pre>';
+  }
+  if (!commands.length && output == null && !(r && (r.message || r.detail))) {
+    html += `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`;
+  }
+  $('wiz-result').innerHTML = html;
+}
+async function previewConsoleWizard(btn) {
+  if (!requireConsoleAdmin()) return;
+  const body = wizardBody(); if (!body) return;
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/wizard/preview', body);
+    renderWizardResult(r, '开局命令预览（未下发）');
+  }, '生成预览中…');
+}
+async function executeConsoleWizard(btn) {
+  if (!requireConsoleAdmin()) return;
+  const body = wizardBody(); if (!body) return;
+  if ($('wiz-confirm-text').value.trim() !== '确认下发') {
+    toast('请输入「确认下发」四个字后再执行'); return;
+  }
+  if (consoleWs) { toast('终端连接占用串口，请先断开终端再执行开局下发'); return; }
+  const d = selectedConsoleDevice();
+  if (!confirm(`确认通过 Console 向「${d.name}」（${d.serial_port || ''}）下发开局配置？\n主机名 ${body.hostname}，管理 IP ${body.mgmt_ip}。写错可能导致设备失联。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/wizard/execute', {...body, confirm_text: '确认下发'});
+    renderWizardResult(r, '开局下发执行结果');
+    $('wiz-confirm-text').value = '';
+    toast(r && r.ok === false ? '开局下发未完全成功，请看执行结果' : '开局下发已执行，请看执行结果并验证管理 IP 可达');
+    loadConsoleStatus();
+    loadConsoleSessions();
+  }, '下发中…');
+}
+/* 密码恢复引导 */
+async function loadRecoverySteps(btn) {
+  const vendor = $('rec-vendor').value;
+  const run = async () => {
+    const r = await api('/api/console/password-recovery/' + encodeURIComponent(vendor));
+    recoveryStepCache = asList(r, ['steps', 'items', 'list', 'data']);
+    $('rec-steps').innerHTML = recoveryStepCache.length ? recoveryStepCache.map((s, i) => `
+      <div class="console-step">
+        <b>步骤 ${i + 1}：${esc(s.title || s.id || '')}</b>
+        ${s.requires_confirm ? '<span class="tag tag-crit">需确认</span>' : ''}
+        ${s.detail ? `<p style="line-height:1.8;margin-top:6px">${esc(s.detail)}</p>` : ''}
+        ${s.warning ? `<div class="step-warning">⚠ ${esc(s.warning)}</div>` : ''}
+        ${s.action_type || s.action_value ? `<p class="muted">动作：${esc(s.action_type || '—')}${s.action_value ? ' · <code>' + esc(s.action_value) + '</code>' : ''}</p>` : ''}
+        <div class="row" style="margin-top:10px">
+          <label style="margin:0"><input type="checkbox" id="rec-confirm-${i}" class="console-write-input" ${isAdmin() ? '' : 'disabled'}>
+            我已核对本步内容与风险，确认发送到当前 Console 设备</label>
+          <button class="btn-danger btn-sm write-only" onclick="sendRecoveryStep(${i},this)">发送本步</button>
+          <span class="muted" id="rec-step-result-${i}"></span>
+        </div>
+      </div>`).join('')
+      : '<p class="muted">该厂商暂无恢复步骤数据</p>';
+  };
+  if (btn) await busy(btn, run, '加载中…');
+  else { try { await run(); } catch (e) { $('rec-steps').innerHTML = '<p class="muted">恢复步骤加载失败：' + esc(e.message) + '</p>'; } }
+}
+async function sendRecoveryStep(idx, btn) {
+  if (!requireConsoleAdmin()) return;
+  const d = requireConsoleDevice(); if (!d) return;
+  const step = recoveryStepCache[idx];
+  if (!step) { toast('步骤数据已失效，请重新加载恢复步骤'); return; }
+  if (!$('rec-confirm-' + idx).checked) {
+    toast('请先勾选确认，再发送本步'); return;
+  }
+  if (consoleWs) { toast('终端连接占用串口，请先断开终端再发送恢复步骤'); return; }
+  if (!confirm(`确认向「${d.name}」（${d.serial_port || ''}）发送密码恢复步骤「${step.title || step.id}」？该操作可能重启设备或中断业务。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson('/api/console/password-recovery/step',
+      {device_id: d.id, step_id: step.id, confirm: true});
+    const msg = (r && (r.message || r.detail || r.output)) || (r && r.ok === false ? '发送未成功' : '已发送');
+    $('rec-step-result-' + idx).textContent = fmtConsoleVal(msg);
+    $('rec-result').innerHTML = `<div class="anomaly ${r && r.ok === false ? 'warn' : 'crit'}" style="border-left-color:#52c41a;background:#f6ffed">步骤「${esc(step.title || step.id)}」：${esc(fmtConsoleVal(msg))}</div>`
+      + ((r && (r.output || r.transcript)) ? `<pre>${esc(r.output || r.transcript)}</pre>` : '');
+    loadConsoleSessions();
+  }, '发送中…');
+}
+/* 会话记录 */
+async function loadConsoleSessions(btn) {
+  const run = async () => {
+    const r = await api('/api/console/sessions');
+    consoleSessionCache = asList(r, ['sessions', 'items', 'list', 'data']);
+    $('console-sessions').innerHTML = consoleSessionCache.length ? `
+      <table><thead><tr><th>#</th><th>设备</th><th>用户</th><th>开始</th><th>结束</th><th>状态</th><th>操作</th></tr></thead><tbody>
+      ${consoleSessionCache.map(s => `<tr><td>${esc(s.id)}</td>
+        <td>${esc(s.device_name || (deviceCache.find(x => String(x.id) === String(s.device_id)) || {}).name || s.device_id || '—')}</td>
+        <td>${esc(s.username || s.user || '—')}</td>
+        <td>${esc(s.started_at || s.created_at || '—')}</td>
+        <td>${esc(s.ended_at || s.stopped_at || s.finished_at || '—')}</td>
+        <td>${esc(s.status || '—')}</td>
+        <td><button class="btn-ghost btn-sm" onclick="viewConsoleSession(${esc(JSON.stringify(s.id))})">查看 transcript</button></td></tr>`).join('')}
+      </tbody></table>` : '<p class="muted">暂无会话记录</p>';
+  };
+  if (btn) await busy(btn, run, '刷新中…');
+  else { try { await run(); } catch (e) { $('console-sessions').innerHTML = '<p class="muted">会话记录加载失败：' + esc(e.message) + '</p>'; } }
+}
+async function viewConsoleSession(id) {
+  try {
+    const s = await api('/api/console/sessions/' + encodeURIComponent(id));
+    const transcript = s.transcript ?? s.text ?? s.content ?? s.log ?? s.output ?? '';
+    showContent(`Console 会话 #${s.id ?? id}`,
+      consoleKvHtml(s, [['device_name', '设备'], ['username', '用户'], ['serial_port', '串口'],
+        ['baudrate', '波特率'], ['started_at', '开始'], ['ended_at', '结束'], ['status', '状态']])
+      + (transcript ? `<pre style="margin-top:10px">${esc(transcript)}</pre>`
+                     : '<p class="muted" style="margin-top:10px">该会话暂无 transcript 文本</p>'));
+  } catch (e) { toast(e.message); }
 }
 
 initAuth();

@@ -752,7 +752,7 @@ def run_playbook(key: str, device_id: int, fernet_key, username: str,
         raise ValueError(f"设备不存在：id={device_id}")
     clean_params = _validate_params(params)
     password = decrypt_text(fernet_key, device.get("password_enc", "")) if fernet_key else ""
-    transport = make_transport(device, password)
+    transport = make_transport(device, password, fernet_key=fernet_key)
     try:
         steps, conclusion, advice = _RUNNERS[key](
             transport, vendor_commands(device["vendor"]), clean_params, _thresholds())

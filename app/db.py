@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS devices (
     name TEXT NOT NULL,
     vendor TEXT NOT NULL,
     model TEXT DEFAULT '',
-    ip TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
     port INTEGER DEFAULT 22,
     username TEXT DEFAULT '',
     password_enc TEXT DEFAULT '',
@@ -49,7 +49,15 @@ CREATE TABLE IF NOT EXISTS devices (
     is_mock INTEGER DEFAULT 0,
     mock_key TEXT DEFAULT '',
     remark TEXT DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    connection_type TEXT DEFAULT 'ssh',       -- ssh | console
+    serial_port TEXT DEFAULT '',              -- Console 串口，如 COM4 / /dev/ttyUSB0
+    baudrate INTEGER DEFAULT 9600,
+    data_bits INTEGER DEFAULT 8,
+    parity TEXT DEFAULT 'N',                  -- N | E | O | M | S
+    stop_bits INTEGER DEFAULT 1,
+    enable_password_enc TEXT DEFAULT '',      -- enable/特权密码（Fernet 加密，永不回显）
+    console_new_password_enc TEXT DEFAULT ''  -- 首次登录强制改密的新密码（加密，永不回显）
 );
 CREATE TABLE IF NOT EXISTS inspections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,6 +239,31 @@ CREATE TABLE IF NOT EXISTS login_attempts (
     success INTEGER NOT NULL,
     ip TEXT DEFAULT ''
 );
+-- ===== Console（串口）接入新增表 =====
+CREATE TABLE IF NOT EXISTS console_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    username TEXT DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'terminal',    -- terminal | capture | recovery | identify
+    started_at TEXT NOT NULL,
+    ended_at TEXT DEFAULT '',
+    status TEXT DEFAULT 'running',            -- running | completed | stopped | idle_timeout | error | interrupted
+    transcript_path TEXT DEFAULT '',
+    detail TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS console_captures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    started_at TEXT NOT NULL,
+    ended_at TEXT DEFAULT '',
+    status TEXT DEFAULT 'running',            -- running | stopped | idle_timeout | error | interrupted
+    file_path TEXT DEFAULT '',
+    size INTEGER DEFAULT 0,
+    analysis_json TEXT DEFAULT '',
+    created_by TEXT DEFAULT ''
+);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -241,6 +274,15 @@ MIGRATION_COLUMNS = [
     ("devices", "status", "TEXT DEFAULT 'unknown'"),
     ("devices", "last_seen", "TEXT DEFAULT ''"),
     ("devices", "last_check", "TEXT DEFAULT ''"),
+    # Console（串口）接入：老库平滑补列，既有设备默认仍为 SSH
+    ("devices", "connection_type", "TEXT DEFAULT 'ssh'"),
+    ("devices", "serial_port", "TEXT DEFAULT ''"),
+    ("devices", "baudrate", "INTEGER DEFAULT 9600"),
+    ("devices", "data_bits", "INTEGER DEFAULT 8"),
+    ("devices", "parity", "TEXT DEFAULT 'N'"),
+    ("devices", "stop_bits", "INTEGER DEFAULT 1"),
+    ("devices", "enable_password_enc", "TEXT DEFAULT ''"),
+    ("devices", "console_new_password_enc", "TEXT DEFAULT ''"),
     ("inspections", "template_id", "INTEGER"),
     ("inspections", "trigger", "TEXT DEFAULT 'manual'"),
     ("config_backups", "source", "TEXT DEFAULT 'manual'"),
@@ -273,6 +315,8 @@ DEFAULT_SETTINGS = {
     # 探活与会话
     "health_interval_min": "5",
     "session_timeout_min": "720",
+    # Console 终端/开机日志捕获空闲超时（分钟，无数据自动断开/停止）
+    "console_idle_timeout_min": "15",
     # 光功率阈值（dBm，收光低于此值告警）
     "opt_rx_warn": "-24",
     "opt_rx_crit": "-28",
