@@ -18,6 +18,7 @@
 - password_recovery_guide(vendor)：密码恢复分步引导数据（只引导，不执行）。
 - analyze_boot_log(text)：开机日志规则版分析。
 """
+import difflib
 import ipaddress
 import re
 import time
@@ -96,8 +97,10 @@ class ByteStream(ABC):
 # ---------------------------------------------------------------------------
 # 华为/华三：用户视图 <HOST>，系统视图 [HOST]，子视图 [HOST-GigabitEthernet0/0/1]
 _BRACKET_PROMPT_RE = re.compile(
-    r"^(?:<(?P<uhost>[\w.\-]+)>|\[(?P<chost>[\w.\-]+?)(?:-(?P<sub>[A-Za-z][^\]]*))?\])$"
+    r"^(?:<(?P<uhost>[^>\r\n]{1,60})>|\[(?P<chost>[^\]\r\n]{1,60}?)(?:-(?P<sub>[A-Za-z][^\]]*))?\])$"
 )
+_GENERIC_PROMPT_RE = re.compile(
+    r"^(?P<host>[\w.\-\u4e00-\u9fff]{1,60})(?:\((?P<sub>[^)]+)\))?(?P<sym>[>#\]])$")
 # 锐捷/思科：用户模式 HOST>，特权模式 HOST#，配置模式 HOST(config)# / HOST(config-if)#
 _CISCO_PROMPT_RE = re.compile(
     r"^(?P<host>[\w.\-]+)(?:\((?P<sub>[^)]+)\))?(?P<sym>[>#])$"
@@ -122,6 +125,15 @@ def detect_prompt(text: str, vendor: str | None = None) -> dict | None:
             break
     if not candidate or len(candidate) > 80:
         return None
+    # 残留提示符与新提示符粘连时（如 <HW><HW>、Router#Router#），
+    # 只取尾部最后一个完整提示符，避免登录/同步误判超时。
+    bracket_idx = max(candidate.rfind("<"), candidate.rfind("["))
+    if bracket_idx > 0 and _BRACKET_PROMPT_RE.match(candidate[bracket_idx:]):
+        candidate = candidate[bracket_idx:]
+    else:
+        m = re.search(r"(?:^|[>#])([\w.\-]+(?:\([^)]+\))?[>#])$", candidate)
+        if m and m.start(1) > 0:
+            candidate = m.group(1)
 
     def _bracket():
         m = _BRACKET_PROMPT_RE.match(candidate)
@@ -129,10 +141,11 @@ def detect_prompt(text: str, vendor: str | None = None) -> dict | None:
             return None
         if m.group("uhost"):
             return {"prompt": candidate, "hostname": m.group("uhost"),
-                    "mode": "user", "subview": "",
+                    "mode": "user", "subview": "", "style": "bracket",
                     "vendor": vendor if vendor in ("huawei", "h3c") else ""}
         return {"prompt": candidate, "hostname": m.group("chost"),
                 "mode": "config", "subview": m.group("sub") or "",
+                "style": "bracket",
                 "vendor": vendor if vendor in ("huawei", "h3c") else ""}
 
     def _cisco():
@@ -147,14 +160,24 @@ def detect_prompt(text: str, vendor: str | None = None) -> dict | None:
         else:
             mode = "user"
         return {"prompt": candidate, "hostname": m.group("host"),
-                "mode": mode, "subview": sub,
+                "mode": mode, "subview": sub, "style": "cisco",
                 "vendor": vendor if vendor in ("ruijie", "cisco") else ""}
 
     if vendor in ("huawei", "h3c"):
-        return _bracket()
+        return _bracket() or _cisco()
     if vendor in ("ruijie", "cisco"):
-        return _cisco()
-    return _bracket() or _cisco()
+        return _cisco() or _bracket()
+    result = _bracket() or _cisco()
+    if result:
+        return result
+    m = _GENERIC_PROMPT_RE.match(candidate)
+    if not m:
+        return None
+    sub = m.group("sub") or ""
+    mode = "config" if sub or m.group("sym") == "]" else (
+        "privileged" if m.group("sym") == "#" else "user")
+    return {"prompt": candidate, "hostname": m.group("host"), "mode": mode,
+            "subview": sub, "style": "generic", "vendor": ""}
 
 
 def is_prompt_line(line: str, vendor: str | None = None) -> bool:
@@ -251,7 +274,14 @@ _AUTH_FAIL_RE = re.compile(
     r"(?i)(login invalid|authentication failed|login incorrect|login failed"
     r"|bad passwords?|password is incorrect|failed to login|invalid password"
     r"|用户名或密码错误|登录失败|认证失败)")
-_MORE_RE = re.compile(r"(?i)-{2,}\s*more\s*-{0,}.*$|<-+\s*more\s*-+>.*$")
+_MORE_RE = re.compile(
+    r"(?i)(?:-{2,}\s*more\s*-{0,}|<-+\s*more\s*-+>|\[more\]|--more--"
+    r"|press\s+(?:space|any key)\s+to\s+continue"
+    r"|按空格键继续|按任意键继续).*$")
+_COMMAND_ERROR_RE = re.compile(
+    r"(?i)(unrecognized command|unknown command|invalid input|ambiguous command"
+    r"|incomplete command|%\s*(invalid|error|unknown|ambiguous)"
+    r"|error:\s*(unrecognized|invalid|unknown)|命令.*(不识别|无效|错误))")
 
 
 def _tail_line(text: str) -> tuple[str, int]:
@@ -267,9 +297,9 @@ class ConsoleSession:
                  password: str = "", enable_password: str = "",
                  new_password: str | None = None, timeout: float = 30.0,
                  login_timeout: float = 30.0, recovery_timeout: float = 1.0,
-                 encoding: str = "utf-8"):
+                 encoding: str = "utf-8", prompt_settle_seconds: float = 0.05):
         self.stream = stream
-        self.vendor = vendor if vendor in VENDORS else "huawei"
+        self.vendor = vendor if vendor in VENDORS else "unknown"
         self.username = username or ""
         self.password = password or ""
         self.enable_password = enable_password or ""
@@ -278,11 +308,14 @@ class ConsoleSession:
         self.login_timeout = float(login_timeout)
         self.recovery_timeout = float(recovery_timeout)
         self.encoding = encoding
+        self.prompt_settle_seconds = max(0.0, float(prompt_settle_seconds))
         self.banner = ""
         self.prompt = ""
         self.hostname = ""
         self.mode = ""
         self.subview = ""
+        self.prompt_style = ""
+        self._decode_buffer = b""
         self.logged_in = False
         self.privileged = False
         self.paging_disabled = False
@@ -300,12 +333,32 @@ class ConsoleSession:
         self.stream.write(raw)
         self.last_activity = time.time()
 
+    def _decode_bytes(self, chunk: bytes) -> str:
+        """UTF-8 优先，失败回退 GB18030；跨 chunk 的半个字符先缓存。
+
+        无法解码的字节直接剔除，避免替换字符污染提示符/结构化解析。
+        """
+        data = self._decode_buffer + chunk
+        self._decode_buffer = b""
+        for encoding in (self.encoding, "gb18030"):
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError as e:
+                # 尾部不完整多字节字符留到下一 chunk；其余错误尝试下一种编码
+                if e.reason == "unexpected end of data" and e.start > 0:
+                    self._decode_buffer = data[e.start:]
+                    return data[:e.start].decode(encoding, "replace")
+                continue
+        text = data.decode(self.encoding, "replace")
+        return "".join(ch for ch in text
+                       if ch not in "\ufffd" and (ord(ch) >= 0x20 or ch in "\r\n\t"))
+
     def _read_text(self, timeout: float) -> str:
         chunk = self.stream.read_chunk(max(0.0, timeout))
         if not chunk:
             return ""
         self.last_activity = time.time()
-        return chunk.decode(self.encoding, "replace")
+        return self._decode_bytes(chunk)
 
     def read_available(self, timeout: float = 0.1) -> bytes:
         """终端直通读：优先返回状态机残留缓冲，其余直接读流。"""
@@ -334,6 +387,7 @@ class ConsoleSession:
         self.hostname = info["hostname"]
         self.mode = info["mode"]
         self.subview = info.get("subview", "")
+        self.prompt_style = info.get("style", self.prompt_style)
         if info["mode"] in ("privileged", "config"):
             self.privileged = True
 
@@ -399,6 +453,99 @@ class ConsoleSession:
             else:
                 time.sleep(0.01)
         return False
+
+    def _drain_residual_input(self, max_seconds: float = 0.6,
+                              quiet_seconds: float | None = None) -> str:
+        """发送命令前排空提示符后的残留输出，避免日志/横幅与命令粘连。
+
+        最多等待 max_seconds；连续 quiet_seconds 无新数据即认为链路已安静。
+        残留中若出现提示符则同步更新会话状态。返回被排空的文本。
+        """
+        quiet = self.prompt_settle_seconds if quiet_seconds is None else max(
+            0.0, float(quiet_seconds))
+        buf, self._pending = self._pending, ""
+        deadline = time.time() + max(0.0, float(max_seconds))
+        last_data_at = time.time()
+        while True:
+            now = time.time()
+            if now >= deadline or now - last_data_at >= quiet:
+                break
+            wait = min(0.05, deadline - now, quiet - (now - last_data_at))
+            chunk = self._read_text(max(0.0, wait))
+            if chunk:
+                buf += chunk
+                last_data_at = time.time()
+            else:
+                time.sleep(0.005)
+        if buf:
+            info = detect_prompt(buf, self.vendor)
+            if info:
+                self._update_prompt(info)
+        return buf
+
+    def _synchronize_prompt(self, timeout: float | None = None) -> str:
+        """空回车提示符同步：排空残留 -> 发空回车 -> 等新提示符 -> 再排空。
+
+        登录完成、进入特权、关闭分页前后调用，确保第一条真实命令发出时
+        设备 CLI 已稳定在提示符状态，而不是仍在输出横幅/日志。
+        """
+        self._drain_residual_input()
+        self.write(b"\r\n")
+        _text, info = self._read_until_prompt(
+            min(self.timeout, 10.0) if timeout is None else float(timeout),
+            description="提示符同步")
+        self._drain_residual_input()
+        return info["prompt"]
+
+    @staticmethod
+    def _echo_candidate(raw_text: str, prompt: str = "") -> str:
+        """提取首个非空行作为命令回显候选，并剥离提示符前缀。"""
+        normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        for line in normalized.split("\n"):
+            candidate = line.strip()
+            if not candidate:
+                continue
+            if prompt and candidate.startswith(prompt):
+                candidate = candidate[len(prompt):].strip()
+            else:
+                # <HW>display ... / [HW] display ... / Router#show ...
+                candidate = re.sub(
+                    r"^(?:<[^>]+>|\[[^\]]+\]|[\w.\-]+(?:\([^)]+\))?[>#])\s*",
+                    "", candidate)
+            return candidate.strip()
+        return ""
+
+    @classmethod
+    def _echo_status(cls, raw_text: str, command: str,
+                     prompt: str = "") -> tuple[str, str]:
+        """判定回显状态：exact / corrupted / absent，并返回回显候选。
+
+        设备关闭回显时首行通常是正常输出，不应误判；只有候选与命令高度
+        相似但不完全一致（首字符乱码/丢失/多余字符）才判 corrupted。
+        """
+        cmd = command.strip()
+        candidate = cls._echo_candidate(raw_text, prompt)
+        if candidate == cmd:
+            return "exact", candidate
+        if not candidate:
+            return "absent", candidate
+        similar = (
+            candidate.endswith(cmd[1:]) or cmd.endswith(candidate[1:])
+            or difflib.SequenceMatcher(None, candidate, cmd).ratio() >= 0.75)
+        # 回显中出现替换字符/控制字符且主体与命令相同，是串口首字节损坏的典型形态
+        has_garble = any(ord(ch) < 0x20 or ord(ch) == 0xFFFD
+                         for ch in candidate)
+        if similar or (has_garble and cmd[1:] in candidate):
+            return "corrupted", candidate
+        return "absent", candidate
+
+    @classmethod
+    def _command_echo_failed(cls, raw_text: str, command: str,
+                             prompt: str = "") -> tuple[bool, str, str]:
+        """回显损坏，或无回显且设备明确报命令错误时，判定本次发送失败。"""
+        status, candidate = cls._echo_status(raw_text, command, prompt)
+        has_error = bool(_COMMAND_ERROR_RE.search(raw_text or ""))
+        return status == "corrupted" or (status == "absent" and has_error), status, candidate
 
     # -- 登录 ---------------------------------------------------------------
     def login(self, timeout: float | None = None) -> str:
@@ -505,16 +652,31 @@ class ConsoleSession:
         identified = identify_vendor_model(self.banner)
         self.detected_vendor = identified["vendor"]
         self.detected_model = identified["model"]
+        if self.vendor == "unknown" and identified["vendor"] in VENDORS:
+            # 台账厂商未知/填错时按横幅自动适配；识别失败也不阻塞只读命令
+            self.vendor = identified["vendor"]
         self.logged_in = True
+        # 登录提示符刚出现时设备可能仍在输出横幅/日志，先空回车同步，
+        # 避免 enable/关分页/第一条业务命令与残留输出粘连而损坏首字符。
+        self._synchronize_prompt(timeout=min(timeout, 10.0))
         # 特权模式：配了 enable/super 密码才进；没配则停留在用户视图
         if self.enable_password and self.mode == "user":
             self._enter_privileged(timeout=min(timeout, 15.0))
+            self._synchronize_prompt(timeout=min(timeout, 10.0))
         self._disable_paging()
+        self._synchronize_prompt(timeout=min(timeout, 10.0))
         return self.prompt
+
+    def _vendor_command(self, mapping: dict, generic_bracket: str,
+                        generic_cisco: str) -> str:
+        if self.vendor in mapping:
+            return mapping[self.vendor]
+        return generic_bracket if self.prompt_style == "bracket" else generic_cisco
 
     def _enter_privileged(self, timeout: float = 15.0) -> None:
         """enable（锐捷/思科）/ super（华为/华三）进入特权。"""
-        cmd = ENABLE_COMMANDS[self.vendor]
+        cmd = self._vendor_command(ENABLE_COMMANDS, "super", "enable")
+        self._drain_residual_input()
         self.write(cmd + "\r\n")
         buf, deadline = "", time.time() + timeout
         password_sent = False
@@ -547,30 +709,83 @@ class ConsoleSession:
                 time.sleep(0.01)
 
     def _disable_paging(self) -> None:
-        cmd = PAGING_DISABLE_COMMANDS[self.vendor]
-        try:
-            self.write(cmd + "\r\n")
-            self._read_until_prompt(timeout=min(self.timeout, 10.0),
-                                    description="关闭分页")
-            self.paging_disabled = True
-        except ConsoleError:
-            # 关分页失败不阻断登录：后续命令靠 --More-- 自动翻页兜底
+        if self.vendor not in PAGING_DISABLE_COMMANDS:
+            # 未知厂商不乱发分页命令，靠多形态 --More-- 自动翻页兜底
             self.paging_disabled = False
+            return
+        cmd = PAGING_DISABLE_COMMANDS[self.vendor]
+        for attempt in range(2):
+            try:
+                self._drain_residual_input()
+                self.write(cmd + "\r\n")
+                text, _ = self._read_until_prompt(
+                    timeout=min(self.timeout, 10.0), description="关闭分页")
+                failed, _status, _candidate = self._command_echo_failed(
+                    text, cmd, self.prompt)
+                if not failed:
+                    self.paging_disabled = True
+                    return
+                # 关分页是会话级设置，重发安全；先同步提示符再重试一次
+                if attempt == 0:
+                    self._synchronize_prompt(timeout=min(self.timeout, 10.0))
+                    continue
+            except ConsoleError:
+                break
+        # 关分页失败不阻断登录：后续命令靠 --More-- 自动翻页兜底
+        self.paging_disabled = False
 
     # -- 命令 ---------------------------------------------------------------
-    def run_command(self, command: str, timeout: float | None = None) -> str:
+    def _effective_command_timeout(self, command: str,
+                                   timeout: float | None) -> float:
+        effective = self.timeout if timeout is None else float(timeout)
+        # 9600 波特率下完整配置可达上百 KB，60 秒可能不够；长配置命令
+        # 至少给 180 秒，且仍靠 --More-- 自动翻页兜底。
+        if re.search(r"(?i)(current-configuration|running-config|startup-config)",
+                     command or ""):
+            effective = max(effective, 180.0)
+        return effective
+
+    def _run_command_once(self, cmd: str, timeout: float) -> tuple[str, str]:
+        """发送一次命令，返回 (原始回显文本, 清理后输出)。"""
+        self._drain_residual_input(
+            quiet_seconds=min(0.03, self.prompt_settle_seconds))
+        self.write(cmd + "\r\n")
+        text, _ = self._read_until_prompt(
+            timeout, auto_confirm=True, description=f"命令 {cmd}")
+        return text, _clean_output(text, cmd)
+
+    def run_command(self, command: str, timeout: float | None = None,
+                    allow_retry: bool = False) -> str:
         """执行一条命令，返回去掉命令回显与尾部提示符的回显文本。
 
         --More-- 自动翻页；[Y/N] 确认自动应答 y（如 save 保存确认）。
+        allow_retry 只能由上层在确认命令为只读时开启：回显首字符损坏/
+        与发送命令不一致且设备报命令错误时，先同步提示符再自动重发一次。
+        变更命令绝不自动重发，避免重复执行。
         """
         if not self.logged_in:
             self.login()
         cmd = command.strip()
-        self.write(cmd + "\r\n")
-        text, _ = self._read_until_prompt(
-            self.timeout if timeout is None else float(timeout),
-            auto_confirm=True, description=f"命令 {cmd}")
-        output = _clean_output(text, cmd)
+        effective_timeout = self._effective_command_timeout(cmd, timeout)
+        text, output = self._run_command_once(cmd, effective_timeout)
+        failed, status, candidate = self._command_echo_failed(
+            text, cmd, self.prompt)
+        if failed and allow_retry:
+            self._synchronize_prompt(timeout=min(effective_timeout, 10.0))
+            text, output = self._run_command_once(cmd, effective_timeout)
+            failed, status, candidate = self._command_echo_failed(
+                text, cmd, self.prompt)
+            if failed:
+                raise ConsoleError(
+                    f"命令回显异常，已自动重发一次仍未恢复：发送 {cmd!r}，"
+                    f"设备回显 {candidate!r}（状态 {status}）。"
+                    "请检查 Console 线缆、波特率/流控与设备提示符状态后重试。"
+                    f"最后回显：{output.strip()[-300:] or '（无输出）'}")
+        elif failed:
+            raise ConsoleError(
+                f"命令回显异常且未自动重发（非只读通道）：发送 {cmd!r}，"
+                f"设备回显 {candidate!r}（状态 {status}）。"
+                f"最后回显：{output.strip()[-300:] or '（无输出）'}")
         if self.detected_vendor in ("", "unknown"):
             # 横幅可能在连接前已发出而丢失，用版本类命令回显补识别
             identified = identify_vendor_model(output)
@@ -621,10 +836,20 @@ class ConsoleSession:
                     continue
                 if self.mode != "config":
                     self._enter_config(per_cmd_timeout)
+                self._drain_residual_input(
+                    quiet_seconds=min(0.03, self.prompt_settle_seconds))
                 self.write(line.strip() + "\r\n")
                 text, _ = self._read_until_prompt(
                     per_cmd_timeout, auto_confirm=True,
                     description=f"配置命令 {line.strip()}")
+                failed, status, candidate = self._command_echo_failed(
+                    text, line.strip(), self.prompt)
+                if failed:
+                    # 变更命令绝不自动重发；立即中止，避免后续配置在未知状态继续下发
+                    raise ConsoleError(
+                        f"配置命令回显异常，已中止且未自动重发：发送 {line.strip()!r}，"
+                        f"设备回显 {candidate!r}（状态 {status}）。"
+                        "请检查 Console 线缆/波特率后人工确认设备当前配置。")
                 cleaned = _clean_output(text, line.strip())
                 outputs.append(cleaned if cleaned else line.strip())
         finally:
@@ -636,10 +861,14 @@ class ConsoleSession:
         return "\n".join(outputs)
 
     def _enter_config(self, timeout: float) -> None:
-        if self.mode == "user" and self.vendor in ("ruijie", "cisco"):
+        if self.mode == "user" and (self.vendor in ("ruijie", "cisco")
+                                    or self.prompt_style == "cisco"):
             # 思科/锐捷必须先特权才能进配置
             self._enter_privileged(timeout=min(timeout, 15.0))
-        cmd = CONFIG_ENTER_COMMANDS[self.vendor]
+        cmd = self._vendor_command(CONFIG_ENTER_COMMANDS,
+                                   "system-view", "configure terminal")
+        self._drain_residual_input(
+            quiet_seconds=min(0.03, self.prompt_settle_seconds))
         self.write(cmd + "\r\n")
         text, info = self._read_until_prompt(timeout, auto_confirm=True,
                                              description="进入配置模式")
@@ -649,7 +878,9 @@ class ConsoleSession:
                 f"{_clean_output(text, cmd)[-200:]}")
 
     def _exit_config(self, timeout: float) -> None:
-        cmd = CONFIG_EXIT_COMMANDS[self.vendor]
+        cmd = self._vendor_command(CONFIG_EXIT_COMMANDS, "return", "end")
+        self._drain_residual_input(
+            quiet_seconds=min(0.03, self.prompt_settle_seconds))
         self.write(cmd + "\r\n")
         self._read_until_prompt(min(timeout, 15.0), auto_confirm=True,
                                 description="退出配置模式")
@@ -662,8 +893,12 @@ def _clean_output(text: str, command: str) -> str:
     lines = [ln for ln in lines if not _MORE_RE.search(ln)]
     while lines and not lines[0].strip():
         lines.pop(0)
-    if lines and lines[0].strip() == command.strip():
-        lines.pop(0)
+    if lines:
+        first = re.sub(
+            r"^(?:<[^>]+>|\[[^\]]+\]|[\w.\-]+(?:\([^)]+\))?[>#])\s*",
+            "", lines[0].strip())
+        if first == command.strip():
+            lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)

@@ -529,6 +529,7 @@ class TestSerialLockAndPorts(unittest.TestCase):
                 self.timeout = 0.2
                 self._stream = make_vendor_stream("huawei", chunk_size=4096)
                 self._buf = bytearray()
+                self._write_buf = bytearray()
 
             @property
             def in_waiting(self):
@@ -542,7 +543,14 @@ class TestSerialLockAndPorts(unittest.TestCase):
                 return chunk
 
             def write(self, data):
-                self._stream.write(data)
+                # 真实 UART 按字节累积，设备在回车后才处理整行；
+                # 串口节流逐字节发送时不能把每个字节当一条命令。
+                self._write_buf += data
+                while b"\n" in self._write_buf:
+                    idx = self._write_buf.index(b"\n") + 1
+                    line = bytes(self._write_buf[:idx])
+                    del self._write_buf[:idx]
+                    self._stream.write(line)
                 return len(data)
 
             def flush(self):

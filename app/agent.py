@@ -16,6 +16,8 @@ from pathlib import Path
 
 from . import db, inspection, llm
 from .crypto import decrypt_text
+from .devices import parsers
+from .devices.command_errors import classify_device_error
 from .devices.transport import make_transport
 
 ALLOWED_PREFIXES = ("display", "show", "ping", "tracert", "traceroute")
@@ -98,6 +100,91 @@ def tool_get_device_status(ctx, args) -> str:
     }, ensure_ascii=False)
 
 
+def structured_command_result(device: dict, command: str, output: str) -> dict:
+    """只读命令工具返回：关键字段 + 错误分类 + 截断原始回显。
+
+    让模型先读 key_fields 提炼结论，原始回显只作证据引用，
+    不把大段回显倾倒进正文。解析不到明确标注 parse_status。
+    """
+    text = output or ""
+    low = (command or "").lower()
+    key_fields: dict = {}
+    parse_status = "unstructured"
+    try:
+        if "cpu" in low:
+            value = parsers.parse_cpu(text)
+            if value is not None:
+                key_fields["cpu_percent"] = value
+        if "memory" in low or "mem" in low:
+            value = parsers.parse_memory(text)
+            if value is not None:
+                key_fields["memory_percent"] = value
+        if "interface" in low:
+            ifaces = parsers.parse_interfaces(text)
+            if ifaces:
+                key_fields["interfaces_total"] = len(ifaces)
+                key_fields["interfaces_up"] = sum(
+                    1 for i in ifaces if i.get("status") == "up")
+                key_fields["interfaces_down"] = sum(
+                    1 for i in ifaces if i.get("status") != "up")
+                key_fields["interface_errors"] = sum(
+                    int(i.get("errors") or 0) for i in ifaces)
+        if "routing" in low or "route" in low:
+            routes = parsers.parse_routes(text)
+            if routes:
+                key_fields["routes"] = routes
+        if "lldp" in low:
+            neighbors = parsers.parse_lldp(text)
+            key_fields["lldp_neighbors"] = neighbors
+            key_fields["lldp_neighbor_count"] = len(neighbors)
+            key_fields["lldp_status"] = (
+                "disabled" if parsers.detect_lldp_disabled(text) else "enabled")
+        if "version" in low:
+            version = parsers.parse_version(text)
+            if version:
+                key_fields["version"] = version
+        if "environment" in low:
+            env = parsers.parse_environment(text)
+            if env:
+                key_fields["environment"] = env
+        if "log" in low:
+            logs = parsers.parse_log(text)
+            key_fields["log_anomalies"] = logs[:20]
+            key_fields["log_anomaly_count"] = len(logs)
+        if "current-configuration" in low or "running-config" in low:
+            lines = [line for line in text.splitlines() if line.strip()]
+            key_fields["config_lines"] = len(lines)
+            sysname = re.search(r"(?im)^\s*(?:sysname|hostname)\s+(\S+)", text)
+            if sysname:
+                key_fields["sysname"] = sysname.group(1)
+            key_fields["vlan_count"] = len(re.findall(
+                r"(?im)^\s*vlan\s+\d+", text))
+            key_fields["interface_config_count"] = len(re.findall(
+                r"(?im)^\s*interface\s+\S+", text))
+        if key_fields:
+            parse_status = "structured"
+    except Exception:  # noqa: BLE001 - 解析失败保留原始回显
+        parse_status = "error"
+    classification = classify_device_error(
+        text, command=command, vendor=device.get("vendor") or "")
+    status = "success"
+    if classification["category"] == "feature_disabled":
+        status = "feature_disabled"
+    elif classification["category"] != "none":
+        status = "device_error"
+    return {
+        "device": device.get("name"), "device_id": device.get("id"),
+        "vendor": device.get("vendor"), "command": command,
+        "status": status, "parse_status": parse_status,
+        "key_fields": key_fields,
+        "error_classification": classification,
+        "guidance": classification.get("suggested_action") or
+        "先用 key_fields 提炼结论，raw_excerpt 只作证据引用，不要整段复述。",
+        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
+        "raw_length": len(text),
+    }
+
+
 def tool_run_readonly_command(ctx, args) -> str:
     device = _device_or_error(args.get("device_id"))
     if not device:
@@ -123,7 +210,8 @@ def tool_run_readonly_command(ctx, args) -> str:
     finally:
         transport.close()
     db.audit(ctx["username"], "命令执行", f"设备 {device['name']} 执行只读命令：{command}")
-    return output[:8000]
+    return json.dumps(structured_command_result(device, command, output),
+                      ensure_ascii=False)
 
 
 def tool_get_config(ctx, args) -> str:
@@ -140,7 +228,17 @@ def tool_get_config(ctx, args) -> str:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return f"读取备份失败：{e}"
-    return f"备份时间 {row['created_at']}，内容如下：\n{text[:8000]}"
+    lines = [line for line in text.splitlines() if line.strip()]
+    return json.dumps({
+        "device": device["name"], "backup_time": row["created_at"],
+        "parse_status": "structured",
+        "key_fields": {"config_lines": len(lines),
+                       "vlan_count": len(re.findall(r"(?im)^\s*vlan\s+\d+", text)),
+                       "interface_config_count": len(re.findall(
+                           r"(?im)^\s*interface\s+\S+", text))},
+        "guidance": "先提炼配置要点，raw_excerpt 只作证据引用。",
+        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
+        "raw_length": len(text)}, ensure_ascii=False)
 
 
 def tool_diff_config(ctx, args) -> str:
@@ -316,7 +414,10 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 3. 你没有直接变更配置的能力。用户要求改配置时，必须用 propose_command 逐条提交变更提案（写清理由与预期影响），并明确告知用户「已提交审批，等待管理员批准」及审批单号；批准前命令不会执行，绝不声称已执行或已批准，批准后的执行结果由用户告知。多行配置请拆成单条逐个提案，或建议用户走「配置下发」流程。危险命令（reload/format/delete 等）会被服务端拦截，不要绕过。
 4. 排障时按剧本逐步查证：先 list_devices 确认设备，再查状态/跑只读命令，基于回显给根因假设与下一步建议。
 5. 用简体中文回答，简洁、具体、有数字。
-6. 若上下文附带知识库片段，优先依据片段回答并标注「（来源：文档名）」；片段与问题无关时忽略，不要硬凑。"""
+6. 若回显提示 LLDP 未开启（如 Global LLDP is not enabled），必须明确告诉用户「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居；开启 LLDP 只能用 propose_command 提案并等待审批。
+7. 若上下文附带知识库片段，优先依据片段回答并标注「（来源：文档名）」；片段与问题无关时忽略，不要硬凑。
+8. 回答结构（必须遵守，不要只贴命令回显）：先给一句话结论；再列关键发现（带具体数字，按重要性排序，多条命令结果综合归纳、去重，不逐条复述）；异常明确指出；最后给下一步建议。证据引用命令与关键行即可，原始回显已在工具卡片中可展开，正文不要倾倒大段回显。工具返回的 key_fields 是已解析关键字段，优先据此提炼；parse_status 为 unstructured/error 时明说未结构化、只能依据原始回显关键行判断。
+9. 命令报错先看工具返回的 error_classification：命令不存在就换 equivalent_command 等价只读命令重试；语法错误修正参数；权限不足明说需更高权限；视图不对换等价只读命令或走审批提案；功能未开启（如 LLDP）明说无法获取并提案开启。执行失败要说明原因与替代办法，不只贴报错原文。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -328,7 +429,7 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
     """
     status, approval_id = "ok", None
     parsed = None
-    if name == "propose_command":
+    if name in ("propose_command", "run_readonly_command", "get_config"):
         try:
             parsed = json.loads(result)
         except (ValueError, TypeError):
@@ -338,10 +439,14 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
         status = {"pending": "pending", "executed": "ok", "blocked": "blocked",
                   "forbidden": "forbidden", "failed": "error",
                   "error": "error"}.get(parsed["kind"], "ok")
+    elif isinstance(parsed, dict) and parsed.get("status") == "feature_disabled":
+        status = "warning"
+    elif isinstance(parsed, dict) and parsed.get("status") == "device_error":
+        status = "error"
     elif result.startswith(("错误", "未知工具", "命令被安全策略拦截",
                             "命令执行失败", "知识库检索失败")):
         status = "error"
-    preview = result[:300]
+    preview = result[:2500] if name == "run_readonly_command" else result[:300]
     return {"tool": name, "name": name, "args": args, "status": status,
             "result_preview": preview, "output_summary": preview,
             "approval_id": approval_id}

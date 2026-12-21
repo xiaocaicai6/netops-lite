@@ -144,6 +144,14 @@
   .tool-card.st-pending { border-left-color: #faad14; }
   .tool-card.st-blocked, .tool-card.st-error, .tool-card.st-forbidden { border-left-color: #f5222d; }
   .tool-card.st-ok, .tool-card.st-executed { border-left-color: #52c41a; }
+  .tool-card.st-warning { border-left-color: #faad14; }
+  .msg.assistant .bubble { line-height: 1.75; }
+  .msg.assistant .bubble p { margin: 4px 0; }
+  .msg.assistant .bubble ul { margin: 4px 0 4px 18px; padding: 0; }
+  .msg.assistant .bubble h1, .msg.assistant .bubble h2,
+  .msg.assistant .bubble h3 { font-size: 15px; margin: 10px 0 4px; }
+  .msg.assistant .bubble code { font-family: Consolas, monospace;
+    background: #f5f5f5; padding: 1px 5px; border-radius: 4px; }
   .tool-card code { font-family: Consolas, monospace; background: #f5f5f5; padding: 1px 6px;
     border-radius: 4px; word-break: break-all; }
   .tool-card details { margin-top: 6px; }
@@ -379,6 +387,7 @@
             <select id="rec-vendor" style="width:180px">
               <option value="huawei">华为</option><option value="h3c">华三 H3C</option>
               <option value="ruijie">锐捷</option><option value="cisco">思科 Cisco</option>
+      <option value="unknown">未知/其他厂商（自动适配）</option>
             </select>
             <button class="btn-ghost" onclick="loadRecoverySteps(this)">查看恢复步骤</button>
             <span class="muted">发送步骤到当前所选 Console 设备；请先断开终端连接，避免串口占用。</span>
@@ -483,6 +492,7 @@
               <select id="deploy-draft-vendor" style="width:140px">
                 <option value="huawei">华为</option><option value="h3c">华三 H3C</option>
                 <option value="ruijie">锐捷</option><option value="cisco">思科 Cisco</option>
+      <option value="unknown">未知/其他厂商（自动适配）</option>
               </select>
               <button class="btn-ghost" onclick="draftConfig(this)">AI 生成草案</button>
             </div>
@@ -519,6 +529,7 @@
             <span class="muted" id="topology-hint"></span>
           </div>
           <p class="muted" style="margin-bottom:8px">滚轮缩放、拖拽节点移动、点击节点看详情。链路颜色：<span style="color:#389e0d">绿=up</span> / <span style="color:#cf1322">红=down</span> / <span style="color:#888">灰=unknown</span>。</p>
+          <div id="topology-warnings"></div>
           <div id="topology-wrap">
             <div id="topology-svg-box"></div>
             <div id="topology-side" class="card"></div>
@@ -906,6 +917,7 @@
     <select id="dev-vendor">
       <option value="huawei">华为</option><option value="h3c">华三 H3C</option>
       <option value="ruijie">锐捷</option><option value="cisco">思科 Cisco</option>
+      <option value="unknown">未知/其他厂商（自动适配）</option>
     </select>
     <label>型号</label><input id="dev-model" placeholder="如：S12700E">
     <label>连接方式</label>
@@ -1690,6 +1702,13 @@ async function showReport(id) {
         html += '<p style="margin-top:10px"><span class="tag tag-ok">未发现异常</span></p>';
       }
       const raw = parseMaybeJson(d.raw, {}) || {};
+      const parseStatus = data.parse_status || {};
+      const unstructured = Object.entries(parseStatus)
+        .filter(([, v]) => v === 'unstructured' || v === 'error')
+        .map(([k]) => ITEM_LABELS[k] || k);
+      if (unstructured.length) {
+        html += `<div class="anomaly warn">未结构化采集项：${esc(unstructured.join('、'))}（原始回显已保留在下方，不影响其它采集项）</div>`;
+      }
       html += `<details style="margin-top:10px"><summary class="muted">原始回显（点击展开）</summary>` +
         Object.entries(raw).map(([k, v]) =>
           `<p class="muted" style="margin-top:8px">${esc(ITEM_LABELS[k] || k)}</p><pre>${esc(v)}</pre>`).join('') + '</details></div>';
@@ -2164,7 +2183,7 @@ async function rollbackDeployJob(id, deviceId) {
 }
 
 /* ===== 拓扑图 ===== */
-let topoData = {nodes: [], links: []};
+let topoData = {nodes: [], links: [], warnings: []};
 let topoPos = {};
 let topoView = {k: 1, tx: 0, ty: 0};
 let topoSelected = null;
@@ -2174,7 +2193,7 @@ function topoNodeById(id) { return topoData.nodes.find(n => String(n.id) === Str
 async function loadTopology() {
   try {
     const topo = await api('/api/topology');
-    topoData = {nodes: topo.nodes || [], links: topo.links || []};
+    topoData = {nodes: topo.nodes || [], links: topo.links || [], warnings: topo.warnings || []};
     $('topology-hint').textContent = topo.based_on_inspection
       ? `基于巡检 #${topo.based_on_inspection} 的 LLDP 数据` : '尚无巡检数据，先执行一键巡检';
     layoutTopology();
@@ -2219,7 +2238,38 @@ function layoutTopology() {
     }
   }
 }
+function renderTopologyWarnings() {
+  const el = $('topology-warnings');
+  if (!el) return;
+  const warnings = topoData.warnings || [];
+  el.innerHTML = warnings.length ? warnings.map(w => `
+    <div class="card" style="border-left:4px solid #faad14;background:#fffbe6;margin-bottom:10px">
+      <b>LLDP 未开启</b>
+      <div>${esc(w.message || '设备未开启 LLDP，拓扑无法自动发现。')}</div>
+      <div class="muted">${esc(w.hint || '')}</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn btn-sm write-only" onclick="proposeLldpEnable(${Number(w.device_id)}, '${esc(w.suggested_command || 'lldp enable')}')">提案开启 LLDP（需审批）</button>
+        <span class="muted">只生成待审批单，管理员批准后才执行，不会自动开启。</span>
+      </div>
+    </div>`).join('') : '';
+}
+async function proposeLldpEnable(deviceId, command) {
+  if (!confirm(`确认提交审批提案：在设备上执行「${command}」开启 LLDP？\n\n这只会生成待审批单，管理员批准后才执行。`)) return;
+  try {
+    const r = await postJson('/api/approvals', {
+      device_id: deviceId, command, source: 'manual',
+      context: '拓扑自动发现需要开启 LLDP（巡检回显提示 LLDP 未开启）',
+    });
+    if (r.kind === 'pending') {
+      toast(`已生成审批单 #${r.approval_id}，请到智能运维工作台审批`);
+      refreshApprovalBadge();
+    } else {
+      toast(r.reason || ('提案结果：' + (r.kind || '未知')));
+    }
+  } catch (e) { toast(e.message); }
+}
 function renderTopology() {
+  renderTopologyWarnings();
   const box = $('topology-svg-box');
   if (!topoData.nodes.length) {
     box.innerHTML = '<p class="muted">暂无设备，先添加设备并巡检一次</p>';
@@ -2263,7 +2313,7 @@ function renderTopology() {
         <td>${l.manual ? '手动添加' : 'LLDP 发现'}</td>
         <td><button class="btn-danger btn-sm write-only" onclick="removeTopoLink(${i})">删除链路</button></td>
       </tr>`).join('')}</tbody></table>`
-    : '<p class="muted" style="margin-top:10px">暂无链路（巡检采集 LLDP 后自动生成，也可手动添加）</p>';
+    : '<p class="muted" style="margin-top:10px">暂无链路（若上方提示 LLDP 未开启，空链路不代表无邻居；也可手动添加）</p>';
 }
 function bindTopologyEvents() {
   const svg = $('topology-svg');
@@ -2563,7 +2613,7 @@ const TOOL_LABEL = {list_devices: '查询设备台账', get_device_status: '查�
 const TOOL_STATUS = {ok: ['已完成', 'tag-ok'], executed: ['已执行', 'tag-ok'],
   pending: ['待审批', 'tag-pending'], blocked: ['已拦截', 'tag-crit'],
   forbidden: ['已拒绝（无权）', 'tag-crit'], rejected: ['已拒绝', 'tag-crit'],
-  error: ['失败', 'tag-crit'], failed: ['失败', 'tag-crit'], expired: ['已过期', 'tag-gray'],
+  error: ['失败', 'tag-crit'], failed: ['失败', 'tag-crit'], expired: ['已过期', 'tag-gray'], warning: ['需注意', 'tag-warn'],
   running: ['执行中', 'tag-info']};
 function toolClassification(t) {
   const name = t.name || t.tool;
@@ -2576,6 +2626,27 @@ function toolClassification(t) {
     return ['变更', 'tag-change'];
   }
   return ['只读查询', 'tag-info'];
+}
+
+function toolSummaryHtml(summary) {
+  if (!summary) return '';
+  try {
+    const parsed = JSON.parse(summary);
+    if (parsed && typeof parsed === 'object' && 'raw_excerpt' in parsed) {
+      const keyFields = parsed.key_fields || {};
+      const cls = parsed.error_classification || {};
+      const facts = Object.entries(keyFields)
+        .filter(([, v]) => v == null || typeof v !== 'object')
+        .map(([k, v]) => `${k}=${v}`).join('，');
+      return `${facts ? `<div style="margin-top:4px">关键字段：${esc(facts)}</div>` : ''}
+        ${cls.category && cls.category !== 'none'
+          ? `<div class="anomaly warn" style="margin-top:6px">${esc(cls.label || cls.category)}：${esc(cls.suggested_action || '')}</div>` : ''}
+        ${parsed.parse_status && parsed.parse_status !== 'structured'
+          ? `<div class="muted" style="margin-top:4px">解析状态：${esc(parsed.parse_status)}（未结构化，原始回显见下方）</div>` : ''}
+        <details><summary>原始回显（展开/收起）</summary><pre>${esc(parsed.raw_excerpt || '')}${parsed.raw_truncated ? '\n…（已截断）' : ''}</pre></details>`;
+    }
+  } catch (e) { /* 非结构化摘要按原文展示 */ }
+  return `<details><summary>输出摘要（展开/收起）</summary><pre>${esc(summary)}</pre></details>`;
 }
 function toolCardHtml(t) {
   const name = t.name || t.tool || '工具';
@@ -2595,7 +2666,7 @@ function toolCardHtml(t) {
     </div>
     ${args.command ? `<div style="margin-top:4px">命令：<code>${esc(args.command)}</code></div>` : ''}
     ${args.reason ? `<div class="muted" style="margin-top:2px">理由：${esc(args.reason)}</div>` : ''}
-    ${summary ? `<details><summary>输出摘要（展开/收起）</summary><pre>${esc(summary)}</pre></details>` : ''}
+    ${toolSummaryHtml(summary)}
     ${t.status === 'pending' && t.approval_id
       ? `<div style="margin-top:8px"><button class="btn btn-sm" data-go-approval onclick="focusApproval(${Number(t.approval_id)})">去审批</button></div>` : ''}
   </div>`;
@@ -2621,7 +2692,8 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
   if (role === 'assistant' && llmAvailable === false) {
     extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
   }
-  div.innerHTML = `<div class="bubble">${esc(text)}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
+  const body = role === 'assistant' ? renderMarkdown(text) : esc(text);
+  div.innerHTML = `<div class="bubble">${body}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
   return div;
@@ -2664,6 +2736,10 @@ async function sendChat() {
         const parsed = JSON.parse(summary);
         if (parsed && typeof parsed === 'object' && parsed.message) {
           summary = parsed.message + (parsed.output ? '\n' + parsed.output : '');
+        } else if (parsed && typeof parsed === 'object' && 'raw_excerpt' in parsed) {
+          const cls = parsed.error_classification || {};
+          summary = (cls.suggested_action ? '[提示] ' + cls.suggested_action + '\n' : '')
+            + (parsed.raw_excerpt || '');
         }
       } catch (e) { /* 原始回显摘要直接展示 */ }
       const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];

@@ -113,6 +113,12 @@ def evaluate_rules(data: dict, thresholds: dict, optical_thresholds=None) -> lis
                     "level": "warn", "category": "光功率",
                     "message": f"接口 {item.get('name', '')} 收光功率 {rx:.1f} dBm，"
                                f"低于警告阈值 {rx_warn:.0f} dBm，请检查光纤链路衰减"})
+    if data.get("lldp_status") == "disabled":
+        anomalies.append({
+            "level": "warn", "category": "LLDP",
+            "message": "设备未开启 LLDP，拓扑无法自动发现；如需自动发现，"
+                       "可在智能运维工作台让 Agent 提案开启 LLDP"
+                       "（变更命令需管理员审批，绝不自动执行）"})
     routes = data.get("routes", {}) or {}
     if routes.get("total") is not None and not routes.get("has_default"):
         anomalies.append({"level": "warn", "category": "路由",
@@ -121,6 +127,12 @@ def evaluate_rules(data: dict, thresholds: dict, optical_thresholds=None) -> lis
     if error_lines:
         anomalies.append({"level": "warn", "category": "日志",
                           "message": f"日志中发现 {len(error_lines)} 条 error/down 相关记录，最新一条：{error_lines[-1][:160]}"})
+    for item, status in (data.get("parse_status") or {}).items():
+        if status in ("unstructured", "error"):
+            anomalies.append({
+                "level": "warn", "category": "解析",
+                "message": f"采集项 {item} 未结构化（原始回显已保留，"
+                           "请人工查看；不影响其它采集项）"})
     env = data.get("environment", {}) or {}
     if env.get("temperature_c") is not None and env["temperature_c"] >= 65:
         anomalies.append({"level": "crit", "category": "温度",
@@ -134,24 +146,62 @@ def evaluate_rules(data: dict, thresholds: dict, optical_thresholds=None) -> lis
 
 
 def parse_device_data(raw: dict) -> dict:
-    """原始回显 -> 结构化数据。optical/traffic 仅在实际采集了才带字段。"""
-    raw = raw or {}
-    data = {
-        "version": parsers.parse_version(raw.get("version", "")),
-        "cpu_percent": parsers.parse_cpu(raw.get("cpu", "")),
-        "memory_percent": parsers.parse_memory(raw.get("memory", "")),
-        "interfaces": parsers.parse_interfaces(raw.get("interfaces", "")),
-        "routes": parsers.parse_routes(raw.get("routes", "")),
-        "log": parsers.parse_log(raw.get("log", "")),
-        "lldp_neighbors": parsers.parse_lldp(raw.get("lldp", "")),
-        "environment": parsers.parse_environment(raw.get("environment", "")),
-    }
-    if "optical" in raw:
-        data["optical"] = parsers.parse_optical(raw.get("optical", ""))
-    if "traffic" in raw:
-        data["traffic"] = parsers.parse_traffic_counters(raw.get("traffic", ""))
-    return data
+    """原始回显 -> 结构化数据；单项解析失败隔离，不拖垮整台巡检。
 
+    data["parse_status"][item] = structured / unstructured / error /
+    disabled / missing。未结构化时原始回显仍保留在 raw 中供人工查看。
+    """
+    raw = raw or {}
+    specs = [
+        ("version", "version", parsers.parse_version, {}),
+        ("cpu", "cpu_percent", parsers.parse_cpu, None),
+        ("memory", "memory_percent", parsers.parse_memory, None),
+        ("interfaces", "interfaces", parsers.parse_interfaces, []),
+        ("routes", "routes", parsers.parse_routes, {}),
+        ("log", "log", parsers.parse_log, []),
+        ("lldp", "lldp_neighbors", parsers.parse_lldp, []),
+        ("environment", "environment", parsers.parse_environment, {}),
+    ]
+    if "optical" in raw:
+        specs.append(("optical", "optical", parsers.parse_optical, []))
+    if "traffic" in raw:
+        specs.append(("traffic", "traffic",
+                      parsers.parse_traffic_counters, []))
+    data: dict = {}
+    parse_status: dict = {}
+    for item, field, parser, default in specs:
+        text = raw.get(item, "")
+        if item not in raw:
+            data[field] = default
+            parse_status[item] = "missing"
+            continue
+        if item == "lldp" and parsers.detect_lldp_disabled(text):
+            data[field] = []
+            parse_status[item] = "disabled"
+            continue
+        try:
+            value = parser(text or "")
+        except Exception:  # noqa: BLE001 - 单项隔离，保留原始回显
+            data[field] = default
+            parse_status[item] = "error"
+            continue
+        data[field] = value
+        empty = value in (None, [], {}) or (
+            isinstance(value, dict) and value and all(
+                v in (None, "", 0, False) for v in value.values()))
+        # 日志无异常行、LLDP 无邻居都可能是正常空结果，不误报未结构化
+        if empty and str(text or "").strip() and item not in ("log", "lldp"):
+            parse_status[item] = "unstructured"
+        else:
+            parse_status[item] = "structured"
+    data["lldp_status"] = (
+        "disabled" if parsers.detect_lldp_disabled(raw.get("lldp", ""))
+        else "enabled" if "lldp" in raw else "unknown")
+    data["lldp_message"] = (
+        "设备未开启 LLDP，拓扑无法自动发现"
+        if parsers.detect_lldp_disabled(raw.get("lldp", "")) else "")
+    data["parse_status"] = parse_status
+    return data
 
 def get_thresholds() -> dict:
     """全局阈值（含光功率），来自系统设置，缺失/非法时用默认值。"""
@@ -672,15 +722,35 @@ def build_topology() -> dict:
     node_by_id = {n["id"]: n for n in nodes}
     links = []
     seen = set()
+    warnings = []
     iface_status: dict[str, dict[str, str]] = {}
     latest = db.query_one("SELECT id FROM inspections WHERE status='done' ORDER BY id DESC")
     if latest:
         rows = db.query(
-            "SELECT device_id, device_name, data_json FROM inspection_results WHERE inspection_id=?",
+            "SELECT device_id, device_name, data_json, raw_json FROM inspection_results WHERE inspection_id=?",
             (latest["id"],),
         )
+        device_by_id = {str(d["id"]): d for d in devices}
         for row in rows:
             data = db.loads(row["data_json"], {})
+            raw = db.loads(row.get("raw_json") or "{}", {})
+            if data.get("lldp_status") == "disabled" or \
+                    parsers.detect_lldp_disabled(raw.get("lldp", "")):
+                device = device_by_id.get(str(row["device_id"]), {})
+                vendor = device.get("vendor") or ""
+                command = parsers.lldp_enable_command(vendor)
+                warnings.append({
+                    "device_id": row["device_id"],
+                    "device_name": row["device_name"],
+                    "vendor": vendor,
+                    "kind": "lldp_disabled",
+                    "message": f"设备 {row['device_name']} 未开启 LLDP，"
+                               "拓扑无法自动发现（空链路不代表无邻居）。",
+                    "suggested_command": command,
+                    "approval_required": True,
+                    "hint": f"可提案执行 {command} 开启 LLDP"
+                            "（系统自动进入配置视图，须管理员审批后才执行）。",
+                })
             iface_status[str(row["device_id"])] = {
                 i.get("name", ""): i.get("status", "")
                 for i in data.get("interfaces", []) or []
@@ -763,5 +833,5 @@ def build_topology() -> dict:
                          if ln["source"] not in hidden and ln["target"] not in hidden]
                 for nid in hidden:
                     node_by_id.pop(nid, None)
-    return {"nodes": nodes, "links": links,
+    return {"nodes": nodes, "links": links, "warnings": warnings,
             "based_on_inspection": latest["id"] if latest else None}

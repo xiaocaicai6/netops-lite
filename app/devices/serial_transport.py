@@ -11,6 +11,7 @@
 
 pyserial 延迟导入：未安装时 SSH/Mock 功能不受影响，只有打开真实串口才报错。
 """
+import os
 import threading
 import time
 import uuid
@@ -113,10 +114,16 @@ def serial_port_in_use(port: str) -> bool:
 # pyserial 字节流适配
 # ---------------------------------------------------------------------------
 class SerialStream(ByteStream):
-    """把 pyserial Serial 对象适配为 console_protocol.ByteStream。"""
+    """把 pyserial Serial 对象适配为 console_protocol.ByteStream。
 
-    def __init__(self, serial_obj):
+    char_delay 为逐字节发送间隔（秒）：USB 转串口整行突发写入时，
+    个别设备 CLI 可能丢/损坏首字节，默认 2ms 节流；可用环境变量
+    NETOPS_SERIAL_CHAR_DELAY_MS 或设备字段 char_delay_ms 调整（0 关闭）。
+    """
+
+    def __init__(self, serial_obj, char_delay: float = 0.002):
         self._ser = serial_obj
+        self.char_delay = max(0.0, float(char_delay))
 
     def read_chunk(self, timeout: float) -> bytes:
         try:
@@ -136,8 +143,15 @@ class SerialStream(ByteStream):
 
     def write(self, data: bytes) -> None:
         try:
-            self._ser.write(data)
-            self._ser.flush()
+            if self.char_delay > 0 and len(data) > 1:
+                for idx, byte in enumerate(data):
+                    self._ser.write(bytes([byte]))
+                    self._ser.flush()
+                    if idx + 1 < len(data):
+                        time.sleep(self.char_delay)
+            else:
+                self._ser.write(data)
+                self._ser.flush()
         except Exception as e:  # noqa: BLE001
             raise TransportError(f"串口写入失败（线缆可能已拔出）：{e}") from e
 
@@ -179,6 +193,17 @@ def _serial_params(device: dict) -> dict:
             "parity": parity, "stop_bits": stop_bits}
 
 
+def _serial_char_delay(device: dict) -> float:
+    raw = device.get("char_delay_ms")
+    if raw is None:
+        raw = os.environ.get("NETOPS_SERIAL_CHAR_DELAY_MS", "2")
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError):
+        ms = 2.0
+    return min(max(ms, 0.0), 20.0) / 1000.0
+
+
 def _open_serial_stream(device: dict, serial_factory=None) -> SerialStream:
     """打开真实串口。serial_factory 供测试注入，签名同 serial.Serial 关键字参数。"""
     params = _serial_params(device)
@@ -188,7 +213,7 @@ def _open_serial_stream(device: dict, serial_factory=None) -> SerialStream:
         except Exception as e:  # noqa: BLE001
             raise TransportError(
                 f"打开串口 {params['port']} 失败：{e}") from e
-        return SerialStream(ser)
+        return SerialStream(ser, char_delay=_serial_char_delay(device))
     try:
         import serial
     except Exception as e:  # noqa: BLE001
@@ -223,7 +248,7 @@ def _open_serial_stream(device: dict, serial_factory=None) -> SerialStream:
             f"打开串口 {params['port']}（{params['baudrate']} "
             f"{params['data_bits']}{params['parity']}{params['stop_bits']:g}）"
             f"失败：{message}{hint}") from e
-    return SerialStream(ser)
+    return SerialStream(ser, char_delay=_serial_char_delay(device))
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +324,7 @@ class _ConsoleTransportBase(Transport):
         try:
             stream = self._open_stream()
             session = ConsoleSession(
-                stream, vendor=self.device.get("vendor") or "huawei",
+                stream, vendor=self.device.get("vendor") or "unknown",
                 username=self._default_username(),
                 password=self._default_password(),
                 enable_password=self.enable_password,
@@ -322,14 +347,31 @@ class _ConsoleTransportBase(Transport):
         self.last_activity = time.time()
         return session
 
+    @staticmethod
+    def _is_disconnect(error: Exception) -> bool:
+        text = str(error).lower()
+        return isinstance(error, OSError) or any(
+            token in text for token in (
+                "串口", "serial", "断开", "closed", "disconnect",
+                "device disconnected", "input/output error", "会话已关闭"))
+
     def run_command(self, command: str) -> str:
-        session = self._connect()
-        try:
-            return session.run_command(command)
-        except ConsoleError as e:
-            raise TransportError(str(e)) from e
-        finally:
-            self.last_activity = time.time()
+        # Transport.run_command 按契约只承载只读命令：回显损坏可重发，
+        # 会话异常断开可自动重连一次并恢复上下文；变更命令不走这里。
+        last_error = None
+        for attempt in range(2):
+            session = self._connect()
+            try:
+                return session.run_command(command, allow_retry=True)
+            except (ConsoleError, TransportError, OSError) as e:
+                last_error = e
+                if attempt == 0 and self._is_disconnect(e):
+                    self.close()
+                    continue
+                raise TransportError(str(e)) from e
+            finally:
+                self.last_activity = time.time()
+        raise TransportError(str(last_error))
 
     def send_config(self, lines: list[str]) -> str:
         session = self._connect()
@@ -708,10 +750,11 @@ class RawConsoleSession:
         self.last_activity = time.time()
         return prompt
 
-    def run_command(self, command: str) -> str:
+    def run_command(self, command: str, allow_retry: bool = True) -> str:
+        """结构化只读命令（识别/校验等）；默认允许回显损坏时重发一次。"""
         self._check_idle()
         try:
-            return self.session.run_command(command)
+            return self.session.run_command(command, allow_retry=allow_retry)
         except ConsoleError as e:
             raise TransportError(str(e)) from e
         finally:
@@ -794,7 +837,7 @@ def make_raw_console(device: dict, password: str = "",
         else:
             stream = _open_serial_stream(device, serial_factory)
         session = ConsoleSession(
-            stream, vendor=device.get("vendor") or "huawei",
+            stream, vendor=device.get("vendor") or "unknown",
             username=username, password=effective_password,
             enable_password=enable_password or "", new_password=new_password,
             timeout=command_timeout, login_timeout=login_timeout)

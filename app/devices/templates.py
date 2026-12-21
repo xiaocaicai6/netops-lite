@@ -85,6 +85,27 @@ VENDORS = {
             "config": "show running-config",
         },
     },
+    "unknown": {
+        "label": "未知/其他厂商",
+        "netmiko_type": "generic",
+        "commands": {
+            "version": "display version",
+            "cpu": "display cpu-usage",
+            "memory": "display memory-usage",
+            "interfaces": "display interface brief",
+            "routes": "display ip routing-table",
+            "log": "display logbuffer",
+            "lldp": "display lldp neighbor brief",
+            "environment": "display environment",
+            "traffic": "display interface",
+            "optical": "display transceiver diagnosis interface",
+            "dhcp": "display dhcp server statistics",
+            "stp": "display stp brief",
+            "arp": "display arp all",
+            "mac": "display mac-address",
+            "config": "display current-configuration",
+        },
+    },
 }
 
 # 巡检采集项顺序（config 单独走备份流程，不进巡检）
@@ -92,7 +113,7 @@ INSPECTION_ITEMS = ["version", "cpu", "memory", "interfaces", "routes", "log", "
 
 
 def vendor_commands(vendor: str) -> dict:
-    return VENDORS.get(vendor, VENDORS["huawei"])["commands"]
+    return VENDORS.get(vendor, VENDORS["unknown"])["commands"]
 
 # 全部可采集项（巡检模板可勾选；config 走备份流程不进巡检）
 ITEM_LABELS = {

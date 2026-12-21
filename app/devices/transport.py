@@ -5,6 +5,7 @@
 只读命令走 run_command；配置变更只能走 send_config（下发流程专用，
 对话助手与巡检永远拿不到这个通道）。
 """
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -55,6 +56,12 @@ class Transport(ABC):
         return False
 
 
+_SSH_COMMAND_ERROR_RE = re.compile(
+    r"(?i)(unrecognized command|unknown command|invalid input|ambiguous command"
+    r"|incomplete command|%\s*(invalid|error|unknown|ambiguous)"
+    r"|error:\s*(unrecognized|invalid|unknown))")
+
+
 class SSHTransport(Transport):
     def __init__(self, device: dict, password: str):
         self.device = device
@@ -66,7 +73,7 @@ class SSHTransport(Transport):
             return self._conn
         from netmiko import ConnectHandler
 
-        vendor = VENDORS.get(self.device["vendor"], VENDORS["huawei"])
+        vendor = VENDORS.get(self.device.get("vendor"), VENDORS["unknown"])
         host = self.device["ip"]
         port = int(self.device.get("port") or 22)
         # 登录前先校验主机密钥（首次自动记录指纹，变更即拒绝，
@@ -93,12 +100,56 @@ class SSHTransport(Transport):
             )
         except Exception as e:  # noqa: BLE001
             raise TransportError(f"SSH 连接失败：{e}") from e
+        self._synchronize_prompt()
         return self._conn
 
-    def run_command(self, command: str) -> str:
-        conn = self._connect()
+    def _synchronize_prompt(self) -> None:
+        """登录后空回车同步提示符，避免首条命令与横幅/日志粘连。"""
+        conn = self._conn
         try:
-            return conn.send_command(command, read_timeout=60)
+            conn.find_prompt()
+            conn.write_channel("\r\n")
+            conn.read_until_prompt(read_timeout=15)
+        except Exception as e:  # noqa: BLE001
+            self.close()
+            raise TransportError(f"SSH 登录后提示符同步失败：{e}") from e
+
+    def run_command(self, command: str) -> str:
+        """只读命令：命令错误同步后重发一次；会话断开自动重连一次。
+
+        配置变更走 send_config，绝不自动重发。
+        """
+        try:
+            return self._run_command_once(command)
+        except TransportError as e:
+            text = str(e).lower()
+            if any(token in text for token in (
+                    "断开", "closed", "disconnect", "eof", "socket",
+                    "connection reset", "broken pipe", "channel")):
+                self.close()
+                return self._run_command_once(command)
+            raise
+
+    def _run_command_once(self, command: str) -> str:
+        conn = self._connect()
+        if re.search(r"(?i)(current-configuration|running-config|"
+                     r"startup-config)", command or ""):
+            read_timeout = 180
+        elif re.search(r"(?i)^(ping|tracert|traceroute)\b", command or ""):
+            read_timeout = 120
+        elif re.search(r"(?i)(logbuffer|logging|interface|routing-table|"
+                       r"mac-address|arp)\b", command or ""):
+            read_timeout = 90
+        else:
+            read_timeout = 60
+        try:
+            output = conn.send_command(command, read_timeout=read_timeout)
+            if _SSH_COMMAND_ERROR_RE.search(output or ""):
+                self._synchronize_prompt()
+                output = conn.send_command(command, read_timeout=read_timeout)
+            return output
+        except TransportError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise TransportError(f"命令执行失败（{command}）：{e}") from e
 

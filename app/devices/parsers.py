@@ -102,6 +102,32 @@ def parse_log(text: str) -> dict:
     return {"tail": lines[-30:], "error_lines": error_lines[-10:]}
 
 
+_LLDP_DISABLED_RE = re.compile(
+    r"(?i)(global\s+lldp\s+is\s+not\s+enabled"
+    r"|lldp\s+is\s+not\s+enabled(?:\s+globally)?"
+    r"|lldp\s+is\s+disabled(?:\s+globally)?"
+    r"|lldp\s+global\s+is\s+(?:not\s+enabled|disabled)"
+    r"|%\s*lldp\s+is\s+(?:not\s+enabled|disabled)"
+    r"|lldp.*(?:未开启|未启用|已禁用|没有开启))")
+
+# 各厂商全局开启 LLDP 的单条配置命令（审批执行时传输层自动进配置视图）
+LLDP_ENABLE_COMMANDS = {
+    "huawei": "lldp enable",
+    "h3c": "lldp global enable",
+    "ruijie": "lldp run",
+    "cisco": "lldp run",
+}
+
+
+def detect_lldp_disabled(text: str) -> bool:
+    """识别四厂商 LLDP 全局未开启回显，避免把空拓扑误当正常无邻居。"""
+    return bool(text and _LLDP_DISABLED_RE.search(text))
+
+
+def lldp_enable_command(vendor: str) -> str:
+    return LLDP_ENABLE_COMMANDS.get((vendor or "").lower(), "lldp enable")
+
+
 def parse_lldp(text: str) -> list[dict]:
     """解析 LLDP 邻居：[{local_interface, neighbor, neighbor_interface}]。
 
