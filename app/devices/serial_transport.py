@@ -449,10 +449,11 @@ class _ConsoleTransportBase(Transport):
         finally:
             self.last_activity = time.time()
 
-    def execute_sequence(self, items: list[dict]) -> dict:
+    def execute_sequence(self, items: list[dict], progress_callback=None) -> dict:
         session = self._connect()
         try:
-            return session.execute_sequence(items)
+            return session.execute_sequence(
+                items, progress_callback=progress_callback)
         except ConsoleError as e:
             raise TransportError(str(e)) from e
         finally:
@@ -783,7 +784,8 @@ class MockConsoleStream(ByteStream):
                 r"port\s+link-type|port\s+default\s+vlan|switchport)\b", line)
             is_interface = bool(re.match(
                 r"(?i)(gigabitethernet|ethernet|xgigabitethernet|vlanif|loopback|"
-                r"meth|serial|tunnel|bridge-aggregation)", self._subview or ""))
+                r"meth|serial|tunnel|bridge-aggregation|port-group)",
+                self._subview or ""))
             if interface_only and not is_interface:
                 self._enqueue("            ^\r\n"
                               "Error: Unrecognized command found at '^' position.\r\n"
@@ -805,7 +807,7 @@ class MockConsoleStream(ByteStream):
                 r"protocol|transport|idle-timeout|screen-length|"
                 r"history-command|user|service-type|password|"
                 r"gateway-list|dns-list|lease|option|ssh|stelnet|telnet|"
-                r"radius-server|hwtacacs-server|undo)\b",
+                r"radius-server|hwtacacs-server|port-group|undo)\b",
                 line)
             if not known_config:
                 self._enqueue("            ^\r\n"
@@ -817,6 +819,8 @@ class MockConsoleStream(ByteStream):
             if low.startswith("sysname "):
                 self.hostname = line.split(None, 1)[1].strip() or self.hostname
                 self._subview = ""
+            elif low.startswith("port-group"):
+                self._subview = "port-group"
             elif low.startswith("interface "):
                 self._subview = line.split(None, 1)[1].strip()
             elif re.match(r"(?i)vlan\s+\d+\s*$", line):

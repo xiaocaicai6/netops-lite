@@ -11,6 +11,8 @@ v1.5 起审批单位是完整命令序列，而不是单条裸命令：
   不整段拒绝）。老审批单无 sequence_json 时兼容读取，
   批准前会重新做视图校验，缺上下文的老单不会被盲目执行。
 """
+import re
+import threading
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -18,12 +20,15 @@ from datetime import datetime, timedelta, timezone
 from . import change_window, db, platform_log
 from .command_policy import (
     RISK_LABELS,
+    apply_pipe_filters,
     classify_command as _policy_classify,
     classify_command_detail as _policy_detail,
     max_risk,
     normalize_sequence,
     parse_config_text,
+    run_readonly_with_fallback,
     sequence_commands,
+    split_pipe_segments,
 )
 from .crypto import decrypt_text
 from .devices.command_errors import classify_device_error
@@ -34,6 +39,68 @@ STATUSES = ("pending", "approved", "rejected", "executed", "failed", "expired")
 SOURCES = ("agent", "manual")
 MAX_COMMAND_LEN = 2000
 OUTPUT_LIMIT = 16000
+
+# v2.1 审批执行进度（进程内）：批准后同步执行期间，前端轮询
+# GET /api/approvals/{id} 即可看到第 X/共 Y 行与当前命令，
+# 不再「批准完不知道执行完没有」。
+_progress_lock = threading.Lock()
+_execution_progress: dict[int, dict] = {}
+
+
+def _set_progress(approval_id, **fields):
+    with _progress_lock:
+        current = _execution_progress.get(int(approval_id), {})
+        current.update(fields)
+        _execution_progress[int(approval_id)] = current
+
+
+def _clear_progress(approval_id):
+    with _progress_lock:
+        _execution_progress.pop(int(approval_id), None)
+
+
+def execution_progress(approval_id) -> dict:
+    with _progress_lock:
+        return dict(_execution_progress.get(int(approval_id), {}))
+
+
+def build_execution_summary(approval_id, device_name, execution,
+                            error="") -> dict:
+    """人话完成汇总：成功行数/失败位置与原因/校验结果。"""
+    lines = execution.get("lines") or []
+    executed = [l for l in lines if l.get("status") == "executed"]
+    failed = next((l for l in lines if l.get("status") == "failed"), None)
+    skipped = [l for l in lines if l.get("status") == "skipped"]
+    verification = execution.get("verification") or []
+    checks = []
+    for check in verification:
+        checks.append({
+            "command": check.get("command"),
+            "status": check.get("status"),
+            "note": check.get("summary_note") or check.get("error") or "",
+        })
+    if error or failed:
+        stopped = execution.get("stopped_at")
+        headline = (f"审批单 #{approval_id} 执行失败：成功 {len(executed)} 行"
+                    + (f"，停在第 {stopped} 行「{failed.get('command') if failed else ''}」"
+                       if stopped else "")
+                    + (f"，{len(skipped)} 行未执行" if skipped else ""))
+        detail = error or (failed.get("error") if failed else "")
+    else:
+        headline = (f"审批单 #{approval_id} 已执行完成：{device_name} "
+                    f"成功 {len(executed)}/{len(lines)} 行")
+        detail = ""
+    for check in checks:
+        if check["status"] == "passed":
+            headline += f"；校验通过（{check['command']}"
+            headline += f"，{check['note']}）" if check["note"] else "）"
+        else:
+            headline += f"；校验需注意（{check['command']}：{check['note'] or '结果与预期不符，请人工核对'}）"
+    return {"headline": headline, "detail": detail,
+            "executed_count": len(executed), "total_count": len(lines),
+            "failed_count": 1 if failed else 0,
+            "skipped_count": len(skipped), "checks": checks,
+            "success": not (error or failed)}
 
 
 class ApprovalError(Exception):
@@ -151,7 +218,8 @@ def _is_disconnect_text(text: str) -> bool:
         "connection reset", "broken pipe", "channel", "超时"))
 
 
-def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key) -> dict:
+def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key,
+                                progress_callback=None) -> dict:
     """同一传输会话执行序列；成功后执行只读校验命令。
 
     v1.8 瞬断自愈补齐：整段序列全为只读/导航行且因传输瞬断失败时，
@@ -166,10 +234,41 @@ def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key) -> d
     for attempt in range(attempts):
         transport = _make_transport(device, fernet_key)
         try:
-            execution = transport.execute_sequence(deepcopy(items))
+            try:
+                execution = transport.execute_sequence(
+                    deepcopy(items), progress_callback=progress_callback)
+            except TypeError:
+                execution = transport.execute_sequence(deepcopy(items))
             if not execution.get("success") and attempt + 1 < attempts \
                     and _is_transport_failure(execution):
                 continue  # 只读序列瞬断：关旧传输，下一轮重连整段重发
+            # v2.1 只读管道本地过滤兜底：设备端过滤报错时拉全量本地匹配
+            if not execution.get("success") and all_readonly \
+                    and len(items) == 1:
+                command = str(items[0].get("command") or "")
+                stopped = next((l for l in execution.get("lines", [])
+                                if l.get("status") == "failed"), {})
+                category = (stopped.get("error_classification") or {}).get(
+                    "category")
+                if len(split_pipe_segments(command)) > 1 and category in (
+                        "syntax_error", "command_not_found", "unknown_error"):
+                    try:
+                        result = run_readonly_with_fallback(
+                            transport.run_command, command)
+                        if result["local_filtered"]:
+                            line = dict(items[0])
+                            line.update(status="executed",
+                                        output=result["output"],
+                                        error="", error_classification={})
+                            execution = {
+                                "success": True, "lines": [line],
+                                "stopped_at": None,
+                                "warnings": result["notes"],
+                                "cleanup": "", "final_view": {},
+                                "local_filtered": True,
+                                "filter_notes": result["notes"]}
+                    except Exception:  # noqa: BLE001 - 兜底失败保留原失败
+                        pass
             verification = []
             if execution.get("success"):
                 for command in normalized.get("verification_commands") or []:
@@ -179,10 +278,34 @@ def _execute_sequence_on_device(device: dict, normalized: dict, fernet_key) -> d
                             output, command=command, vendor=device.get("vendor") or "")
                         status = ("warning" if classification.get("category") not in
                                   (None, "", "none") else "passed")
+                        summary_note = ""
+                        vlan_match = next(
+                            (re.search(r"(?i)(?:port\s+default\s+vlan|"
+                                       r"switchport\s+access\s+vlan)\s+(\d+)",
+                                       str(item.get("command") or ""))
+                             for item in items
+                             if re.search(r"(?i)(?:port\s+default\s+vlan|"
+                                          r"switchport\s+access\s+vlan)\s+\d+",
+                                          str(item.get("command") or ""))),
+                            None)
+                        if vlan_match and status == "passed":
+                            vlan_id = vlan_match.group(1)
+                            hits = [ln for ln in (output or "").splitlines()
+                                    if re.search(rf"\b{vlan_id}\b", ln)]
+                            if hits:
+                                summary_note = (
+                                    f"校验输出中有 {len(hits)} 行提到 "
+                                    f"VLAN {vlan_id}")
+                            else:
+                                status = "warning"
+                                summary_note = (
+                                    f"校验输出未提到 VLAN {vlan_id}，"
+                                    "可能未生效，请人工核对")
                         verification.append({
                             "command": command, "status": status,
                             "output": (output or "")[:8000],
                             "error": classification.get("suggested_action") or "",
+                            "summary_note": summary_note,
                             "error_classification": classification,
                         })
                     except Exception as exc:  # noqa: BLE001 - 校验失败不否定已执行变更
@@ -257,6 +380,7 @@ def _sequence_payload(normalized: dict) -> dict:
         "risk_label": normalized.get("risk_label") or "",
         "config_mode": bool(normalized.get("config_mode")),
         "skipped_lines": normalized.get("skipped_lines") or [],
+        "impact": normalized.get("impact") or {},
     }
 
 
@@ -329,6 +453,10 @@ def _public(row: dict, now=None) -> dict:
         "risk_label": RISK_LABELS.get(risk_level, ""),
         "requires_high_risk_confirm": risk_level == "high",
         "skipped_lines": sequence.get("skipped_lines") or [],
+        "impact": sequence.get("impact") or {},
+        "progress": execution_progress(row["id"]),
+        "execution_summary": (execution.get("summary")
+                              if isinstance(execution, dict) else None),
         "source": row["source"],
         "username": row.get("username") or "",
         "context": row.get("context") or "",
@@ -463,6 +591,7 @@ def submit_command(device_id, command="", source="manual", context="",
         "can_approve": bool(normalized.get("can_approve")),
         "blocked_command": normalized.get("blocked_command") or "",
         "skipped_lines": skipped_lines,
+        "impact": normalized.get("impact") or {},
         "config_mode": config_mode,
         "change_window": window_info,
     }
@@ -673,8 +802,21 @@ def approve(approval_id, username="", fernet_key=None,
                 "proposer": current["username"], "source": current["source"]},
         ref_type="approval", ref_id=current["id"])
     execution, output, error = {}, "", ""
+    total_lines = len(normalized["items"])
+    _set_progress(current["id"], phase="running", current=0,
+                  total=total_lines, current_command="",
+                  started_at=db.now_iso(),
+                  label=f"执行中 0/{total_lines} 行")
+
+    def _progress(current_no, total, command, status):
+        _set_progress(
+            current["id"], phase="running", current=current_no,
+            total=total, current_command=command,
+            label=f"执行中 {current_no}/{total} 行：{command}")
+
     try:
-        execution = _execute_sequence_on_device(device, normalized, fernet_key)
+        execution = _execute_sequence_on_device(
+            device, normalized, fernet_key, progress_callback=_progress)
         output = _format_execution_output(execution, execution.get("verification"))
         if not execution.get("success"):
             stopped = next((line for line in execution.get("lines", [])
@@ -748,6 +890,9 @@ def approve(approval_id, username="", fernet_key=None,
                 execution["rollback_auto_note"] = \
                     f"自动回退单生成失败：{exc}，请手动提案回退"
         error = error + " " + execution.get("rollback_auto_note", "") + "。"
+    summary = build_execution_summary(
+        current["id"], current["device_name"], execution, error)
+    execution["summary"] = summary
     status = "failed" if error else "executed"
     # v1.9.1 配置漂移时序：确有变更行已执行（成功或部分成功）时，
     # 立即备份变更后配置并更新漂移基线，下次备份不误报平台外变更。
@@ -807,6 +952,7 @@ def approve(approval_id, username="", fernet_key=None,
                 "error": error[:1000]},
         ref_type="approval", ref_id=current["id"],
         duration_ms=int((time.monotonic() - started) * 1000))
+    _clear_progress(current["id"])
     approval = get_approval(current["id"])
     verification_warning = any(
         check.get("status") == "warning"
@@ -823,7 +969,8 @@ def approve(approval_id, username="", fernet_key=None,
             "rollback_sequence": approval["rollback_sequence"],
             "rollback_notes": approval["rollback_notes"],
             "rollback_approval_id": approval.get("rollback_approval_id"),
-            "output": approval["output"], "reason": reason}
+            "output": approval["output"], "reason": reason,
+            "execution_summary": summary}
 
 
 def reject(approval_id, username="", reason="") -> dict:

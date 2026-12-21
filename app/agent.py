@@ -24,6 +24,7 @@ from .command_policy import (
     config_intent,
     correction_sequence,
     parse_config_text,
+    run_readonly_with_fallback,
     split_pipe_segments,
     validate_readonly_command as _policy_validate_readonly,
 )
@@ -240,10 +241,19 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
         status = "feature_disabled"
     elif classification["category"] != "none":
         status = "device_error"
+    message = ""
+    if status == "device_error":
+        excerpt = " ".join(text.split())[:200]
+        message = (f"设备返回错误（{classification.get('label') or '执行失败'}）"
+                   + (f"：{excerpt}" if excerpt else "")
+                   + "。不要原样重发，换写法或本地过滤后再查。")
+    elif status == "feature_disabled":
+        message = classification.get("suggested_action") or "功能未开启"
     return {
         "device": device.get("name"), "device_id": device.get("id"),
         "vendor": device.get("vendor"), "command": command,
         "status": status, "parse_status": parse_status,
+        "message": message,
         "key_fields": key_fields,
         "error_classification": classification,
         "guidance": classification.get("suggested_action") or
@@ -296,20 +306,46 @@ def tool_run_readonly_command(ctx, args) -> str:
     else:
         transport = make_transport(device, password)
     try:
-        output = transport.run_command(command)
+        # v2.1：管道过滤带 ^ 锚点或设备端过滤报错时，自动拉全量本地过滤
+        result = run_readonly_with_fallback(transport.run_command, command)
+        output = result["output"]
     except Exception as e:  # noqa: BLE001
         db.audit(ctx["username"], "命令执行失败", f"设备 {device['name']} 命令 {command}：{e}")
+        occupied = "已被占用" in str(e) or "占用" in str(e)
+        if occupied:
+            return json.dumps({
+                "status": "transport_error", "device_id": device["id"],
+                "device_name": device["name"], "command": command,
+                "message": (f"串口正被终端会话占用，这条命令没发到设备：{e}"),
+                "error_classification": {
+                    "category": "serial_occupied", "label": "串口被终端占用",
+                    "suggested_action": "请用户先断开工作台终端连接，"
+                                        "再重新查询；占用期间不要连环重试"
+                                        "其他命令，都会同样失败。"},
+                "guidance": ("明确告诉用户：终端还连着串口，Agent 命令发不"
+                             "进去；请先断开终端再查。不要继续连环发只读"
+                             "命令重试，也不要把占用说成设备故障。"),
+            }, ensure_ascii=False)
         return json.dumps({
             "status": "transport_error", "device_id": device["id"],
             "device_name": device["name"], "command": command,
             "message": f"命令执行失败：{e}",
+            "error_classification": {
+                "category": "transport_error", "label": "传输/超时错误",
+                "suggested_action": "先说明影响与失败分类，再给替代查法"
+                                    "或需用户确认的点，不要堆报错原文。"},
             "guidance": "先说明影响与失败分类，再给替代查法或需用户确认的点，不要堆报错原文。",
         }, ensure_ascii=False)
     finally:
         transport.close()
     db.audit(ctx["username"], "命令执行", f"设备 {device['name']} 执行只读命令：{command}")
-    return json.dumps(structured_command_result(device, command, output),
-                      ensure_ascii=False)
+    structured = structured_command_result(device, command, output)
+    if result.get("notes"):
+        structured["filter_notes"] = result["notes"]
+        structured["local_filtered"] = bool(result.get("local_filtered"))
+        structured["guidance"] = ("；".join(result["notes"]) + " "
+                                  + structured.get("guidance", ""))
+    return json.dumps(structured, ensure_ascii=False)
 
 
 def tool_get_config(ctx, args) -> str:
@@ -459,8 +495,11 @@ def tool_propose_command(ctx, args) -> str:
     if kind == "pending":
         seq_text = " → ".join(
             item.get("command", "") for item in result.get("command_sequence") or [])
+        impact = result.get("impact") or {}
         message = (f"已提交审批，等待管理员批准（审批单 #{result['approval_id']}）。"
-                   f"完整序列：{seq_text}。批准前不会执行，绝不能声称已执行。")
+                   + (f"{impact['summary']}。" if impact.get("summary") else "")
+                   + f"完整序列：{seq_text}。批准前不会执行，绝不能声称已执行。"
+                   "回答时用一句话说清影响范围，不要逐行复述序列。")
         win = result.get("change_window") or {}
         if win.get("has_window"):
             message += (f"{win['label']}；窗外批准将被拒绝，"
@@ -498,6 +537,7 @@ def tool_propose_command(ctx, args) -> str:
         "suggested_sequence": result.get("suggested_sequence") or [],
         "missing_field": result.get("missing_field") or "",
         "change_window": result.get("change_window") or {},
+        "impact": result.get("impact") or {},
         "message": message,
         "output": (result.get("output") or "")[:1200],
         "approval": result.get("approval"),
@@ -570,7 +610,7 @@ TOOLS_SCHEMA = [
             "config_text": {"type": "string",
                 "description": "用户粘贴的整段设备配置原文（含注释/提示符/缩进均可），服务端解析为命令序列走审批"},
             "target_interface": {"type": "string",
-                "description": "接口类命令目标接口，如 Vlanif1、GigabitEthernet0/0/1"},
+                "description": "接口类命令目标接口，支持单口、范围与列表：Vlanif1、GigabitEthernet0/0/1~GigabitEthernet0/0/24、GigabitEthernet0/0/1,3,5。批量改口时填范围，服务端自动生成端口组/range 序列，不要逐口展开 98 行"},
             "target_context": {"type": "string",
                 "description": "ACL/OSPF/BGP/AAA/用户界面等目标上下文，如 acl 2000、ospf 1、vty 0 4"},
             "verification_commands": {"type": "array", "items": {"type": "string"},
@@ -598,7 +638,10 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 10. 拦截可见：工具返回 blocked/needs_input 时，必须在回答中明确说明拦了什么、为什么、怎么改或如何走审批；can_approve=true 时应改走审批提案而不是拒绝用户。绝不静默吞掉、假装执行或含糊带过。
 11. 后续命令建议：回答末尾可附一个 ```followup_commands 代码块，内含 JSON 数组（最多 2 条），每条 {"label": "按钮文案", "command": "单条命令"} 或 {"label": "...", "command_sequence": ["system-view", "...", "quit"]}（变更序列）。只读建议用户点击直接执行，变更建议点击建审批单。命令必须与设备厂商适配（华为/华三用 display，锐捷/思科用 show），不要给灾难级命令；服务端会校验，不合规的会被丢弃。正文不要复述这个代码块。
 12. 变更窗口：用户说夜里/凌晨再改、先挂着到窗口时，propose_command 带 change_window_start/end（如 00:00/06:00，本机本地时间可跨零点）；窗外批准会被服务端拒绝并保留挂单，不要声称已安排自动执行（到点只提醒，仍需管理员批准）。
-13. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
+13. 批量与范围：用户说「1~24 口」「所有接入端口」「批量」时，target_interface 填范围（如 GigabitEthernet0/0/1~GigabitEthernet0/0/24），command_sequence 只写变更行本身（如 port link-type access、port default vlan 100），服务端自动补 port-group/interface range 导航；绝不逐口展开几十行。范围不确定时先用一条只读命令确认接口清单（如 display interface brief），能查的自己查，不要反问用户能查到的信息；查不到再问。提案理由写清影响范围与数量。
+14. 只读失败处理：工具返回 serial_occupied（串口被终端占用）时，立即停止发其他命令，明确请用户断开终端后再查，不要连环重试、不要说成设备故障。管道过滤失败服务端已自动本地过滤；仍失败时换等价命令或去掉过滤拉全量本地判断，不要原样重复、不要连环发四条同类失败命令。失败原因必须在回答中用人话说明。
+15. 结合设备实际：上下文给了当前设备型号/接口/VLAN 摘要时，提案必须与之适配（接口命名、数量、已有 VLAN）；摘要缺失或过期时先只读确认再提案。少问废话：能从上下文/只读查询确定的直接做，变更走审批直接提案，只在真正缺关键信息（如目标 VLAN 号）时问一句。
+16. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -895,6 +938,47 @@ def _inspection_context(device_id) -> tuple[str, dict | None]:
     return "\n".join(lines)[:2500], latest
 
 
+def build_device_context(device: dict) -> str:
+    """当前设备结构化上下文：厂商型号/连接/接口与 VLAN 摘要（巡检数据）。
+
+    让 LLM 结合设备实际理解批量意图；无巡检数据时明示需先只读确认，
+    不编造接口清单。
+    """
+    conn = ("Console 串口 " + str(device.get("serial_port") or "未填")
+            if str(device.get("connection_type") or "").lower() == "console"
+            else "SSH " + str(device.get("ip") or "未填 IP"))
+    parts = [f"当前设备：{device.get('name')}（id={device.get('id')}，"
+             f"厂商 {device.get('vendor')}，型号 {device.get('model') or '未知'}，"
+             f"连接 {conn}）。用户说「当前设备」或粘贴配置未指明设备时，"
+             "默认指这台。"]
+    try:
+        latest = latest_inspection_result(device["id"])
+    except Exception:  # noqa: BLE001 - 上下文构建失败不阻断对话
+        latest = None
+    if latest:
+        data = latest.get("data") or {}
+        ifaces = data.get("interfaces") or []
+        if ifaces:
+            names = [str(i.get("name") or "") for i in ifaces if i.get("name")]
+            up = sum(1 for i in ifaces if i.get("status") == "up")
+            parts.append(
+                f"最近巡检（{latest.get('inspected_at')}）接口共 "
+                f"{len(ifaces)} 个、up {up} 个"
+                + (f"，接口名示例：{'、'.join(names[:8])}"
+                   + ("…" if len(names) > 8 else "") if names else "")
+                + "。批量提案的接口范围以此为准，超出此范围先只读确认。")
+        vlans = data.get("vlans") or data.get("vlan_list") or []
+        if vlans:
+            parts.append(f"已有 VLAN：{vlans}。")
+        summary = latest.get("summary") or {}
+        if summary.get("lldp_status"):
+            parts.append(f"LLDP 状态：{summary['lldp_status']}。")
+    else:
+        parts.append("该设备尚无巡检数据：涉及接口范围/VLAN 的批量提案前，"
+                     "先用只读命令确认接口清单，不要凭空假设端口数量。")
+    return "".join(parts)
+
+
 def run_agent(ctx: dict, history: list[dict], user_message: str,
               images: list[dict] | None = None,
               context: dict | None = None) -> dict:
@@ -1027,9 +1111,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     if ctx.get("device_id"):
         current = _device_or_error(ctx["device_id"])
         if current:
-            device_hint = (f"\n当前设备：{current['name']}（id={current['id']}，"
-                           f"厂商 {current.get('vendor')}）。用户说「当前设备」"
-                           "或粘贴配置未指明设备时，默认指这台。")
+            device_hint = "\n" + build_device_context(current)
     # 剧本联动（4.1）：前端一键带入的剧本结果注入上下文并明示，
     # Agent 接续分析不重查；服务端重建/脱敏/限长，不信任前端原文
     playbook_context = sanitize_playbook_context(context)

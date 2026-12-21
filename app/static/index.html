@@ -44,6 +44,8 @@
   .sidebar .logo { padding: 0 20px 14px; font-size: 16px; font-weight: 700; line-height: 1.4; }
   .sidebar .logo small { display: block; font-weight: 400; color: #8c9bab; font-size: 12px; margin-top: 4px; }
   .sidebar .who { padding: 0 20px 14px; font-size: 13px; color: #c9d4e0; border-bottom: 1px solid rgba(255,255,255,.12); margin-bottom: 8px; line-height: 1.7; }
+  .logout-link { color: #8ea6c1; font-size: 12px; text-decoration: none; margin-left: 6px; }
+  .logout-link:hover { color: #fff; text-decoration: underline; }
   .nav-item { padding: 10px 20px; cursor: pointer; font-size: 14px; color: #c9d4e0; display: flex; justify-content: space-between; align-items: center; }
   .nav-item:hover { background: rgba(255,255,255,.08); }
   .nav-item.active { background: #1668dc; color: #fff; }
@@ -321,6 +323,15 @@
   .activity-attention .activity-main { color: #7a4a00; }
   .activity-attention.is-error .activity-main { color: #a8071a; }
   .approval-row { padding: 5px 2px; }
+  .approval-impact { padding-left: 19px; color: #175ddc; font-size: 12.5px; margin: 2px 0; }
+  .approval-progress { padding-left: 19px; display: flex; align-items: center; gap: 8px; color: #175ddc; font-size: 12.5px; margin: 4px 0; }
+  .approval-progress-bar { flex: 1; height: 6px; background: #e6eefc; border-radius: 3px; overflow: hidden; }
+  .approval-progress-bar > span { display: block; height: 100%; background: #1668dc; transition: width .3s; }
+  .approval-summary { margin: 4px 0 4px 19px; padding: 7px 10px; border-radius: 6px; font-size: 13px; }
+  .approval-summary.is-ok { background: #f0f9eb; color: #1e7d32; border: 1px solid #b7e1a8; }
+  .approval-summary.is-fail { background: #fff1f0; color: #a8071a; border: 1px solid #ffa39e; }
+  .approval-check-warn { color: #a8071a; font-weight: 600; }
+  .activity-error-reason { color: #a8071a; }
   .approval-row.is-pending { background: #fffdf5; }
   .approval-row.highlight { box-shadow: inset 3px 0 #faad14; background: #fffbe6; }
   .approval-row-main { display: flex; align-items: center; gap: 6px; min-height: 28px; }
@@ -420,7 +431,6 @@
       <div class="nav-group" data-group="config"><span>配置拓扑</span></div>
       <div class="nav-group" data-group="alerts"><span>告警报表</span><span class="badge" id="alert-badge">0</span></div>
       <div class="nav-group" data-group="system"><span>系统</span></div>
-      <div class="nav-item" onclick="doLogout()">退出登录</div>
     </div>
     <div class="main">
       <div class="subtabs" id="subtabs"></div>
@@ -1827,7 +1837,8 @@ async function doLogout() {
 function applyRole() {
   document.body.classList.toggle('readonly', !isAdmin());
   document.body.classList.toggle('is-admin', isAdmin());
-  $('who-box').innerHTML = `当前用户：<b>${esc(me.username || '—')}</b><br>角色：${esc(ROLE_LABEL[me.role] || me.role || '—')}`
+  $('who-box').innerHTML = `<b>${esc(me.username || '—')}</b> · ${esc(ROLE_LABEL[me.role] || me.role || '—')}`
+    + ` <a href="#" class="logout-link" title="退出登录" onclick="doLogout();return false;">退出</a>`
     + (isAdmin() ? '' : '<br><span style="color:#faad14">只读模式：写操作已隐藏</span>');
 }
 function enterApp() {
@@ -3448,7 +3459,10 @@ function toolDetailHtml(t) {
       ? `<div>${esc(cls.label || cls.category)}${cls.suggested_action ? `：${esc(cls.suggested_action)}` : ''}</div>` : ''}
     ${parsed.parse_status && parsed.parse_status !== 'structured'
       ? `<div>解析状态：${esc(parsed.parse_status)}（未结构化）</div>` : ''}
-    ${plainSummary ? `<div>${esc(plainSummary)}</div>` : ''}
+    ${(parsed.filter_notes || []).map(n => `<div>${esc(n)}</div>`).join('')}
+    ${plainSummary ? `<div class="activity-error-reason">${esc(plainSummary)}</div>` : ''}
+    ${parsed.raw_excerpt && ['error', 'failed', 'blocked'].includes(t.status)
+      ? `<div class="muted">设备回显摘要：<code>${esc(String(parsed.raw_excerpt).slice(0, 300))}</code></div>` : ''}
     ${args.command ? '<div class="muted">完整回显见终端区与审计记录。</div>' : ''}`;
 }
 function activityStatusDot(status) {
@@ -3515,7 +3529,7 @@ function attentionActivityHtml(t) {
     convertBtn = `<button class="btn btn-xs" onclick="convertBlockedToApproval('${key}',this)">改为审批提案</button>`;
   }
   const risk = t.risk_level || parsed.risk_level || '';
-  return `<details class="activity-row activity-attention${isError ? ' is-error' : ''}"${t.status === 'blocked' ? ' open' : ''}>
+  return `<details class="activity-row activity-attention${isError ? ' is-error' : ''}" open>
     <summary>${activityStatusDot(t.status)}<span class="activity-main">${esc(clsLabel)} · ${esc(maskCommandForDisplay(readonlyToolTitle(t)))}${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</span>${riskTagHtml(risk)}<span>${esc(stLabel)}</span>${convertBtn}<span class="activity-chevron">›</span></summary>
     <div class="activity-detail">${toolDetailHtml(t)}</div>
   </details>`;
@@ -3532,7 +3546,7 @@ function maskCommandForDisplay(command) {
     .replace(/\b(community)\s+(read|write)\s+\S+/gi, '$1 $2 ***')
     .replace(/\$1[ac]\$\S+/g, '***');
 }
-const APPROVAL_STATUS = {pending: ['待审批', 'tag-pending'], approved: ['已批准', 'tag-ok'],
+const APPROVAL_STATUS = {pending: ['待审批', 'tag-pending'], approved: ['执行中', 'tag-info'],
   executed: ['已执行', 'tag-ok'], rejected: ['已拒绝', 'tag-crit'],
   failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray']};
 function approvalActionsHtml(a) {
@@ -3701,6 +3715,30 @@ function approvalMetaHtml(a) {
     </div>
   </details>`;
 }
+function approvalImpactHtml(a) {
+  const impact = a.impact || (a.sequence && a.sequence.impact) || {};
+  if (!impact.summary) return '';
+  return `<div class="approval-impact">${esc(impact.summary)}</div>`;
+}
+function approvalProgressHtml(a) {
+  const progress = a.progress || {};
+  if (a.status !== 'approved' && !progress.label) return '';
+  const pct = progress.total ? Math.round((progress.current || 0) / progress.total * 100) : 0;
+  return `<div class="approval-progress"><span class="activity-spinner"></span>
+    <span>${esc(progress.label || '执行中…')}</span>
+    <span class="approval-progress-bar"><span style="width:${pct}%"></span></span></div>`;
+}
+function approvalSummaryHtml(a) {
+  const summary = a.execution_summary
+    || (a.execution && a.execution.summary) || null;
+  if (!summary || !summary.headline) return '';
+  const checks = (summary.checks || []).map(c =>
+    `<div class="${c.status === 'passed' ? 'approval-check-ok' : 'approval-check-warn'}">`
+    + `${c.status === 'passed' ? '✓' : '⚠'} 校验 ${esc(c.command || '')}`
+    + `${c.note ? '：' + esc(c.note) : ''}</div>`).join('');
+  return `<div class="approval-summary ${summary.success ? 'is-ok' : 'is-fail'}">
+    <div>${esc(summary.headline)}</div>${checks}</div>`;
+}
 function approvalRowHtml(a, origin) {
   const cached = approvalStateCache.get(Number(a.id));
   const item = {...a, ...(cached || {})};
@@ -3718,6 +3756,9 @@ function approvalRowHtml(a, origin) {
       <span data-approval-status>${esc(label)}</span>
       ${approvalActionsHtml(item)}
     </div>
+    ${approvalImpactHtml(item)}
+    ${approvalProgressHtml(item)}
+    ${approvalSummaryHtml(item)}
     ${approvalSequenceHtml(item)}
     ${changeWindowHtml(item)}
     <div data-dryrun-result="${item.id}"></div>
@@ -5234,19 +5275,40 @@ async function performApproveApproval(id, confirmHighRisk) {
     return {ok: false, id, reason};
   }
   approvalActionInFlight.add(id);
-  updateApprovalMirrors(id, 'pending', '批准执行中…', a);
+  updateApprovalMirrors(id, 'approved', '批准执行中…',
+    {...a, progress: {label: '执行中…', current: 0,
+      total: approvalSequenceItems(a).length}});
+  /* 执行期间轮询进度：第 X/共 Y 行实时更新审批行 */
+  const progressTimer = setInterval(async () => {
+    try {
+      const fresh = await api(`/api/approvals/${id}`);
+      if (fresh && (fresh.progress || fresh.status === 'approved')) {
+        updateApprovalMirrors(id, fresh.status, '', fresh);
+      }
+    } catch (e) { /* 轮询失败不打扰，批准请求本身会返回结果 */ }
+  }, 1000);
   let finalNote = '';
   try {
     const r = await postJson(`/api/approvals/${id}/approve`,
       {confirm_high_risk: !!confirmHighRisk});
+    clearInterval(progressTimer);
     const approval = r.approval || a;
     appendApprovalTerminal(id, r, approval);
     const ok = r.kind === 'executed';
-    finalNote = ok ? '已批准并执行，输出已同步到终端区。'
+    const summary = r.execution_summary
+      || (approval.execution && approval.execution.summary) || null;
+    finalNote = summary && summary.headline ? summary.headline
+      : ok ? '已批准并执行，输出已同步到终端区。'
       : ('执行失败：' + (r.reason || ''));
-    updateApprovalMirrors(id, ok ? 'executed' : 'failed', finalNote, approval);
+    updateApprovalMirrors(id, ok ? 'executed' : 'failed', '',
+      {...approval, execution_summary: summary, progress: {}});
+    /* 完成汇总进对话区 + toast，不盯终端也知道成没成 */
+    appendChat('assistant', finalNote
+      + (summary && summary.detail && !ok ? `\n${summary.detail}` : ''));
+    toast(finalNote);
     return {ok, id, result: r, approval, reason: r.reason || ''};
   } catch (e) {
+    clearInterval(progressTimer);
     finalNote = e.message;
     updateApprovalMirrors(id, a.status || 'pending', finalNote, a);
     return {ok: false, id, reason: e.message};
@@ -5308,7 +5370,10 @@ async function approveApproval(id, btn) {
     confirmHighRisk = true;
   }
   const outcome = await performApproveApproval(id, confirmHighRisk);
-  if (!outcome.ok) toast(`审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
+  if (!outcome.ok && !outcome.result) {
+    toast(`审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
+    appendChat('assistant', `审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
+  }
   await loadApprovals(true);
   loadWorkbenchStatus(true);
   refreshApprovalBadge();

@@ -139,7 +139,7 @@ def _generic_suspicious(cmd: str, low: str):
 # 在 _judge_cn 中对关键命令单独做）
 _CN_OK_PREFIXES = (
     "system-view", "sys", "quit", "return", "save", "sysname",
-    "vlan", "interface", "description", "shutdown", "undo shutdown",
+    "vlan", "interface", "port-group", "description", "shutdown", "undo shutdown",
     "ip address", "undo ip address", "ip route-static", "undo ip route-static",
     "ospf", "bgp", "isis", "rip", "area", "network", "peer", "import-route",
     "acl", "rule", "user-interface", "authentication-mode",
@@ -247,6 +247,8 @@ def _judge_cn(vendor: str, cmd: str, low: str):
     if low in ("vlan", "interface", "description", "sysname", "acl",
                "user-interface", "local-user"):
         return _bad(f"{cmd} 缺参数")
+    if low.startswith("interface range "):
+        return _ok("批量接口范围语法合法")
     if low.startswith("interface "):
         name = cmd.split(None, 1)[1].strip()
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9\-]*(?:\d+(?:/\d+){0,3})?"
@@ -355,6 +357,8 @@ def _judge_ios(vendor: str, cmd: str, low: str):
     if low in ("vlan", "interface", "description", "hostname", "line",
                "router", "access-list"):
         return _bad(f"{cmd} 缺参数")
+    if low.startswith("interface range "):
+        return _ok("批量接口范围语法合法")
     if low.startswith("interface "):
         name = cmd.split(None, 1)[1].strip()
         if not re.fullmatch(r"[A-Za-z][A-Za-z\-]*(?:\d+(?:/\d+){0,3})?"

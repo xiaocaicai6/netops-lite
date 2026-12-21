@@ -802,7 +802,8 @@ class ConsoleSession:
         return view_from_prompt(self.prompt, self.vendor)
 
     def execute_sequence(self, items: list[dict],
-                         timeout: float | None = None) -> dict:
+                         timeout: float | None = None,
+                         progress_callback=None) -> dict:
         """在同一 Console 会话内按审批序列逐行执行。
 
         每行发送前用提示符核对视图；任一行报错/回显损坏/视图不符立即
@@ -888,6 +889,11 @@ class ConsoleSession:
                     f"第 {item.get('index')} 行提示符无法判定视图，按审批序列继续：{self.prompt}")
             item["status"] = "running"
             item["actual_view_before"] = actual_view
+            if progress_callback is not None:
+                try:
+                    progress_callback(pos + 1, len(lines), command, "running")
+                except Exception:  # noqa: BLE001 - 进度回调不影响执行
+                    pass
             effective_timeout = self._effective_command_timeout(command, per_cmd_timeout)
             try:
                 text, output = self._run_command_once(command, effective_timeout)

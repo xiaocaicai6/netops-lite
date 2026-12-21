@@ -87,7 +87,7 @@ _LOW_RISK_PREFIXES = (
     "system-view", "sys", "configure terminal", "conf t", "configure",
     "quit", "exit", "return", "end", "enable", "super", "commit",
     "screen-length", "terminal ", "history-command", "idle-timeout",
-    "exec-timeout", "logging synchronous",
+    "exec-timeout", "logging synchronous", "port-group", "interface ",
 )
 
 
@@ -196,6 +196,386 @@ def split_pipe_segments(command: str) -> list[str]:
             buf.append(ch)
     segments.append("".join(buf).strip())
     return segments
+
+
+# ------------------------------------------------------------------ 接口范围
+# v2.1 批量语义：用户说「GE0/0/1~GE0/0/24 划到 VLAN100」时，目标是
+# 一个范围，序列里逐个出现单个接口是完全正常的包含关系，绝不能判
+# 「不一致」拦截。目标接口支持单口 / 范围（~、to、-）/ 列表（逗号）。
+
+_IFACE_NAME_RE = re.compile(r"^([A-Za-z][A-Za-z\-]*?)(\d+(?:/\d+){0,3})$")
+_IFACE_ALIASES = {
+    "ge": "gigabitethernet", "gigabitethernet": "gigabitethernet",
+    "xge": "xgigabitethernet", "xgigabitethernet": "xgigabitethernet",
+    "10ge": "xgigabitethernet", "fe": "fastethernet",
+    "fastethernet": "fastethernet", "eth": "ethernet",
+    "ethernet": "ethernet", "vlanif": "vlanif", "vlan": "vlanif",
+}
+
+
+def _iface_parts(name: str) -> tuple[str, list[int]] | None:
+    match = _IFACE_NAME_RE.match(str(name or "").strip())
+    if not match:
+        return None
+    prefix, numbers = match.group(1), match.group(2)
+    return prefix, [int(n) for n in numbers.split("/")]
+
+
+def _iface_key(name: str) -> tuple[str, tuple[int, ...]] | None:
+    parts = _iface_parts(name)
+    if not parts:
+        return None
+    prefix, numbers = parts
+    return _IFACE_ALIASES.get(prefix.lower(), prefix.lower()), tuple(numbers)
+
+
+def _expand_iface_range(first: str, last: str) -> list[str] | None:
+    """展开同前缀接口范围（仅末段编号递增）；不合法返回 None。"""
+    a, b = _iface_parts(first), _iface_parts(last)
+    if not a or not b:
+        return None
+    (prefix_a, nums_a), (prefix_b, nums_b) = a, b
+    if _IFACE_ALIASES.get(prefix_a.lower(), prefix_a.lower()) != \
+            _IFACE_ALIASES.get(prefix_b.lower(), prefix_b.lower()):
+        return None
+    if len(nums_a) != len(nums_b) or nums_a[:-1] != nums_b[:-1]:
+        return None
+    if nums_b[-1] < nums_a[-1] or nums_b[-1] - nums_a[-1] > 511:
+        return None
+    head = "/".join(str(n) for n in nums_a[:-1])
+    return [prefix_a + (f"{head}/{n}" if head else str(n))
+            for n in range(nums_a[-1], nums_b[-1] + 1)]
+
+
+def parse_interface_target(text: str | None) -> dict | None:
+    """解析目标接口：单口 / 范围 / 列表。
+
+    支持 GigabitEthernet0/0/1、GigabitEthernet0/0/1~GigabitEthernet0/0/24、
+    GigabitEthernet0/0/1~24、GigabitEthernet0/0/1 to GigabitEthernet0/0/24、
+    GigabitEthernet0/0/1-24、逗号分隔列表（可含范围）。
+    返回 {kind, label, interfaces, count, first, last}；无法解析返回 None。
+    """
+    raw = str(text or "").strip().strip(",;；、")
+    if not raw:
+        return None
+    # 列表：逗号/顿号/分号分隔（接口名本身不含这些符号）
+    if re.search(r"[,;；、]", raw):
+        interfaces: list[str] = []
+        labels = []
+        for part in re.split(r"[,;；、]\s*", raw):
+            parsed = parse_interface_target(part)
+            if not parsed:
+                return None
+            interfaces.extend(parsed["interfaces"])
+            labels.append(parsed["label"])
+        if not interfaces or len(interfaces) > 512:
+            return None
+        return {"kind": "list", "label": "、".join(labels),
+                "interfaces": interfaces, "count": len(interfaces),
+                "first": interfaces[0], "last": interfaces[-1]}
+    # 范围：~ / to / -（- 仅当左侧含 / 时，避免 Eth-Trunk1 误判）
+    range_match = re.match(
+        r"^(\S+?)\s*(?:~|～|\bto\b)\s*(\S+)$", raw, re.I) or re.match(
+        r"^(\S+/\d+)\s*-\s*(\S+)$", raw)
+    if range_match:
+        first, last = range_match.group(1), range_match.group(2)
+        if _iface_parts(last) is None and last.isdigit():
+            parts = _iface_parts(first)
+            if not parts:
+                return None
+            prefix, numbers = parts
+            head = "/".join(str(n) for n in numbers[:-1])
+            last = prefix + (f"{head}/{last}" if head else last)
+        interfaces = _expand_iface_range(first, last)
+        if not interfaces:
+            return None
+        return {"kind": "range",
+                "label": f"{interfaces[0]}~{interfaces[-1]}",
+                "interfaces": interfaces, "count": len(interfaces),
+                "first": interfaces[0], "last": interfaces[-1]}
+    if _iface_parts(raw):
+        return {"kind": "single", "label": raw, "interfaces": [raw],
+                "count": 1, "first": raw, "last": raw}
+    return None
+
+
+def interface_in_target(interface: str, target_text: str | None) -> bool | None:
+    """接口是否落在目标（单口/范围/列表）内；目标无法解析返回 None。"""
+    target = parse_interface_target(target_text)
+    key = _iface_key(interface)
+    if target is None or key is None:
+        return None
+    return key in {_iface_key(name) for name in target["interfaces"]}
+
+
+def _member_runs(interfaces: list[str]) -> list[tuple[str, str]]:
+    """把接口列表压成连续段 [(first,last), ...]，供端口组命令拼写。"""
+    runs: list[tuple[str, str]] = []
+    for name in interfaces:
+        if runs:
+            prev_first, prev_last = runs[-1]
+            expanded = _expand_iface_range(prev_last, name)
+            if expanded and len(expanded) == 2:
+                runs[-1] = (prev_first, name)
+                continue
+        runs.append((name, name))
+    return runs
+
+
+def group_navigation_command(vendor: str | None, target) -> str:
+    """批量接口的进视图命令：华为 port-group、华三/锐捷/思科 interface range。"""
+    if isinstance(target, str):
+        target = parse_interface_target(target)
+    if not target:
+        return ""
+    interfaces = target["interfaces"]
+    vendor = normalize_vendor(vendor)
+    runs = _member_runs(interfaces)
+    if vendor == "huawei" or (vendor == "unknown"):
+        members = " ".join(
+            first if first == last else f"{first} to {last}"
+            for first, last in runs)
+        return f"port-group group-member {members}"
+    if vendor == "h3c":
+        members = " ".join(
+            first if first == last else f"{first} to {last}"
+            for first, last in runs)
+        return f"interface range {members}"
+    # 锐捷/思科：interface range GigabitEthernet0/0/1-24，多段逗号分隔
+    parts = []
+    for first, last in runs:
+        if first == last:
+            parts.append(first)
+        else:
+            parts.append(f"{first}-{_iface_parts(last)[1][-1]}")
+    return "interface range " + ", ".join(parts)
+
+
+def _compress_port_groups(commands: list[str], vendor: str) -> tuple[list[str], list[str]]:
+    """把逐口展开的相同配置块合并为端口组/range 短序列。
+
+    识别连续的 interface X + 相同变更行 (+quit) 块（≥3 个接口）；
+    98 行展开序列压成 5 行，审批卡一眼看清影响范围。不同 body、
+    单/双口不合并，原文保留。
+    """
+    blocks = []  # (kind, payload) kind: line | iface_block
+    i = 0
+    while i < len(commands):
+        command = commands[i]
+        match = re.match(r"(?i)interface\s+(\S+)$", command.strip())
+        if match and parse_interface_target(match.group(1)) and \
+                parse_interface_target(match.group(1))["kind"] == "single":
+            body = []
+            j = i + 1
+            while j < len(commands):
+                nxt = commands[j].strip()
+                if nxt.lower() in ("quit", "exit"):
+                    j += 1
+                    break
+                if re.match(r"(?i)interface\s+\S+$", nxt) or \
+                        nxt.lower() in ("return", "end", "system-view",
+                                        "configure terminal"):
+                    break
+                body.append(commands[j])
+                j += 1
+            if body:
+                blocks.append(("iface", match.group(1), tuple(body)))
+                i = j
+                continue
+        blocks.append(("line", command, None))
+        i += 1
+
+    merged: list[str] = []
+    notes: list[str] = []
+    i = 0
+    while i < len(blocks):
+        if blocks[i][0] == "iface":
+            j = i
+            while j < len(blocks) and blocks[j][0] == "iface" \
+                    and blocks[j][2] == blocks[i][2]:
+                j += 1
+            group = blocks[i:j]
+            if len(group) >= 3:
+                interfaces = [b[1] for b in group]
+                target = {"kind": "range" if len(_member_runs(interfaces)) == 1
+                          else "list",
+                          "label": (f"{interfaces[0]}~{interfaces[-1]}"
+                                    if len(_member_runs(interfaces)) == 1
+                                    else "、".join(interfaces)),
+                          "interfaces": interfaces, "count": len(interfaces),
+                          "first": interfaces[0], "last": interfaces[-1]}
+                nav = group_navigation_command(vendor, target)
+                merged.append(nav)
+                merged.extend(group[0][2])
+                merged.append("exit" if normalize_vendor(vendor) in IOS_VENDORS
+                              else "quit")
+                notes.append(
+                    f"已把 {len(interfaces)} 个接口（{target['label']}）的相同"
+                    f"配置合并为一条批量命令「{nav}」，效果与逐口下发一致，"
+                    "审批时确认影响范围即可。")
+                i = j
+                continue
+            for _kind, iface, body in group:
+                merged.append(f"interface {iface}")
+                merged.extend(body)
+                merged.append("exit" if normalize_vendor(vendor) in IOS_VENDORS
+                              else "quit")
+            i = j
+            continue
+        merged.append(blocks[i][1])
+        i += 1
+    return merged, notes
+
+
+def _sequence_impact(items: list[dict], target_interface: str = "") -> dict:
+    """审批卡影响范围：涉及接口范围与数量（人话摘要）。"""
+    interfaces: list[str] = []
+    seen = set()
+    for item in items or []:
+        command = str(item.get("command") or "")
+        match = re.match(r"(?i)port-group\s+group-member\s+(.+)$", command) \
+            or re.match(r"(?i)interface\s+range\s+(.+)$", command)
+        if match:
+            text = match.group(1).replace(",", " ")
+            # group-member A to B C to D / range A-24 逐段解析
+            tokens = text.split()
+            k = 0
+            while k < len(tokens):
+                if k + 2 < len(tokens) and tokens[k + 1].lower() == "to":
+                    parsed = parse_interface_target(
+                        f"{tokens[k]}~{tokens[k + 2]}")
+                    k += 3
+                else:
+                    parsed = parse_interface_target(tokens[k])
+                    k += 1
+                if parsed:
+                    for name in parsed["interfaces"]:
+                        key = _iface_key(name)
+                        if key not in seen:
+                            seen.add(key)
+                            interfaces.append(name)
+            continue
+        match = re.match(r"(?i)interface\s+(\S+)$", command)
+        if match:
+            parsed = parse_interface_target(match.group(1))
+            if parsed:
+                for name in parsed["interfaces"]:
+                    key = _iface_key(name)
+                    if key not in seen:
+                        seen.add(key)
+                        interfaces.append(name)
+    if not interfaces and target_interface:
+        parsed = parse_interface_target(target_interface)
+        if parsed:
+            interfaces = parsed["interfaces"]
+    if not interfaces:
+        return {}
+    runs = _member_runs(interfaces)
+    label = "、".join(
+        first if first == last else f"{first}~{last}"
+        for first, last in runs)
+    return {"interfaces_label": label, "interface_count": len(interfaces),
+            "summary": f"影响 {len(interfaces)} 个接口：{label}"}
+
+
+# ------------------------------------------------------------------ 管道本地过滤
+# v2.1：设备端管道过滤失败（pattern 带 ^ 锚点等正则特殊字符、旧版本
+# 不支持）时，拉全量在本地过滤，不让 Agent 连环失败。串口占用等传输
+# 失败不重试（重试只会再等一轮）。
+
+_DEVICE_ERROR_RE = re.compile(
+    r"(?i)(unrecognized command|unknown command|invalid input|"
+    r"incomplete command|ambiguous command|found at '\^' position|"
+    r"error:\s*(unrecognized|invalid|unknown|wrong)|%\s*(invalid|error))")
+
+
+def apply_pipe_filters(output: str, filters: list[str]) -> str:
+    """本地模拟 include/exclude/begin/count/section 管道过滤。"""
+    lines = (output or "").splitlines()
+    for segment in filters:
+        parts = segment.split(None, 1)
+        action = parts[0].lower() if parts else ""
+        pattern = parts[1].strip().strip("'\"") if len(parts) > 1 else ""
+        try:
+            regex = re.compile(pattern, re.I)
+            matched = lambda line: bool(regex.search(line))  # noqa: E731
+        except re.error:
+            matched = lambda line: pattern.lower() in line.lower()  # noqa: E731
+        if action == "include":
+            lines = [line for line in lines if matched(line)]
+        elif action == "exclude":
+            lines = [line for line in lines if not matched(line)]
+        elif action == "begin":
+            start = next((i for i, line in enumerate(lines) if matched(line)),
+                         len(lines))
+            lines = lines[start:]
+        elif action == "section":
+            start = next((i for i, line in enumerate(lines) if matched(line)),
+                         len(lines))
+            section = []
+            for line in lines[start:]:
+                if section and line.strip() in ("#", "!"):
+                    break
+                section.append(line)
+            lines = section
+        elif action == "count":
+            count = sum(1 for line in lines if matched(line)) if pattern \
+                else len(lines)
+            lines = [str(count)]
+    return "\n".join(lines)
+
+
+def _pipe_pattern_needs_local(command: str) -> bool:
+    """pattern 带行首/行尾锚点等设备端易报错的正则时，直接本地过滤。"""
+    for segment in split_pipe_segments(command)[1:]:
+        parts = segment.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pattern = parts[1].strip().strip("'\"")
+        if pattern.startswith("^") or pattern.endswith("$"):
+            return True
+    return False
+
+
+def run_readonly_with_fallback(run, command: str) -> dict:
+    """执行只读命令，管道过滤失败时自动本地过滤兜底。
+
+    run: callable(command)->output（异常上抛）。返回
+    {output, notes, local_filtered, attempts}。传输类异常（串口占用/
+    断开/超时）不重试，直接上抛由调用方给人话原因。
+    """
+    segments = split_pipe_segments(command)
+    if len(segments) <= 1:
+        return {"output": run(command), "notes": [],
+                "local_filtered": False, "attempts": [command]}
+    base, filters = segments[0], segments[1:]
+    if _pipe_pattern_needs_local(command):
+        output = run(base)
+        return {"output": apply_pipe_filters(output, filters),
+                "notes": ["过滤条件带 ^/$ 锚点，设备端易报错，已拉取全量"
+                          "在本地过滤（结果等价）。"],
+                "local_filtered": True, "attempts": [base]}
+    try:
+        output = run(command)
+    except Exception as exc:  # noqa: BLE001 - 仅语法类失败才本地兜底
+        if not _DEVICE_ERROR_RE.search(str(exc)):
+            raise
+        output = run(base)
+        return {"output": apply_pipe_filters(output, filters),
+                "notes": [f"设备端管道过滤报错（{str(exc)[:120]}），"
+                          "已拉取全量在本地过滤。"],
+                "local_filtered": True, "attempts": [command, base]}
+    if _DEVICE_ERROR_RE.search(output or ""):
+        full = run(base)
+        if _DEVICE_ERROR_RE.search(full or ""):
+            return {"output": output, "notes": [],
+                    "local_filtered": False, "attempts": [command, base]}
+        return {"output": apply_pipe_filters(full, filters),
+                "notes": ["设备端管道过滤报错，已拉取全量在本地过滤"
+                          "（结果等价）。"],
+                "local_filtered": True, "attempts": [command, base]}
+    return {"output": output, "notes": [], "local_filtered": False,
+            "attempts": [command]}
 
 
 def symbol_risk(command: str) -> tuple[str, str]:
@@ -471,6 +851,8 @@ def _subview_kind(sub: str) -> str:
         return "user-interface"
     if low.startswith("route-policy"):
         return "route-policy"
+    if low.startswith("port-group"):
+        return "interface"
     return "other-config"
 
 
@@ -518,6 +900,10 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
         return _view("privileged" if family == "ios" else "user")
     if low in ("enable", "super") or low.startswith(("enable ", "super ")):
         return _view("privileged")
+    match = re.match(r"(?i)port-group\s+group-member\s+(.+)$", cmd) \
+        or re.match(r"(?i)interface\s+range\s+(.+)$", cmd)
+    if match:
+        return _view("interface", match.group(1).strip())
     match = re.match(r"(?i)interface\s+(\S+)", cmd)
     if match:
         return _view("interface", match.group(1))
@@ -551,9 +937,6 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
     match = re.match(r"(?i)route-policy\s+(\S+)", cmd)
     if match:
         return _view("route-policy", match.group(1))
-    match = re.match(r"(?i)interface\s+range\s+(.+)", cmd)
-    if match:
-        return _view("interface", match.group(1).strip())
     if re.match(r"(?i)(dhcp\s+server\s+ip-pool|ip\s+pool|isis\s+\S+|"
                 r"authentication-profile\s+\S+|"
                 r"(radius-server|hwtacacs-server)\s+template\s+\S+|"
@@ -624,7 +1007,8 @@ def required_views(command: str, vendor: str | None = None) -> tuple[set[str] | 
                 r"set\s+authentication\s+password|password\b|login\b|"
                 r"exec-timeout|logging\s+synchronous)", low):
         return {"user-interface", "line", "aaa"}, "登录/用户界面配置"
-    if re.match(r"(interface\s+\S+|vlan\s+\d+\s*$|ospf\b|bgp\s+\S+|"
+    if re.match(r"(interface\s+\S+|port-group\s+group-member\b|"
+                r"vlan\s+\d+\s*$|ospf\b|bgp\s+\S+|"
                 r"router\s+(ospf|bgp)|acl\b|ip\s+access-list|route-policy\b)", low):
         return {"system"}, "进入配置子视图"
     if low in ("system-view", "sys", "configure terminal", "conf t", "configure"):
@@ -647,11 +1031,18 @@ def _exit_one_command(family: str) -> str:
 
 
 def _context_navigation(required: set[str], target_interface: str,
-                        target_context: str, family: str) -> tuple[list[str], dict | None, str]:
+                        target_context: str, family: str,
+                        vendor: str | None = None) -> tuple[list[str], dict | None, str]:
     """生成从系统视图进入目标子视图的导航行。"""
     if "interface" in required:
         if not target_interface:
             return [], None, "target_interface"
+        parsed = parse_interface_target(target_interface)
+        if parsed and parsed["count"] > 1:
+            # 批量目标走端口组/range，一条命令覆盖整个范围
+            nav = group_navigation_command(
+                vendor or ("cisco" if family == "ios" else "huawei"), parsed)
+            return [nav], _view("interface", parsed["label"]), ""
         return [f"interface {target_interface}"], _view("interface", target_interface), ""
     if "acl" in required:
         if not target_context:
@@ -735,7 +1126,8 @@ def _inverse_command(command: str, family: str) -> str:
     return ""
 
 
-def build_rollback_sequence(items: list[dict], family: str) -> tuple[list[dict], list[str]]:
+def build_rollback_sequence(items: list[dict], family: str,
+                            vendor: str | None = None) -> tuple[list[dict], list[str]]:
     """根据已规范化序列生成回退提案；无法自动反推的行明确标注。"""
     rollback: list[dict] = []
     notes: list[str] = []
@@ -773,8 +1165,17 @@ def build_rollback_sequence(items: list[dict], family: str) -> tuple[list[dict],
     for item in rollback:
         context = item["view_before"]
         if context.get("kind") == "interface" and context.get("target"):
-            raw.extend([_enter_system_command(family),
-                        f"interface {context['target']}", item["command"],
+            parsed = parse_interface_target(str(context["target"]))
+            if parsed and parsed["count"] > 1:
+                nav = group_navigation_command(
+                    vendor or ("cisco" if family == "ios" else "huawei"),
+                    parsed)
+            elif re.match(r"(?i)(port-group|interface\s+range)\b",
+                          str(context["target"])):
+                nav = str(context["target"])
+            else:
+                nav = f"interface {context['target']}"
+            raw.extend([_enter_system_command(family), nav, item["command"],
                         _exit_one_command(family), _exit_all_command(family)])
         elif context.get("kind") in ("vlan", "ospf", "bgp", "acl", "aaa",
                                      "user-interface", "line", "other-config"):
@@ -802,7 +1203,9 @@ def build_rollback_sequence(items: list[dict], family: str) -> tuple[list[dict],
                         _exit_all_command(family)])
         else:
             raw.append(item["command"])
-    normalized = normalize_sequence(raw, vendor="cisco" if family == "ios" else "huawei", _build_rollback=False)
+    normalized = normalize_sequence(
+        raw, vendor=vendor or ("cisco" if family == "ios" else "huawei"),
+        _build_rollback=False)
     if normalized.get("ok"):
         return normalized["items"], notes
     return rollback, notes + ["回退序列自动补全未完全成功，提案前请人工核对视图。"]
@@ -865,6 +1268,9 @@ def normalize_sequence(commands, vendor: str | None = None,
 
     vendor = normalize_vendor(vendor)
     family = syntax_family(vendor, cleaned)
+    # v2.1：逐口展开的相同配置合并为端口组/range（98 行 → 5 行）
+    cleaned, compress_notes = _compress_port_groups(cleaned, vendor)
+    warnings.extend(compress_notes)
     target_interface = str(target_interface or "").strip()
     target_context = str(target_context or "").strip()
     current = _view("privileged" if family == "ios" else "user")
@@ -914,26 +1320,18 @@ def normalize_sequence(commands, vendor: str | None = None,
         transition = navigation_transition(command, current, family)
         low = command.lower()
         required, rule_label = required_views(command, vendor)
-        # 显式 interface 与 target_interface 不一致时事前拦截，避免改错口。
-        iface_match = re.match(r"(?i)interface\s+(\S+)", command)
-        if iface_match and target_interface and \
-                iface_match.group(1).lower() != target_interface.lower() \
-                and config_mode:
-            warnings.append(
-                f"序列接口 {iface_match.group(1)} 与目标接口 {target_interface} "
-                "不一致，按序列原文审批，请审批时确认。")
-        elif iface_match and target_interface and \
-                iface_match.group(1).lower() != target_interface.lower():
-            return {"ok": False, "kind": "needs_input",
-                    "classification": "change",
-                    "reason": (f"序列中的接口 {iface_match.group(1)} 与目标接口 "
-                               f"{target_interface} 不一致，已事前拦截，请确认到底改哪个接口。"),
-                    "items": items, "warnings": warnings,
-                    "suggested_sequence": _suggested_sequence(
-                        command, {"interface"}, family, target_interface),
-                    "missing_field": "target_interface", "can_approve": True,
-                    "risk_level": detail.get("risk_level") or "medium",
-                    "skipped_lines": skipped_lines or []}
+        # v2.1 包含关系校验：目标是范围/列表时，序列内单个接口落在
+        # 范围内即一致，绝不拦截；真正落在范围外也只用人话提醒并
+        # 按序列原文建单，由审批确认影响范围，不硬拦。
+        iface_match = re.match(r"(?i)interface\s+(\S+)$", command)
+        if iface_match and target_interface:
+            inside = interface_in_target(iface_match.group(1),
+                                         target_interface)
+            if inside is False:
+                warnings.append(
+                    f"注意：序列里要改的接口 {iface_match.group(1)} 不在"
+                    f"声明的目标范围 {target_interface} 内。已按序列原文"
+                    "建单，批准前请确认影响范围对不对。")
         if transition is not None:
             # 进入子视图必须先在系统视图；自动补 system-view/configure terminal。
             if transition["kind"] in ("interface", "vlan", "ospf", "bgp", "acl",
@@ -969,7 +1367,8 @@ def normalize_sequence(commands, vendor: str | None = None,
                     f"「{command}」按当前{current['label']}执行，请审批时确认。")
             elif required - {"system"}:
                 nav, after, missing = _context_navigation(
-                    required, target_interface, target_context, family)
+                    required, target_interface, target_context, family,
+                    vendor=vendor)
                 if missing and config_mode:
                     # 整段配置：缺上下文行单独标出请审批确认，不整段拒绝。
                     warnings.append(
@@ -1025,7 +1424,9 @@ def normalize_sequence(commands, vendor: str | None = None,
     summary = next((item["command"] for item in items
                     if item["classification"] == "change"
                     and not item["is_navigation"]), cleaned[0])
-    rollback, rollback_notes = (build_rollback_sequence(items, family) if _build_rollback else ([], []))
+    rollback, rollback_notes = (
+        build_rollback_sequence(items, family, vendor=vendor)
+        if _build_rollback else ([], []))
     verification = []
     for command in verification_commands or []:
         command = str(command or "").strip()
@@ -1036,6 +1437,17 @@ def normalize_sequence(commands, vendor: str | None = None,
             warnings.append(f"校验命令「{command}」不是只读命令，已忽略：{reason}")
             continue
         verification.append(command)
+    # v2.1：批量划 VLAN 未带校验命令时自动补，执行完核对生效情况
+    if classification == "change" and not verification and any(
+            re.match(r"(?i)(port\s+default\s+vlan|switchport\s+access\s+vlan)\s+\d+",
+                     item["command"]) for item in items):
+        auto_check = ("show vlan brief" if family == "ios"
+                      else "display port vlan")
+        verification.append(auto_check)
+        warnings.append(
+            f"已自动加执行后校验「{auto_check}」，批准执行完会核对"
+            "VLAN 生效情况并汇总给你。")
+    impact = _sequence_impact(items, target_interface)
     overall_risk = max_risk(items)
     return {
         "ok": True, "kind": "pending" if classification == "change" else "readonly",
@@ -1048,7 +1460,7 @@ def normalize_sequence(commands, vendor: str | None = None,
         "target_interface": target_interface, "target_context": target_context,
         "summary_command": summary, "items": items, "warnings": warnings,
         "rollback_sequence": rollback, "rollback_notes": rollback_notes,
-        "verification_commands": verification,
+        "verification_commands": verification, "impact": impact,
     }
 
 
@@ -1091,7 +1503,7 @@ _CONFIG_PREFIXES = (
     "quit", "exit", "return", "end", "commit", "reset ", "delete",
     "copy ", "startup", "boot-loader", "password", "set ", "protocol",
     "transport", "idle-timeout", "screen-length", "history-command",
-    "user privilege", "service-scheme", "domain-name",
+    "user privilege", "service-scheme", "domain-name", "port-group",
 )
 _HEADER_PATTERNS = [
     re.compile(r"(?i)^!?\s*software version"),

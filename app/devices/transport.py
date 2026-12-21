@@ -11,7 +11,8 @@ import time
 from abc import ABC, abstractmethod
 from copy import deepcopy
 
-from ..command_policy import (command_timeout, split_pipe_segments,
+from ..command_policy import (apply_pipe_filters as _apply_pipe_filters,
+                              command_timeout, split_pipe_segments,
                               validate_readonly_command, view_from_prompt)
 from . import hostkeys
 from .command_errors import classify_device_error
@@ -23,6 +24,15 @@ class TransportError(Exception):
     pass
 
 
+def _notify_progress(callback, current, total, command, status):
+    if callback is None:
+        return
+    try:
+        callback(current, total, command, status)
+    except Exception:  # noqa: BLE001 - 进度回调失败不影响执行
+        pass
+
+
 class Transport(ABC):
     @abstractmethod
     def run_command(self, command: str) -> str:
@@ -32,14 +42,20 @@ class Transport(ABC):
     def send_config(self, lines: list[str]) -> str:
         """下发配置命令序列（变更通道，仅配置下发流程调用），返回回显。"""
 
-    def execute_sequence(self, items: list[dict]) -> dict:
-        """按审批序列逐行执行；具体传输应覆写以做提示符视图校验。"""
+    def execute_sequence(self, items: list[dict], progress_callback=None) -> dict:
+        """按审批序列逐行执行；具体传输应覆写以做提示符视图校验。
+
+        progress_callback(current, total, command, status) 逐行回调，
+        供审批执行进度展示；回调异常不影响执行。
+        """
         lines = [deepcopy(item) for item in (items or [])]
         for idx, item in enumerate(lines, start=1):
             item.setdefault("index", idx)
             item["status"] = "pending"
         for pos, item in enumerate(lines):
             command = str(item.get("command") or "")
+            _notify_progress(progress_callback, pos + 1, len(lines),
+                             command, "running")
             try:
                 if item.get("classification") == "readonly":
                     item["output"] = self.run_command(command)
@@ -197,7 +213,7 @@ class SSHTransport(Transport):
         except Exception:
             return str(getattr(conn, "base_prompt", "") or "")
 
-    def execute_sequence(self, items: list[dict]) -> dict:
+    def execute_sequence(self, items: list[dict], progress_callback=None) -> dict:
         """SSH 同一会话逐行执行审批序列，提示符判定视图，失败即停。"""
         conn = self._connect()
         vendor = self.device.get("vendor") or "unknown"
@@ -262,6 +278,8 @@ class SSHTransport(Transport):
                              "suggested_action": "已在发送前停住，请按完整序列重新提案。"})
             item["status"] = "running"
             item["actual_view_before"] = actual_view
+            _notify_progress(progress_callback, pos + 1, len(lines),
+                             command, "running")
             try:
                 # send_command_timing + read_until_prompt 能跟随配置子视图提示符变化；
                 # 逐行按统一超时分级等待（完整配置 180s、日志 90s、ping 按计数等）
@@ -299,37 +317,6 @@ class SSHTransport(Transport):
             self._conn = None
 
 
-def _apply_pipe_filters(output: str, filters: list[str]) -> str:
-    """演示设备模拟 include/exclude/begin/count/section 管道过滤。"""
-    lines = (output or "").splitlines()
-    for segment in filters:
-        parts = segment.split(None, 1)
-        action = parts[0].lower() if parts else ""
-        pattern = parts[1].strip().strip("'\"") if len(parts) > 1 else ""
-        try:
-            regex = re.compile(pattern, re.I)
-            matched = lambda line: bool(regex.search(line))  # noqa: E731
-        except re.error:
-            matched = lambda line: pattern.lower() in line.lower()  # noqa: E731
-        if action == "include":
-            lines = [line for line in lines if matched(line)]
-        elif action == "exclude":
-            lines = [line for line in lines if not matched(line)]
-        elif action == "begin":
-            start = next((i for i, line in enumerate(lines) if matched(line)), len(lines))
-            lines = lines[start:]
-        elif action == "section":
-            start = next((i for i, line in enumerate(lines) if matched(line)), len(lines))
-            section = []
-            for line in lines[start:]:
-                if section and line.strip() in ("#", "!"):
-                    break
-                section.append(line)
-            lines = section
-        elif action == "count":
-            count = sum(1 for line in lines if matched(line)) if pattern else len(lines)
-            lines = [str(count)]
-    return "\n".join(lines)
 
 
 # Mock 状态：同一演示设备第二次拉配置时返回变更后的版本，便于演示 diff；
@@ -465,7 +452,7 @@ class MockTransport(Transport):
                 self.state["config"] = "\n".join(new_lines) + "\n"
         return "\n".join(f"[演示模式] 已执行: {ln}" for ln in clean)
 
-    def execute_sequence(self, items: list[dict]) -> dict:
+    def execute_sequence(self, items: list[dict], progress_callback=None) -> dict:
         """演示 SSH 设备按视图状态逐行执行；裸 ip address 会真实报错。"""
         lines = [deepcopy(item) for item in (items or [])]
         for idx, item in enumerate(lines, start=1):
@@ -495,6 +482,8 @@ class MockTransport(Transport):
                               final_view=current)
                 return result
             item["actual_view_before"] = deepcopy(current)
+            _notify_progress(progress_callback, pos + 1, len(lines),
+                             command, "running")
             if item.get("classification") == "readonly":
                 item["output"] = self.run_command(command)
             elif item.get("is_navigation"):
