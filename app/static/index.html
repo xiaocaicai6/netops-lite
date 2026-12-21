@@ -109,7 +109,18 @@
   .playbook-card { cursor: pointer; border: 2px solid transparent; }
   .playbook-card:hover { border-color: #adc6ff; }
   .playbook-card.selected { border-color: #1668dc; }
-  .md-body { line-height: 1.8; font-size: 14px; }
+  .md-body { line-height: 1.7; font-size: 14px; }
+  .bubble p { margin: 5px 0; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4 { margin: 12px 0 6px; line-height: 1.35; }
+  .bubble h1 { font-size: 19px; } .bubble h2 { font-size: 17px; }
+  .bubble h3 { font-size: 15px; } .bubble h4 { font-size: 14px; }
+  .bubble ul, .bubble ol { margin: 6px 0 8px; padding-left: 22px; }
+  .bubble li { margin: 3px 0; }
+  .bubble pre { background: #111827; color: #e5e7eb; border-radius: 7px;
+    padding: 10px 12px; overflow-x: auto; line-height: 1.55; }
+  .bubble code { font-family: Consolas, monospace; }
+  .answer-details { margin-top: 8px; border-top: 1px dashed #e5e7eb; padding-top: 6px; }
+  .answer-details > summary { cursor: pointer; color: #1668dc; font-size: 13px; }
   .md-body h1 { font-size: 20px; margin: 14px 0 8px; } .md-body h2 { font-size: 17px; margin: 14px 0 8px; }
   .md-body h3 { font-size: 15px; margin: 12px 0 6px; }
   .md-body ul { padding-left: 22px; margin: 6px 0; }
@@ -215,6 +226,22 @@
   .approval-history-row { display: flex; gap: 6px; align-items: baseline; padding: 4px 2px 4px 19px;
     border-top: 1px dashed #f0f0f0; }
   .approval-history-main { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .approval-sequence { margin: 6px 0 4px 19px; border: 1px solid #f0e6c8;
+    border-radius: 7px; background: #fffdf5; padding: 7px 9px; }
+  .approval-sequence-title { font-weight: 600; color: #7a4a00; margin-bottom: 5px; }
+  .approval-seq-line { display: flex; gap: 7px; align-items: baseline; padding: 3px 0;
+    border-top: 1px dashed #f3ead2; }
+  .approval-seq-line:first-of-type { border-top: none; }
+  .approval-seq-index { color: #8c8c8c; width: 22px; flex: none; text-align: right; }
+  .approval-seq-view { color: #595959; min-width: 92px; flex: none; }
+  .approval-seq-line code { flex: 1; min-width: 0; word-break: break-all;
+    font-family: Consolas, monospace; background: #fff; padding: 1px 5px; border-radius: 3px; }
+  .approval-seq-status { flex: none; color: #737373; }
+  .approval-seq-line.is-failed { background: #fff1f0; }
+  .approval-seq-line.is-executed .approval-seq-status { color: #389e0d; }
+  .approval-warning { color: #ad6800; margin-top: 5px; }
+  .terminal-mode { display: inline-flex; gap: 5px; align-items: center; color: #737373; font-size: 12.5px; }
+  .terminal-mode select { width: auto; padding: 3px 6px; }
   .approval-batch-list { max-height: 46vh; overflow-y: auto; border-top: 1px solid #f0f0f0; margin-top: 10px; }
   .approval-batch-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px 2px;
     border-bottom: 1px solid #f0f0f0; font-size: 13px; line-height: 1.5; }
@@ -396,9 +423,15 @@
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1b[B')">↓ 历史</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ')">空格（翻页）</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q')">q（退出翻页）</button>
+            <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x15')">Ctrl-U 删行</button>
+            <label class="terminal-mode">退格模式
+              <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
+                <option value="bs">BS 0x08（华为/华三）</option>
+                <option value="del">DEL 0x7F（思科/锐捷）</option>
+              </select></label>
           </div>
           <div id="console-term" tabindex="0" title="点击后直接键盘输入"><span id="console-term-output"></span><span class="term-cursor"></span></div>
-          <p class="muted" style="margin-top:8px">点击终端区域后直接键盘输入（含 Enter / Backspace / Tab / Ctrl-C / Ctrl-Z / 方向键，支持粘贴）。输入由设备回显，密码输入时不回显属正常；若长时间无回显，先按一次 Enter，再核对串口与波特率。连接终端仅管理员可用。</p>
+          <p class="muted" style="margin-top:8px">点击终端区域后直接键盘输入（含 Enter / Backspace / Delete / Home / End / Tab / Ctrl-C / Ctrl-U / 方向键；多行粘贴逐行节流发送）。华为/华三默认退格 BS 0x08，思科/锐捷默认 DEL 0x7F，可在上方切换并记住。输入由设备回显，密码输入时不回显属正常；若长时间无回显，先按一次 Enter，再核对串口与波特率。连接终端仅管理员可用。</p>
         </div>
 
         <div class="card">
@@ -717,12 +750,19 @@
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1b[A','wb-console-term')">↑ 历史</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ','wb-console-term')">空格（翻页）</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q','wb-console-term')">q（退出翻页）</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x15','wb-console-term')">Ctrl-U 删行</button>
+                <label class="terminal-mode">退格
+                  <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
+                    <option value="bs">BS 0x08</option>
+                    <option value="del">DEL 0x7F</option>
+                  </select></label>
               </div>
               <div class="wb-cmd-row">
-                <input id="wb-cmd-input" placeholder="手动命令（回车执行）：只读直接执行 / 变更进审批 / 危险拦截" onkeydown="if(event.key==='Enter')execWorkbenchCommand()">
+                <textarea id="wb-cmd-input" rows="2" placeholder="手动命令或完整序列（Enter 执行，Shift+Enter 换行）：只读管道可直接查 / 变更序列进审批 / 危险拦截" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();execWorkbenchCommand();}" style="flex:1;font-family:Consolas,monospace"></textarea>
+                <input id="wb-target-interface" placeholder="目标接口，如 Vlanif1" title="裸 ip address/shutdown 等接口命令必填；完整序列已含 interface 时可留空" style="width:150px">
                 <button class="btn" id="btn-wb-exec" onclick="execWorkbenchCommand()">执行</button>
               </div>
-              <p class="muted" style="margin-top:8px" id="wb-term-hint">手动命令经服务端分级：display/show/ping 等只读直接执行；变更命令生成审批单、批准后才下发；reload/format 等危险命令直接拦截。只读角色可执行只读命令，变更提案会被拒绝。</p>
+              <p class="muted" style="margin-top:8px" id="wb-term-hint">手动命令经服务端分级：display/show 管道过滤等只读直接执行；变更按完整序列生成审批单、批准后逐行执行；裸 ip address 请填目标接口或写完整序列，缺上下文会事前拦截不建单；reload/format 等危险命令直接拦截。</p>
             </div>
 
             <!-- 右下：状态与审批区 -->
@@ -2856,6 +2896,51 @@ function approvalActionsHtml(a) {
     <button class="btn-danger btn-xs" ${busy ? 'disabled' : ''} onclick="rejectApproval(${id},this)">拒绝</button>
   </span>`;
 }
+function approvalSequenceItems(a) {
+  if (Array.isArray(a.command_sequence) && a.command_sequence.length) return a.command_sequence;
+  if (a.sequence && Array.isArray(a.sequence.items)) return a.sequence.items;
+  return a.command ? [{index: 1, command: a.command, view_label: '未知视图', status: a.status}] : [];
+}
+function approvalSequenceText(a) {
+  return approvalSequenceItems(a).map(item => item.command).join(' → ');
+}
+function approvalSequenceHtml(a) {
+  const items = approvalSequenceItems(a);
+  if (!items.length) return '';
+  const statusLabel = {pending: '待执行', running: '执行中', executed: '已执行',
+    failed: '失败', skipped: '未执行', approved: '已批准'};
+  const warnings = a.warnings || (a.sequence && a.sequence.warnings) || [];
+  const verification = a.verification_commands || (a.sequence && a.sequence.verification_commands) || [];
+  const rollback = a.rollback_sequence || (a.sequence && a.sequence.rollback_sequence) || [];
+  const rollbackNotes = a.rollback_notes || (a.sequence && a.sequence.rollback_notes) || [];
+  const canRollback = isAdmin() && rollback.length && ['executed', 'failed'].includes(a.status);
+  return `<div class="approval-sequence">
+    <div class="approval-sequence-title">完整命令序列（${items.length} 行，批准后按序执行）</div>
+    ${items.map(item => `<div class="approval-seq-line is-${esc(item.status || 'pending')}">
+      <span class="approval-seq-index">${esc(item.index || '')}</span>
+      <span class="approval-seq-view">${esc(item.view_label || (item.view_before && item.view_before.label) || '未知视图')}</span>
+      <code>${esc(item.command || '')}</code>
+      ${item.auto_completed ? '<span class="tag tag-info">自动补全</span>' : ''}
+      <span class="approval-seq-status">${esc(statusLabel[item.status] || item.status || '待执行')}</span>
+    </div>${item.error ? `<div class="approval-warning">第 ${esc(item.index)} 行失败：${esc(item.error)}</div>` : ''}`).join('')}
+    ${warnings.map(w => `<div class="approval-warning">提示：${esc(w)}</div>`).join('')}
+    ${verification.length ? `<div class="muted" style="margin-top:5px">执行后校验：${verification.map(c => `<code>${esc(c)}</code>`).join(' · ')}</div>` : ''}
+    ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
+      <summary>回退序列（${rollback.length} 行，需另行审批） <span class="activity-chevron">›</span></summary>
+      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(item.command || '')}</code></div>`).join('')}
+      ${rollbackNotes.map(n => `<div class="approval-warning">${esc(n)}</div>`).join('')}
+      ${canRollback ? `<button class="btn-ghost btn-xs" onclick="proposeRollbackApproval(${Number(a.id)},this)">生成回退审批单</button>` : ''}
+      </div></details>` : rollbackNotes.map(n => `<div class="approval-warning">回退提示：${esc(n)}</div>`).join('')}
+  </div>`;
+}
+async function proposeRollbackApproval(id, btn) {
+  if (!confirm(`为审批单 #${id} 生成回退审批单？\n只建单、不直接执行，仍需批准。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/approvals/${id}/rollback-proposal`, {});
+    toast(`已生成回退审批单 #${r.approval_id}，请核对序列后批准`);
+    await loadApprovals(true); loadWorkbenchStatus(true); refreshApprovalBadge();
+  }, '生成中…');
+}
 function approvalMetaHtml(a) {
   const sourceLabel = a.source === 'agent' ? 'Agent 提案' : '手动命令';
   const bits = [`#${a.id}`, sourceLabel];
@@ -2874,6 +2959,7 @@ function approvalMetaHtml(a) {
       ${a.reject_reason ? `<div>拒绝理由：${esc(a.reject_reason)}</div>` : ''}
       ${a.error ? `<div>错误：${esc(a.error)}</div>` : ''}
       ${a.output ? `<div>输出摘要：${esc(String(a.output).slice(0, 500))}${String(a.output).length > 500 ? '…' : ''}</div>` : ''}
+      ${a.execution && a.execution.stopped_at ? `<div>执行停在第 ${esc(a.execution.stopped_at)} 行；已执行行 ${esc((a.execution.executed_lines || []).join(',') || '无')}，未执行行 ${esc((a.execution.skipped_lines || []).join(',') || '无')}。</div>` : ''}
       <div class="muted">完整回显见终端区与审计记录。</div>
     </div>
   </details>`;
@@ -2890,10 +2976,11 @@ function approvalRowHtml(a, origin) {
       data-approval-row="${item.id}" data-approval-origin="${origin}">
     <div class="approval-row-main">
       ${approvalActionInFlight.has(Number(item.id)) ? '<span class="activity-spinner"></span>' : activityStatusDot(dotStatus)}
-      <span class="approval-main"><code>${esc(item.command || '')}</code>${item.device_name ? ` · ${esc(item.device_name)}` : ''}</span>
+      <span class="approval-main"><code>${esc(item.command || '')}</code>${approvalSequenceItems(item).length > 1 ? ` · ${approvalSequenceItems(item).length} 行序列` : ''}${item.device_name ? ` · ${esc(item.device_name)}` : ''}</span>
       <span data-approval-status>${esc(label)}</span>
       ${approvalActionsHtml(item)}
     </div>
+    ${approvalSequenceHtml(item)}
     ${approvalMetaHtml(item)}
     <div class="muted" data-approval-note style="padding-left:19px"></div>
   </div>`;
@@ -2911,6 +2998,11 @@ function approvalToolHtml(t) {
     device_name: approval.device_name || toolDeviceName(t),
     source: approval.source || 'agent',
     context: approval.context || (t.args || {}).reason || '',
+    command_sequence: approval.command_sequence || t.command_sequence || parsed.command_sequence || [],
+    rollback_sequence: approval.rollback_sequence || parsed.rollback_sequence || [],
+    rollback_notes: approval.rollback_notes || parsed.rollback_notes || [],
+    verification_commands: approval.verification_commands || parsed.verification_commands || [],
+    warnings: approval.warnings || parsed.warnings || [],
     status,
   };
   if (id) approvalStateCache.set(id, {...approvalStateCache.get(id), ...a});
@@ -2958,7 +3050,7 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
   if (role === 'assistant' && llmAvailable === false) {
     extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
   }
-  const body = role === 'assistant' ? renderMarkdown(text) : esc(text);
+  const body = role === 'assistant' ? renderAssistantAnswer(text) : esc(text);
   div.innerHTML = `<div class="bubble">${body}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
@@ -2995,7 +3087,7 @@ async function sendChat() {
     appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls, r.llm_available);
     chatHistory.push({role: 'user', content: message}, {role: 'assistant', content: r.reply || ''});
     /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
-    calls.filter(t => t.args && t.args.command).forEach(t => {
+    calls.filter(t => t.args && (t.args.command || (t.args.command_sequence || []).length)).forEach(t => {
       const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
       const parsed = parseToolParsed(t);
       let summary = parsed.raw_excerpt || parsed.message
@@ -3003,8 +3095,9 @@ async function sendChat() {
       const cls = parsed.error_classification || {};
       if (cls.suggested_action) summary = '[提示] ' + cls.suggested_action + '\n' + summary;
       const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
+      const commandText = (t.args.command_sequence || []).join(' → ') || t.args.command || '';
       wbTranscriptAppend(targetId,
-        `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${t.args.command}\n${summary}\n`);
+        `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${commandText}\n${String(summary).slice(0, 1600)}\n`);
     });
     if (r.llm_available === false) showWbLlmHint('大模型未就绪，对话暂不可用；右侧手动命令与审批流不受影响。');
     if (calls.some(t => t.status === 'pending')) { loadApprovals(true); loadWorkbenchStatus(true); }
@@ -3183,7 +3276,7 @@ function renderWbTermMode() {
   }
   $('wb-term-hint').textContent = isConsole
     ? 'Console 终端直连仅管理员可用（点击终端区键盘输入）；下方手动命令经服务端分级（只读直达 / 变更审批 / 危险拦截），执行时不能与终端同时占用串口。开局向导、密码恢复、开机日志在「设备 → Console 直连」页。'
-    : '手动命令经服务端分级：display/show/ping 等只读直接执行；变更命令生成审批单、批准后才下发；reload/format 等危险命令直接拦截。只读角色可执行只读命令，变更提案会被拒绝。';
+    : '手动命令经服务端分级：display/show 管道过滤等只读直接执行；变更按完整序列生成审批单、批准后逐行执行；裸 ip address 请填目标接口或写完整序列，缺上下文会事前拦截不建单；reload/format 等危险命令直接拦截。';
   updateConsoleTermButtons();
 }
 function wbTranscriptAppend(deviceId, text) {
@@ -3217,6 +3310,8 @@ async function execWorkbenchCommand() {
   const dev = wbDevice();
   const input = $('wb-cmd-input');
   const command = input.value.trim();
+  const commandSequence = command.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  const targetInterface = ($('wb-target-interface') || {}).value || '';
   if (!dev) { toast('请先选择设备'); return; }
   if (!command) return;
   if (consoleWs && String(consoleTermDeviceId) === String(dev.id)) {
@@ -3231,15 +3326,22 @@ async function execWorkbenchCommand() {
   $('btn-wb-exec').disabled = true;
   $('btn-wb-exec').textContent = '执行中…';
   try {
-    const r = await postJson('/api/workbench/exec',
-      {device_id: dev.id, command, source: 'manual', context: ''});
+    const r = await postJson('/api/workbench/exec', {
+      device_id: dev.id, command: commandSequence[0] || '',
+      command_sequence: commandSequence,
+      target_interface: targetInterface.trim(),
+      source: 'manual', context: ''});
     if (r.kind === 'executed') {
       log((r.output || '（无输出）') + '\n');
     } else if (r.kind === 'pending') {
       if (r.approval) approvalStateCache.set(Number(r.approval.id), r.approval);
-      log(`[待审批] 变更命令已生成审批单 #${r.approval_id}，管理员批准后才执行。\n`);
+      log(`[待审批] 完整序列已生成审批单 #${r.approval_id}：${approvalSequenceText(r.approval || r)}\n管理员批准后才按序执行。\n`);
       toast(`已提交审批单 #${r.approval_id}，可在审批队列批准`);
       loadApprovals(true); loadWorkbenchStatus(true);
+    } else if (r.kind === 'needs_input') {
+      log(`[未建单] ${r.reason || '缺少目标上下文'}\n建议序列：${(r.suggested_sequence || []).join(' → ')}\n`);
+      toast('缺少目标上下文，未建审批单：请填目标接口或改写完整序列');
+      input.value = command;
     } else if (r.kind === 'blocked') {
       log(`[已拦截] ${r.reason || '危险命令已被安全策略拦截'}\n`);
       toast('危险命令已被拦截：' + (r.reason || ''));
@@ -3378,7 +3480,7 @@ function approvalConsoleOccupied(a) {
 function appendApprovalTerminal(id, result, approval) {
   const deviceId = approval.device_id;
   const dev = deviceCache.find(d => String(d.id) === String(deviceId));
-  const text = `[审批 #${id} ${result.kind === 'executed' ? '已批准执行' : '执行失败'}] $ ${approval.command || ''}\n`
+  const text = `[审批 #${id} ${result.kind === 'executed' ? '已批准执行' : '执行失败'}] $ ${approvalSequenceText(approval) || approval.command || ''}\n`
     + `${result.output || approval.output || result.reason || approval.error || '（无输出）'}\n`;
   if (dev && dev.connection_type === 'console') appendConsoleTerm('\n' + text);
   else wbTranscriptAppend(deviceId, text);
@@ -3451,7 +3553,7 @@ async function approveApproval(id, btn) {
     toast('该设备串口正被终端会话占用：请先断开终端，再批准执行');
     return;
   }
-  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}\n命令：${a ? a.command : ''}\n批准后立即下发到设备执行。`)) return;
+  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}\n完整序列：\n${a ? approvalSequenceItems(a).map(x => `${x.index}. [${x.view_label || ''}] ${x.command}`).join('\n') : ''}\n批准后立即按序执行，任一行失败即停。`)) return;
   const outcome = await performApproveApproval(id);
   if (!outcome.ok) toast(`审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
   await loadApprovals(true);
@@ -3489,7 +3591,8 @@ function openBulkApproval() {
       <input type="checkbox" class="approval-batch-check" value="${a.id}" checked
         onchange="updateBulkSelection()">
       <span style="flex:1;min-width:0">
-        <code>${esc(a.command)}</code><br>
+        <code>${esc(a.command)}</code> <span class="muted">${approvalSequenceItems(a).length} 行</span><br>
+        <span class="muted">${esc(approvalSequenceText(a))}</span><br>
         <span class="muted">#${a.id} · ${esc(a.device_name || ('设备 #' + a.device_id))} · ${a.source === 'agent' ? 'Agent 提案' : '手动命令'}${a.context ? ` · ${esc(a.context)}` : ''}${approvalConsoleOccupied(a) ? ' · 终端占用，执行时会失败并记录' : ''}</span>
       </span>
     </label>`).join('');
@@ -3714,22 +3817,23 @@ async function ackAllAlerts(btn) {
 /* ===== 报表中心 ===== */
 function renderMarkdown(md) {
   const lines = String(md || '').split('\n');
-  let html = '', inList = false, inTable = false, inCode = false, codeBuf = [];
+  let html = '', listType = '', inTable = false, inCode = false, codeBuf = [];
   const inline = s => esc(s)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/`([^`]+)`/g, '<code>$1</code>');
-  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  const closeList = () => { if (listType) { html += `</${listType}>`; listType = ''; } };
   const closeTable = () => { if (inTable) { html += '</tbody></table>'; inTable = false; } };
   for (const raw of lines) {
     const line = raw.trimEnd();
-    if (line.startsWith('```')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
       if (inCode) { html += `<pre>${esc(codeBuf.join('\n'))}</pre>`; codeBuf = []; inCode = false; }
       else { closeList(); closeTable(); inCode = true; }
       continue;
     }
     if (inCode) { codeBuf.push(raw); continue; }
-    if (/^\|.*\|$/.test(line.trim())) {
-      const cells = line.trim().slice(1, -1).split('|').map(c => c.trim());
+    if (/^\|.*\|$/.test(trimmed)) {
+      const cells = trimmed.slice(1, -1).split('|').map(c => c.trim());
       if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
       closeList();
       if (!inTable) {
@@ -3741,21 +3845,24 @@ function renderMarkdown(md) {
       continue;
     }
     closeTable();
-    if (/^#{1,3}\s/.test(line)) {
+    if (/^#{1,4}\s/.test(trimmed)) {
       closeList();
-      const level = line.match(/^#+/)[0].length;
-      html += `<h${level}>${inline(line.replace(/^#+\s/, ''))}</h${level}>`;
-    } else if (/^[-*]\s/.test(line.trim())) {
-      if (!inList) { html += '<ul>'; inList = true; }
-      html += `<li>${inline(line.trim().replace(/^[-*]\s/, ''))}</li>`;
-    } else if (/^\d+[.、]\s/.test(line.trim())) {
-      if (!inList) { html += '<ul>'; inList = true; }
-      html += `<li>${inline(line.trim().replace(/^\d+[.、]\s/, ''))}</li>`;
-    } else if (line.trim() === '---') {
+      const level = Math.min(4, trimmed.match(/^#+/)[0].length);
+      html += `<h${level}>${inline(trimmed.replace(/^#+\s/, ''))}</h${level}>`;
+    } else if (/^[-*+]\s/.test(trimmed)) {
+      if (listType !== 'ul') { closeList(); html += '<ul>'; listType = 'ul'; }
+      html += `<li>${inline(trimmed.replace(/^[-*+]\s/, ''))}</li>`;
+    } else if (/^\d+[.、)]\s/.test(trimmed)) {
+      if (listType !== 'ol') { closeList(); html += '<ol>'; listType = 'ol'; }
+      html += `<li>${inline(trimmed.replace(/^\d+[.、)]\s/, ''))}</li>`;
+    } else if (/^>\s?/.test(trimmed)) {
+      closeList();
+      html += `<blockquote style="margin:8px 0;padding:6px 10px;border-left:3px solid #d9d9d9;color:#595959">${inline(trimmed.replace(/^>\s?/, ''))}</blockquote>`;
+    } else if (trimmed === '---') {
       closeList(); html += '<hr style="border:none;border-top:1px solid #eee;margin:12px 0">';
-    } else if (line.trim()) {
+    } else if (trimmed) {
       closeList();
-      html += `<p>${inline(line.trim())}</p>`;
+      html += `<p>${inline(trimmed)}</p>`;
     } else {
       closeList();
     }
@@ -3763,6 +3870,14 @@ function renderMarkdown(md) {
   if (inCode) html += `<pre>${esc(codeBuf.join('\n'))}</pre>`;
   closeList(); closeTable();
   return html;
+}
+function renderAssistantAnswer(text) {
+  const raw = String(text || '');
+  if (raw.length <= 1000 && raw.split('\n').length <= 20) return renderMarkdown(raw);
+  const boundary = raw.lastIndexOf('\n\n', 1000);
+  const splitAt = boundary > 350 ? boundary : 1000;
+  return renderMarkdown(raw.slice(0, splitAt))
+    + `<details class="answer-details"><summary>展开详细说明</summary>${renderMarkdown(raw.slice(splitAt).trim())}</details>`;
 }
 async function generateReport(kind, btn) {
   await busy(btn, async () => {
@@ -4499,58 +4614,172 @@ function updateConsoleTermButtons() {
   if (wc) wc.disabled = !!consoleWs;
   if (wdc) wdc.disabled = !wsHere;
 }
-function stripAnsiChunk(chunk) {
-  let s = termAnsiLeftover + chunk;
-  termAnsiLeftover = '';
-  const tail = s.match(/\x1b(?:\[[0-9;?]*|\][^\x07\x1b]*)?$/);
-  if (tail && tail.index > 0 || (tail && s.length <= 12 && tail[0].length === s.length && s.includes('\x1b'))) {
-    termAnsiLeftover = tail[0];
-    s = s.slice(0, tail.index);
-  }
-  return s
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\x1b[@-Z\\-_]/g, '')
-    .replace(/\x07/g, '');
+let terminalScreen = {lines: [''], row: 0, col: 0, escape: ''};
+let terminalBackspaceMode = (() => {
+  try {
+    const saved = window.localStorage && window.localStorage.getItem('netops_terminal_backspace_mode');
+    if (saved === 'bs' || saved === 'del') return saved;
+  } catch (e) { /* 隐私模式等场景忽略 */ }
+  return 'bs';
+})();
+let terminalBackspaceUserSet = (() => {
+  try { return !!(window.localStorage && window.localStorage.getItem('netops_terminal_backspace_mode')); }
+  catch (e) { return false; }
+})();
+function syncTerminalBackspaceControls() {
+  document.querySelectorAll('.terminal-backspace-mode').forEach(el => { el.value = terminalBackspaceMode; });
 }
-function appendConsoleTerm(raw) {
-  const out = $('console-term-output');
-  if (!out) return;
-  let text = out.textContent;
-  let clean = stripAnsiChunk(String(raw ?? ''));
-  if (termPendingCr) { clean = '\r' + clean; termPendingCr = false; }
-  if (clean.endsWith('\r')) { termPendingCr = true; clean = clean.slice(0, -1); }
-  clean = clean.replace(/\r\n/g, '\n');
-  for (const ch of clean) {
-    if (ch === '\r') {
-      const nl = text.lastIndexOf('\n');
-      text = text.slice(0, nl + 1);
-    } else if (ch === '\x08' || ch === '\x7f') {
-      if (text && !text.endsWith('\n')) text = text.slice(0, -1);
-    } else if (ch >= ' ' || ch === '\n' || ch === '\t') {
-      text += ch;
-    }
+function setTerminalBackspaceMode(mode, persist = true) {
+  terminalBackspaceMode = mode === 'del' ? 'del' : 'bs';
+  if (persist) {
+    terminalBackspaceUserSet = true;
+    try { window.localStorage.setItem('netops_terminal_backspace_mode', terminalBackspaceMode); } catch (e) {}
   }
-  if (text.length > 200000) text = text.slice(text.length - 200000);
-  out.textContent = text;
-  const wbOut = $('wb-console-term-output');
-  if (wbOut) wbOut.textContent = text;
+  syncTerminalBackspaceControls();
+  toast(`退格模式已切换为 ${terminalBackspaceMode === 'bs' ? 'BS 0x08' : 'DEL 0x7F'}`);
+}
+function applyVendorBackspaceMode(vendor) {
+  if (terminalBackspaceUserSet) { syncTerminalBackspaceControls(); return; }
+  terminalBackspaceMode = ['cisco', 'ruijie'].includes(String(vendor || '').toLowerCase()) ? 'del' : 'bs';
+  syncTerminalBackspaceControls();
+}
+function terminalBackspaceByte() {
+  return terminalBackspaceMode === 'del' ? '\x7f' : '\x08';
+}
+function terminalEnsureLine(row) {
+  while (terminalScreen.lines.length <= row) terminalScreen.lines.push('');
+}
+function terminalWriteChar(ch) {
+  terminalEnsureLine(terminalScreen.row);
+  let line = terminalScreen.lines[terminalScreen.row];
+  if (line.length < terminalScreen.col) line += ' '.repeat(terminalScreen.col - line.length);
+  line = line.slice(0, terminalScreen.col) + ch + line.slice(terminalScreen.col + ch.length);
+  terminalScreen.lines[terminalScreen.row] = line;
+  terminalScreen.col += ch.length;
+}
+function terminalApplyCsi(params, finalByte) {
+  const nums = params.replace(/^[?]/, '').split(';').filter(x => x !== '').map(x => parseInt(x, 10) || 0);
+  const n = Math.max(1, nums[0] || 1);
+  if (finalByte === 'A') terminalScreen.row = Math.max(0, terminalScreen.row - n);
+  else if (finalByte === 'B') { terminalScreen.row += n; terminalEnsureLine(terminalScreen.row); }
+  else if (finalByte === 'C') terminalScreen.col += n;
+  else if (finalByte === 'D') terminalScreen.col = Math.max(0, terminalScreen.col - n);
+  else if (finalByte === 'E') { terminalScreen.row += n; terminalScreen.col = 0; terminalEnsureLine(terminalScreen.row); }
+  else if (finalByte === 'F') { terminalScreen.row = Math.max(0, terminalScreen.row - n); terminalScreen.col = 0; }
+  else if (finalByte === 'G') terminalScreen.col = Math.max(0, n - 1);
+  else if (finalByte === 'H' || finalByte === 'f') {
+    terminalScreen.row = Math.max(0, (nums[0] || 1) - 1);
+    terminalScreen.col = Math.max(0, (nums[1] || 1) - 1);
+    terminalEnsureLine(terminalScreen.row);
+  } else if (finalByte === 'J') {
+    const mode = nums[0] || 0;
+    if (mode === 2 || mode === 3) terminalScreen = {lines: [''], row: 0, col: 0, escape: ''};
+    else if (mode === 0) {
+      terminalEnsureLine(terminalScreen.row);
+      terminalScreen.lines[terminalScreen.row] =
+        terminalScreen.lines[terminalScreen.row].slice(0, terminalScreen.col);
+      terminalScreen.lines = terminalScreen.lines.slice(0, terminalScreen.row + 1);
+    }
+  } else if (finalByte === 'K') {
+    terminalEnsureLine(terminalScreen.row);
+    const mode = nums[0] || 0;
+    const line = terminalScreen.lines[terminalScreen.row];
+    if (mode === 0) terminalScreen.lines[terminalScreen.row] = line.slice(0, terminalScreen.col);
+    else if (mode === 1) terminalScreen.lines[terminalScreen.row] =
+      ' '.repeat(Math.min(terminalScreen.col, line.length)) + line.slice(terminalScreen.col);
+    else if (mode === 2) terminalScreen.lines[terminalScreen.row] = '';
+  } else if (finalByte === 'P') {
+    terminalEnsureLine(terminalScreen.row);
+    const line = terminalScreen.lines[terminalScreen.row];
+    terminalScreen.lines[terminalScreen.row] =
+      line.slice(0, terminalScreen.col) + line.slice(terminalScreen.col + n);
+  } else if (finalByte === '@') {
+    terminalEnsureLine(terminalScreen.row);
+    const line = terminalScreen.lines[terminalScreen.row];
+    terminalScreen.lines[terminalScreen.row] =
+      line.slice(0, terminalScreen.col) + ' '.repeat(n) + line.slice(terminalScreen.col);
+  }
+  /* m 颜色、h/l 模式等直接忽略，文本本身保留 */
+}
+function terminalFeed(raw) {
+  const text = String(raw ?? '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (terminalScreen.escape) {
+      terminalScreen.escape += ch;
+      const escSeq = terminalScreen.escape;
+      if (escSeq.startsWith('\x1b[')) {
+        if (escSeq.length > 2 && /[@-~]/.test(ch)) {
+          terminalApplyCsi(escSeq.slice(2, -1), ch);
+          terminalScreen.escape = '';
+        }
+      } else if (escSeq.startsWith('\x1b]')) {
+        if (ch === '\x07' || escSeq.endsWith('\x1b\\')) terminalScreen.escape = '';
+      } else if (escSeq.length >= 2) {
+        terminalScreen.escape = '';
+      }
+      continue;
+    }
+    if (ch === '\x1b') { terminalScreen.escape = ch; continue; }
+    if (ch === '\r') { terminalScreen.col = 0; continue; }
+    if (ch === '\n') {
+      terminalScreen.row += 1; terminalScreen.col = 0;
+      terminalEnsureLine(terminalScreen.row); continue;
+    }
+    if (ch === '\x08') { terminalScreen.col = Math.max(0, terminalScreen.col - 1); continue; }
+    if (ch === '\x7f' || ch === '\x07' || ch < ' ') continue;
+    if (ch === '\t') {
+      const next = Math.floor(terminalScreen.col / 8 + 1) * 8;
+      while (terminalScreen.col < next) terminalWriteChar(' ');
+      continue;
+    }
+    terminalWriteChar(ch);
+  }
+  if (terminalScreen.lines.length > 3000) {
+    const drop = terminalScreen.lines.length - 3000;
+    terminalScreen.lines.splice(0, drop);
+    terminalScreen.row = Math.max(0, terminalScreen.row - drop);
+  }
+}
+function terminalScreenText() {
+  const lines = [...terminalScreen.lines];
+  while (lines.length > 1 && lines[lines.length - 1] === ''
+      && terminalScreen.row < lines.length - 1) lines.pop();
+  return lines.map(line => line.replace(/[ \t]+$/, '')).join('\n');
+}
+function stripAnsiChunk(chunk) {
+  const before = terminalScreen;
+  terminalScreen = {lines: [''], row: 0, col: 0, escape: ''};
+  terminalFeed(chunk);
+  const text = terminalScreenText();
+  terminalScreen = before;
+  return text;
+}
+function renderConsoleTerm() {
+  const text = terminalScreenText();
+  const out = $('console-term-output'); if (out) out.textContent = text;
+  const wbOut = $('wb-console-term-output'); if (wbOut) wbOut.textContent = text;
   ['console-term', 'wb-console-term'].forEach(id => {
     const term = $(id); if (term) term.scrollTop = term.scrollHeight;
   });
 }
+function appendConsoleTerm(raw) {
+  terminalFeed(raw);
+  renderConsoleTerm();
+}
 function clearConsoleTerm() {
-  if ($('console-term-output')) $('console-term-output').textContent = '';
-  if ($('wb-console-term-output')) $('wb-console-term-output').textContent = '';
+  terminalScreen = {lines: [''], row: 0, col: 0, escape: ''};
   termAnsiLeftover = '';
   termPendingCr = false;
+  renderConsoleTerm();
 }
 function sendConsoleRaw(data) {
   if (!consoleWs || consoleWs.readyState !== WebSocket.OPEN) {
     toast('终端未连接，请先点「连接终端」');
     return false;
   }
-  consoleWs.send(data);
+  const bytes = data instanceof Uint8Array ? data : new TextEncoder().encode(String(data));
+  consoleWs.send(bytes);
   return true;
 }
 function sendConsoleKey(data, focusId) {
@@ -4589,6 +4818,8 @@ function connectConsoleTermFor(d, owner) {
     return;
   }
   consoleWs = ws;
+  ws.binaryType = 'arraybuffer';
+  applyVendorBackspaceMode(d.vendor);
   consoleTermDeviceId = d.id;
   updateConsoleTermButtons();
   if (typeof renderWbTermMode === 'function') renderWbTermMode();
@@ -4599,10 +4830,13 @@ function connectConsoleTermFor(d, owner) {
     if (termEl) termEl.focus();
     loadConsoleStatus();
   };
+  const decoder = new TextDecoder();
   ws.onmessage = ev => {
     if (typeof ev.data === 'string') appendConsoleTerm(ev.data);
-    else if (ev.data instanceof Blob) ev.data.text().then(t => appendConsoleTerm(t)).catch(() => {});
-    else if (ev.data instanceof ArrayBuffer) appendConsoleTerm(new TextDecoder().decode(ev.data));
+    else if (ev.data instanceof Blob) ev.data.arrayBuffer()
+      .then(buf => appendConsoleTerm(decoder.decode(buf, {stream: true}))).catch(() => {});
+    else if (ev.data instanceof ArrayBuffer) appendConsoleTerm(decoder.decode(ev.data, {stream: true}));
+    else if (ev.data instanceof Uint8Array) appendConsoleTerm(decoder.decode(ev.data, {stream: true}));
   };
   ws.onerror = () => appendConsoleTerm('\n[终端连接出错：请核对串口、波特率与占用情况]\n');
   ws.onclose = ev => {
@@ -4624,30 +4858,64 @@ function bindConsoleTerm() {
   bindTermElement($('console-term'));
   bindTermElement($('wb-console-term'));
 }
+function terminalKeyData(ev) {
+  const ctrlMap = {c: '\x03', z: '\x1a', d: '\x04', u: '\x15', w: '\x17', a: '\x01',
+    e: '\x05', k: '\x0b', l: '\x0c', r: '\x12', h: terminalBackspaceByte()};
+  const keyMap = {Enter: '\r', Backspace: terminalBackspaceByte(), Tab: '\t',
+    Escape: '\x1b', Delete: '\x1b[3~', ArrowUp: '\x1b[A', ArrowDown: '\x1b[B',
+    ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D', Home: '\x1b[H', End: '\x1b[F',
+    PageUp: '\x1b[5~', PageDown: '\x1b[6~', Insert: '\x1b[2~'};
+  if (ev.ctrlKey || ev.metaKey) {
+    const k = String(ev.key || '').toLowerCase();
+    if (k === 'v' || k === 'c' && ev.metaKey) return null;
+    return ctrlMap[k] || null;
+  }
+  if (keyMap[ev.key]) return keyMap[ev.key];
+  if (String(ev.key || '').length === 1 && !ev.altKey) return ev.key;
+  return null;
+}
+async function sendConsolePaste(text) {
+  const normalized = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized) return false;
+  const lines = normalized.split('\n');
+  const hasTrailingNewline = normalized.endsWith('\n');
+  if (lines.length > 20 && !confirm(`粘贴内容共 ${lines.length} 行，将逐行节流发送。确认发送？`)) return false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line) {
+      for (let pos = 0; pos < line.length; pos += 256) {
+        if (!sendConsoleRaw(line.slice(pos, pos + 256))) return false;
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+    }
+    if (i < lines.length - 1 || hasTrailingNewline) {
+      if (!sendConsoleRaw('\r')) return false;
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+  }
+  if (lines.length > 1) toast(`已逐行发送 ${lines.length} 行粘贴内容`);
+  return true;
+}
 function bindTermElement(term) {
   if (!term || term._bound) return;
   term._bound = true;
+  term.addEventListener('mousedown', () => term.focus());
+  term.addEventListener('click', () => term.focus());
   term.addEventListener('keydown', ev => {
-    if (ev.isComposing) return;
-    if (!consoleWs) return;
-    if (!isAdmin()) return;
-    const ctrlMap = {c: '\x03', z: '\x1a', d: '\x04', u: '\x15', w: '\x17', a: '\x01', e: '\x05', k: '\x0b', l: '\x0c', r: '\x12'};
-    const keyMap = {Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b', Delete: '\x1b[3~',
-      ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
-      Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~'};
-    let data = null;
-    if ((ev.ctrlKey || ev.metaKey) && ctrlMap[ev.key.toLowerCase()]) data = ctrlMap[ev.key.toLowerCase()];
-    else if (keyMap[ev.key]) data = keyMap[ev.key];
-    else if (ev.key.length === 1 && !ev.altKey) data = ev.key;
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (!consoleWs || !isAdmin()) return;
+    const data = terminalKeyData(ev);
     if (data !== null) { ev.preventDefault(); sendConsoleRaw(data); }
   });
   term.addEventListener('paste', ev => {
     if (!consoleWs || !isAdmin()) return;
-    const text = (ev.clipboardData || window.clipboardData).getData('text');
-    if (text) { ev.preventDefault(); sendConsoleRaw(text.replace(/\r\n/g, '\r').replace(/\n/g, '\r')); }
+    const clipboard = ev.clipboardData || window.clipboardData;
+    const text = clipboard ? clipboard.getData('text') : '';
+    if (text) { ev.preventDefault(); sendConsolePaste(text); }
   });
 }
 bindConsoleTerm();
+syncTerminalBackspaceControls();
 /* 开机日志捕获 */
 function captureText(c) { return (c && (c.text ?? c.content ?? c.transcript ?? c.log ?? c.output)) || ''; }
 function captureStatusTag(c) {

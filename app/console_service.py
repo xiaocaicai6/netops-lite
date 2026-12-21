@@ -374,14 +374,29 @@ class TranscriptWriter:
         self._buffer = ""
         self._input_line = ""
         self._skip_lf = False
+        self._escape_buf = ""
 
     def write_output(self, text: str) -> None:
         self._buffer += text or ""
         if len(self._buffer) >= 4096:
             self.flush()
 
-    def write_input(self, text: str) -> None:
+    def write_input(self, text) -> None:
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text).decode("utf-8", errors="replace")
         for ch in text or "":
+            if self._escape_buf or ch == "\x1b":
+                self._escape_buf += ch
+                if len(self._escape_buf) == 1:
+                    continue
+                if self._escape_buf[1:2] != "[":
+                    self._escape_buf = ""
+                    continue
+                if "@" <= ch <= "~":
+                    self._escape_buf = ""
+                elif len(self._escape_buf) > 12:
+                    self._escape_buf = ""
+                continue
             if ch == "\n" and self._skip_lf:
                 self._skip_lf = False
                 continue
@@ -391,12 +406,14 @@ class TranscriptWriter:
                 self._input_line = ""
             elif ch in ("\x7f", "\x08"):
                 self._input_line = self._input_line[:-1]
+            elif ch == "\x15":  # Ctrl-U 删整行
+                self._input_line = ""
+            elif ch == "\x17":  # Ctrl-W 删前一词
+                self._input_line = re.sub(r"\s*\S+\s*$", "", self._input_line)
             elif ch == "\x03":
                 self._flush_input_line("<Ctrl+C>")
             elif ch == "\x02":
                 self._flush_input_line("<Ctrl+B>")
-            elif ch == "\x1b":
-                self._flush_input_line("<ESC>")
             elif ch == "\t":
                 self._input_line += "\t"
             elif ord(ch) < 0x20:
@@ -1379,14 +1396,15 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
                                  fernet_key) -> None:
     """WebSocket raw 双向转发。鉴权（管理员）在 main.py 完成；
     本函数负责占用串口、录制 transcript（脱敏）、空闲超时与审计。
-    协议：服务端发文本帧，客户端发文本帧，特殊键以原始控制字符发送。"""
+    协议：双向二进制帧原样转发字节，兼容旧文本帧；退格/方向键/Ctrl
+    组合等控制字节不转义、不吞掉。"""
     from starlette.websockets import WebSocketDisconnect
 
     secrets = device_secrets(device, fernet_key)
     try:
         key = acquire_port(device, "Web终端", username)
     except ConsoleError as e:
-        await websocket.send_text(f"\r\n[拒绝] {e.detail}\r\n")
+        await websocket.send_bytes(f"\r\n[拒绝] {e.detail}\r\n".encode())
         await websocket.close(code=4409)
         return
     session_id, path = create_console_session(device, username, "terminal", "Web 终端")
@@ -1401,7 +1419,7 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
         finish_console_session(session_id, "error", e.detail)
         release_port(key)
         db.audit(username, "Console终端连接失败", f"{device['name']}：{e.detail}")
-        await websocket.send_text(f"\r\n[错误] {e.detail}\r\n")
+        await websocket.send_bytes(f"\r\n[错误] {e.detail}\r\n".encode())
         await websocket.close(code=4502)
         return
     db.audit(username, "Console终端连接",
@@ -1415,7 +1433,7 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
              f"{device.get('stop_bits') or 1}，空闲 "
              f"{int(idle_timeout_seconds() // 60)} 分钟自动断开]\r\n")
     writer.write_output(hello + banner + prompt)
-    await websocket.send_text(hello + banner + prompt)
+    await websocket.send_bytes((hello + banner + prompt).encode())
 
     stop_reason = {"status": "completed", "detail": "正常断开"}
 
@@ -1425,10 +1443,10 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
             data = await asyncio.to_thread(raw.read_available, 0.3)
             if data:
                 idle_flush_ticks = 0
-                text = (bytes(data).decode("utf-8", errors="replace")
-                        if isinstance(data, (bytes, bytearray)) else str(data))
-                writer.write_output(text)
-                await websocket.send_text(text)
+                raw_bytes = (bytes(data) if isinstance(data, (bytes, bytearray))
+                             else str(data).encode())
+                writer.write_output(raw_bytes.decode("utf-8", errors="replace"))
+                await websocket.send_bytes(raw_bytes)
             else:
                 idle_flush_ticks += 1
                 if idle_flush_ticks >= 4:   # 约 1.2 秒无新数据时落盘缓冲
@@ -1437,7 +1455,7 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
             if time.monotonic() - last_input_at > idle_timeout_seconds():
                 stop_reason.update(status="idle_timeout", detail="空闲超时断开")
                 try:
-                    await websocket.send_text("\r\n[空闲超时，Console 已自动断开]\r\n")
+                    await websocket.send_bytes("\r\n[空闲超时，Console 已自动断开]\r\n".encode())
                 except Exception:  # noqa: BLE001
                     pass
                 return
@@ -1445,10 +1463,15 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
     async def receiver():
         nonlocal last_input_at
         while True:
-            text = await websocket.receive_text()
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                raise WebSocketDisconnect(message.get("code") or 1000)
+            data = message.get("bytes")
+            if data is None:
+                data = str(message.get("text") or "").encode()
             last_input_at = time.monotonic()
-            writer.write_input(text)
-            await asyncio.to_thread(raw.write, text)
+            writer.write_input(data)
+            await asyncio.to_thread(raw.write, data)
 
     reader_task = asyncio.create_task(reader())
     receiver_task = asyncio.create_task(receiver())

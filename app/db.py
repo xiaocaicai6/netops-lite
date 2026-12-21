@@ -282,7 +282,10 @@ CREATE TABLE IF NOT EXISTS command_approvals (
     error TEXT DEFAULT '',                    -- 执行失败原因
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL DEFAULT '',
-    executed_at TEXT DEFAULT ''
+    executed_at TEXT DEFAULT '',
+    sequence_json TEXT DEFAULT '{}',          -- v1.5 完整命令序列/视图/校验命令
+    execution_json TEXT DEFAULT '{}',         -- v1.5 逐行执行结果
+    rollback_json TEXT DEFAULT '{}'           -- v1.5 回退序列提案
 );
 """
 
@@ -306,6 +309,10 @@ MIGRATION_COLUMNS = [
     ("inspections", "template_id", "INTEGER"),
     ("inspections", "trigger", "TEXT DEFAULT 'manual'"),
     ("config_backups", "source", "TEXT DEFAULT 'manual'"),
+    # v1.5 命令序列审批：老审批单 sequence_json 为空时按单条命令兼容读取
+    ("command_approvals", "sequence_json", "TEXT DEFAULT '{}'"),
+    ("command_approvals", "execution_json", "TEXT DEFAULT '{}'"),
+    ("command_approvals", "rollback_json", "TEXT DEFAULT '{}'"),
 ]
 
 DEFAULT_SETTINGS = {

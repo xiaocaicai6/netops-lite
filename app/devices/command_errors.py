@@ -6,6 +6,7 @@
 """
 import re
 
+from ..command_policy import VIEW_LABELS, required_views
 from .parsers import detect_lldp_disabled, lldp_enable_command
 
 # 等价只读命令（跨厂商）：命令不存在时给 Agent 可直接改用的只读命令
@@ -76,9 +77,12 @@ def classify_device_error(output: str, command: str = "",
     修复动作属于变更（如开启 LLDP），必须走审批提案、绝不自动执行。
     """
     text = output or ""
+    required, _rule_label = required_views(command, vendor) if command else (None, "")
     result = {"category": "none", "label": "无错误", "suggested_action": "",
               "equivalent_command": "", "approval_required": False,
-              "enable_command": ""}
+              "enable_command": "",
+              "required_views": sorted(required or []),
+              "required_view_labels": [VIEW_LABELS[k] for k in sorted(required or [])]}
     if detect_lldp_disabled(text):
         enable = lldp_enable_command(vendor)
         result.update({
@@ -88,6 +92,21 @@ def classify_device_error(output: str, command: str = "",
                 f"开启命令「{enable or 'lldp enable'}」（需管理员审批，"
                 "绝不自动执行），并明确告知用户当前无法自动发现拓扑。"),
             "approval_required": True, "enable_command": enable})
+        return result
+    # ip address 等命令在错误视图时，设备常只报 Unrecognized；结合命令
+    # 视图规则可准确归类为视图不对，而不是误判命令不存在。
+    if required and re.search(
+            r"(?i)(unrecognized command|unknown command|invalid input|"
+            r"found at '\^' position|error:.*position)", text):
+        labels = "、".join(result["required_view_labels"])
+        result.update({
+            "category": "wrong_mode", "label": "视图/模式不对",
+            "suggested_action": (
+                f"「{command}」必须在{labels}执行，当前视图不对。"
+                "不要原样重发；请生成带 system-view/configure terminal、"
+                "目标上下文、原命令、quit/exit、return/end 的完整序列重新提案，"
+                "缺目标接口/上下文时先向用户确认。"),
+            "approval_required": True})
         return result
     for category, label, pattern in _RULES:
         if not pattern.search(text):
@@ -114,10 +133,11 @@ def classify_device_error(output: str, command: str = "",
             view = ("system-view" if vendor in ("huawei", "h3c")
                     else "configure terminal" if vendor in ("cisco", "ruijie")
                     else "正确的视图/模式")
+            labels = "、".join(result["required_view_labels"]) or "正确视图"
             result["suggested_action"] = (
-                f"当前视图不对（当前模式 {mode or '未知'}）：只读命令换到"
-                f"对应视图的等价命令；若必须进入 {view} 才能执行，"
-                "属于变更路径，用 propose_command 提案并等待审批。")
+                f"当前视图不对（当前模式 {mode or '未知'}），该命令应在{labels}执行。"
+                f"只读命令换到对应视图的等价命令；变更命令请用 propose_command "
+                f"提交包含 {view} 与目标上下文的完整序列并等待审批，不要只提案裸命令。")
             result["approval_required"] = True
         elif category == "feature_disabled":
             result["suggested_action"] = (

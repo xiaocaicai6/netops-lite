@@ -23,6 +23,10 @@ import ipaddress
 import re
 import time
 from abc import ABC, abstractmethod
+from copy import deepcopy
+
+from ..command_policy import view_from_prompt
+from .command_errors import classify_device_error
 
 VENDORS = ("huawei", "h3c", "ruijie", "cisco")
 VENDOR_LABELS = {"huawei": "华为", "h3c": "华三 H3C", "ruijie": "锐捷", "cisco": "思科 Cisco"}
@@ -793,6 +797,141 @@ class ConsoleSession:
                 self.detected_vendor = identified["vendor"]
                 self.detected_model = identified["model"]
         return output
+
+    @property
+    def current_view(self) -> dict:
+        """根据最近提示符判定当前视图（用户/系统/接口等）。"""
+        return view_from_prompt(self.prompt, self.vendor)
+
+    def execute_sequence(self, items: list[dict],
+                         timeout: float | None = None) -> dict:
+        """在同一 Console 会话内按审批序列逐行执行。
+
+        每行发送前用提示符核对视图；任一行报错/回显损坏/视图不符立即
+        停止，后续行标 skipped，并尝试 return/end 恢复用户视图。只读与
+        导航行回显损坏可同步后重发一次，变更行绝不自动重发。
+        """
+        if not self.logged_in:
+            self.login()
+        per_cmd_timeout = self.timeout if timeout is None else float(timeout)
+        lines = [deepcopy(item) for item in (items or [])]
+        for idx, item in enumerate(lines, start=1):
+            item.setdefault("index", idx)
+            item["status"] = "pending"
+            item.setdefault("output", "")
+            item.setdefault("error_classification", {})
+        result = {"success": True, "lines": lines, "stopped_at": None,
+                  "final_view": self.current_view, "cleanup": "",
+                  "warnings": []}
+        if not lines:
+            result.update(success=False, stopped_at=0)
+            return result
+        # 序列以用户/特权视图为起点；若会话残留在配置子视图，先恢复。
+        if self.mode == "config":
+            try:
+                self._exit_config(per_cmd_timeout)
+                result["cleanup"] = "执行前已从残留配置视图恢复到用户/特权视图"
+            except ConsoleError as exc:
+                result.update(success=False, stopped_at=0,
+                              cleanup=f"恢复视图失败：{exc}")
+                for item in lines:
+                    item["status"] = "skipped"
+                return result
+
+        def fail(index: int, item: dict, message: str,
+                 classification: dict | None = None) -> dict:
+            item["status"] = "failed"
+            item["error"] = message
+            item["error_classification"] = classification or {
+                "category": "unknown_error", "label": "执行失败",
+                "suggested_action": message}
+            for rest in lines[index + 1:]:
+                rest["status"] = "skipped"
+            result.update(success=False, stopped_at=item.get("index", index),
+                          final_view=self.current_view)
+            if self.mode == "config":
+                try:
+                    self._exit_config(per_cmd_timeout)
+                    result["cleanup"] = "失败后已 return/end 恢复到用户/特权视图，未自动回退已执行行"
+                except ConsoleError:
+                    self._recover_probe()
+                    result["cleanup"] = "失败后尝试恢复视图未确认，请人工核对提示符"
+            result["final_view"] = self.current_view
+            return result
+
+        for pos, item in enumerate(lines):
+            command = str(item.get("command") or "").strip()
+            expected = (item.get("view_before") or {}).get("kind") or "unknown"
+            actual_view = self.current_view
+            actual = actual_view.get("kind") or "unknown"
+            # IOS 设备登录后可能停在用户模式；进配置前先 enable/super。
+            if command.lower() in ("configure terminal", "conf t", "configure") \
+                    and actual == "user":
+                try:
+                    self._enter_privileged(timeout=min(per_cmd_timeout, 15.0))
+                    actual_view = self.current_view
+                    actual = actual_view.get("kind") or "unknown"
+                except ConsoleError as exc:
+                    return fail(pos, item, f"进入特权模式失败：{exc}", {
+                        "category": "permission_denied", "label": "权限不足",
+                        "suggested_action": "请核对 enable/super 密码或账号权限后重新提案。"})
+            compatible = (
+                expected == "unknown" or actual == "unknown"
+                or expected == actual
+                or {expected, actual} <= {"user", "privileged"})
+            if not compatible:
+                message = (f"视图不符，未发送该行：期望{item.get('view_label') or expected}，"
+                           f"设备当前为{actual_view.get('label') or actual}（{self.prompt}）。")
+                return fail(pos, item, message, {
+                    "category": "wrong_mode", "label": "视图/模式不对",
+                    "suggested_action": "已在发送前停住，避免命令落入错误视图；请按完整序列重新提案。"})
+            if actual == "unknown" and expected != "unknown":
+                result["warnings"].append(
+                    f"第 {item.get('index')} 行提示符无法判定视图，按审批序列继续：{self.prompt}")
+            item["status"] = "running"
+            item["actual_view_before"] = actual_view
+            effective_timeout = self._effective_command_timeout(command, per_cmd_timeout)
+            try:
+                text, output = self._run_command_once(command, effective_timeout)
+                echo_failed, echo_status, candidate = self._command_echo_failed(
+                    text, command, self.prompt)
+                retryable = item.get("classification") == "readonly" or item.get("is_navigation")
+                if echo_failed and retryable:
+                    self._synchronize_prompt(timeout=min(effective_timeout, 10.0))
+                    text, output = self._run_command_once(command, effective_timeout)
+                    echo_failed, echo_status, candidate = self._command_echo_failed(
+                        text, command, self.prompt)
+            except ConsoleError as exc:
+                item["output"] = str(exc)[-2000:]
+                return fail(pos, item, str(exc), {
+                    "category": "transport_error", "label": "传输/超时错误",
+                    "suggested_action": "已停止后续行；请核对串口、波特率与设备状态，确认已执行行影响后再决定回退。"})
+            item["output"] = (output or "")[:8000]
+            item["actual_view_after"] = self.current_view
+            if echo_failed:
+                message = (f"命令回显异常，已停止且未自动重发变更行：发送 {command!r}，"
+                           f"设备回显 {candidate!r}（状态 {echo_status}）。")
+                return fail(pos, item, message, {
+                    "category": "echo_corrupted", "label": "回显损坏",
+                    "suggested_action": "请人工核对设备当前配置，确认该行是否已生效后再决定回退或重新提案。"})
+            classification = classify_device_error(
+                output, command=command, vendor=self.vendor, mode=actual)
+            item["error_classification"] = classification
+            if classification.get("category") not in (None, "", "none"):
+                return fail(pos, item,
+                            f"第 {item.get('index')} 行执行失败（{classification.get('label')}）："
+                            f"{(output or '').strip()[-500:]}", classification)
+            item["status"] = "executed"
+            expected_after = (item.get("view_after") or {}).get("kind") or "unknown"
+            actual_after = self.current_view.get("kind") or "unknown"
+            if expected_after != "unknown" and actual_after != "unknown" \
+                    and expected_after != actual_after \
+                    and not ({expected_after, actual_after} <= {"user", "privileged"}):
+                result["warnings"].append(
+                    f"第 {item.get('index')} 行后提示符视图为{self.current_view.get('label')}，"
+                    f"与预期{expected_after}不一致；下一行发送前会再次校验。")
+        result["final_view"] = self.current_view
+        return result
 
     _NAV_SKIP = {
         "system-view", "sys", "configure terminal", "conf t", "configure",

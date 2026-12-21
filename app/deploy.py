@@ -18,37 +18,7 @@ from .crypto import decrypt_text
 from .devices.templates import VENDORS, vendor_commands
 from .devices.transport import make_transport
 
-# 危险命令：出现在行首或命令分隔符（; & |）之后即拦截
-_DANGEROUS = [
-    (r"reload\b", "reload（重启设备）"),
-    (r"reboot\b", "reboot（重启设备）"),
-    (r"format\b", "format（格式化存储）"),
-    (r"erase\b", "erase（擦除配置/文件）"),
-    (r"delete\b", "delete（删除文件/启动配置）"),
-    (r"reset\s+saved-configuration\b", "reset saved-configuration（清空保存配置）"),
-    (r"reset\b", "reset（重置类命令）"),
-    (r"factory[-\s]reset\b", "factory-reset（恢复出厂）"),
-    (r"write\s+erase\b", "write erase（擦除启动配置）"),
-    (r"clear\s+configuration\b", "clear configuration（清空配置）"),
-    (r"initialize\b", "initialize（初始化设备）"),
-]
-_DANGEROUS_RE = [(re.compile(r"(?:^|[;&|]\s*)" + pat, re.IGNORECASE), label)
-                 for pat, label in _DANGEROUS]
-
-
-def dangerous_command_label(command) -> str | None:
-    """单条命令危险判定（共享清单，供配置下发校验与命令审批分级共用）。
-
-    命中返回中文标签（如「format（格式化存储）」），未命中返回 None。
-    description 描述文字里出现危险词不算命令，与 validate_config 口径一致。
-    """
-    line = (command or "").strip()
-    if not line or line.lower().startswith("description"):
-        return None
-    for pattern, label in _DANGEROUS_RE:
-        if pattern.search(line):
-            return label
-    return None
+from .command_policy import dangerous_command_label  # noqa: E402,F401 统一危险清单
 
 # 下发后不会出现在 running-config 里的导航/进出视图命令，校验时跳过
 _NAV_LINES = {

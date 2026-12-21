@@ -1,12 +1,12 @@
 """对话助手 Agent：LLM 工具调用循环。
 
 安全红线：
-- 只读工具直接执行；run_readonly_command 服务端白名单校验，
-  只允许 display/show/ping/tracert/traceroute 开头，
-  拦截变更关键词与管道/重定向/多命令符号。
-- 变更命令只能经 propose_command 提交审批（app/approvals.py 分级：
-  危险命令直接拦截、变更命令建 pending 单、管理员批准后才执行），
-  Agent 本身没有直接下发变更的通道，绝不声称已执行。
+- 只读工具直接执行；run_readonly_command 走统一命令策略，允许
+  display/show 的 include/exclude/begin/count/section 管道过滤，
+  拦截管道到变更命令、重定向、多命令拼接与命令替换。
+- 变更只能经 propose_command 提交完整命令序列审批（逐行视图校验、
+  自动补全导航、危险拦截、管理员批准后按序执行），Agent 没有直接
+  下发变更的通道，绝不声称已执行。
 - 每次命令执行/提案/拦截写审计日志。
 """
 import difflib
@@ -15,42 +15,22 @@ import re
 from pathlib import Path
 
 from . import db, inspection, llm
+from .command_policy import (
+    correction_sequence,
+    split_pipe_segments,
+    validate_readonly_command as _policy_validate_readonly,
+)
 from .crypto import decrypt_text
 from .devices import parsers
 from .devices.command_errors import classify_device_error
 from .devices.transport import make_transport
 
 ALLOWED_PREFIXES = ("display", "show", "ping", "tracert", "traceroute")
-BLOCKED_KEYWORDS = [
-    "system-view", "configure", "undo", "reset", "delete", "save", "write",
-    "erase", "reload", "reboot", "shutdown", "format", "copy", "ftp", "tftp",
-    "telnet", "ssh", "debugging", "terminal", "sysname", "vlan batch",
-]
-BLOCKED_CHARS = [";", "&", "|", ">", "<", "`", "$", "\n", "\r", "\\"]
 
 
-def validate_readonly_command(command: str) -> tuple[bool, str]:
-    """白名单校验，返回 (允许?, 拒绝原因)。"""
-    cmd = (command or "").strip()
-    if not cmd:
-        return False, "命令为空"
-    if len(cmd) > 300:
-        return False, "命令过长"
-    for ch in BLOCKED_CHARS:
-        if ch in cmd:
-            return False, f"命令包含被拦截的符号：{repr(ch)}"
-    low = cmd.lower()
-    first = low.split()[0]
-    if first not in ALLOWED_PREFIXES:
-        return False, f"只允许 display/show/ping/tracert/traceroute 开头的只读命令，收到：{first}"
-    for kw in BLOCKED_KEYWORDS:
-        if re.search(r"(?<![\w-])" + re.escape(kw) + r"(?![\w-])", low):
-            return False, f"命令包含被拦截的变更关键词：{kw}"
-    if first in ("ping", "tracert", "traceroute"):
-        args = cmd.split()[1:]
-        if not args or not all(re.fullmatch(r"[\w.\-:]+", a) for a in args):
-            return False, "ping/tracert 参数不合法"
-    return True, ""
+def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[bool, str]:
+    """统一只读白名单：安全管道过滤放行，危险管道/重定向/拼接拦截。"""
+    return _policy_validate_readonly(command, vendor)
 
 
 # ---------------------------------------------------------------- 工具实现
@@ -135,7 +115,7 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
                 key_fields["routes"] = routes
         if "lldp" in low:
             neighbors = parsers.parse_lldp(text)
-            key_fields["lldp_neighbors"] = neighbors
+            key_fields["lldp_neighbors"] = neighbors[:10]
             key_fields["lldp_neighbor_count"] = len(neighbors)
             key_fields["lldp_status"] = (
                 "disabled" if parsers.detect_lldp_disabled(text) else "enabled")
@@ -149,7 +129,7 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
                 key_fields["environment"] = env
         if "log" in low:
             logs = parsers.parse_log(text)
-            key_fields["log_anomalies"] = logs[:20]
+            key_fields["log_anomalies"] = logs[:10]
             key_fields["log_anomaly_count"] = len(logs)
         if "current-configuration" in low or "running-config" in low:
             lines = [line for line in text.splitlines() if line.strip()]
@@ -161,6 +141,12 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
                 r"(?im)^\s*vlan\s+\d+", text))
             key_fields["interface_config_count"] = len(re.findall(
                 r"(?im)^\s*interface\s+\S+", text))
+        segments = split_pipe_segments(command)
+        if len(segments) > 1:
+            matched_lines = [line.strip() for line in text.splitlines() if line.strip()]
+            key_fields["pipe_filters"] = segments[1:]
+            key_fields["matched_line_count"] = len(matched_lines)
+            key_fields["matched_lines"] = matched_lines[:20]
         if key_fields:
             parse_status = "structured"
     except Exception:  # noqa: BLE001 - 解析失败保留原始回显
@@ -179,8 +165,8 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
         "key_fields": key_fields,
         "error_classification": classification,
         "guidance": classification.get("suggested_action") or
-        "先用 key_fields 提炼结论，raw_excerpt 只作证据引用，不要整段复述。",
-        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
+        "只用 key_fields 与 matched_lines 提炼结论；raw_excerpt 仅作短证据，禁止整段复述。",
+        "raw_excerpt": text[:1200], "raw_truncated": len(text) > 1200,
         "raw_length": len(text),
     }
 
@@ -190,10 +176,15 @@ def tool_run_readonly_command(ctx, args) -> str:
     if not device:
         return "错误：设备不存在，请先用 list_devices 确认 device_id"
     command = str(args.get("command", ""))
-    ok, reason = validate_readonly_command(command)
+    ok, reason = validate_readonly_command(command, device.get("vendor"))
     if not ok:
         db.audit(ctx["username"], "命令拦截", f"设备 {device['name']} 命令 {command!r} 被拦截：{reason}")
-        return f"命令被安全策略拦截：{reason}。本助手只能执行只读命令。"
+        return json.dumps({
+            "status": "blocked", "classification": "dangerous",
+            "device_id": device["id"], "device_name": device["name"],
+            "command": command, "message": f"命令被安全策略拦截：{reason}",
+            "guidance": "说明拦截原因并改用等价只读写法；不要原样重试。",
+        }, ensure_ascii=False)
     password = decrypt_text(ctx["fernet_key"], device.get("password_enc", ""))
     # Console 设备需 fernet_key 解密 enable 密码；旧签名自动降级
     import inspect as _inspect
@@ -206,7 +197,12 @@ def tool_run_readonly_command(ctx, args) -> str:
         output = transport.run_command(command)
     except Exception as e:  # noqa: BLE001
         db.audit(ctx["username"], "命令执行失败", f"设备 {device['name']} 命令 {command}：{e}")
-        return f"命令执行失败：{e}"
+        return json.dumps({
+            "status": "transport_error", "device_id": device["id"],
+            "device_name": device["name"], "command": command,
+            "message": f"命令执行失败：{e}",
+            "guidance": "先说明影响与失败分类，再给替代查法或需用户确认的点，不要堆报错原文。",
+        }, ensure_ascii=False)
     finally:
         transport.close()
     db.audit(ctx["username"], "命令执行", f"设备 {device['name']} 执行只读命令：{command}")
@@ -237,7 +233,7 @@ def tool_get_config(ctx, args) -> str:
                        "interface_config_count": len(re.findall(
                            r"(?im)^\s*interface\s+\S+", text))},
         "guidance": "先提炼配置要点，raw_excerpt 只作证据引用。",
-        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
+        "raw_excerpt": text[:1200], "raw_truncated": len(text) > 1200,
         "raw_length": len(text)}, ensure_ascii=False)
 
 
@@ -257,7 +253,7 @@ def tool_diff_config(ctx, args) -> str:
     diff = list(difflib.unified_diff(texts[0], texts[1],
                                      fromfile=rows[1]["created_at"], tofile=rows[0]["created_at"],
                                      lineterm=""))
-    return "\n".join(diff[:300]) if diff else "最近两个版本配置无差异。"
+    return "\n".join(diff[:120]) if diff else "最近两个版本配置无差异。"
 
 
 def tool_get_topology(ctx, args) -> str:
@@ -298,40 +294,50 @@ def tool_search_kb(ctx, args) -> str:
 
 
 def tool_propose_command(ctx, args) -> str:
-    """变更命令提案：建审批单等待管理员批准，Agent 不直接执行变更。
+    """变更序列提案：建审批单等待管理员批准，Agent 不直接执行变更。
 
-    返回 JSON 字符串（kind/approval_id/classification/message/output），
-    供 run_agent 提取 approval_id 渲染行内审批、供模型如实转述。
-    命令实为只读时直接按只读执行；危险命令直接拒绝并说明；
-    只读角色提变更提案被拒（与工作台口径一致）。
+    必须优先传 command_sequence 完整序列；兼容旧 command 单条时服务端
+    会补全导航，缺目标接口/上下文则返回 needs_input 且不建单。
     """
-    # 延迟导入：approvals 复用本模块的 validate_readonly_command，避免循环
     from . import approvals
 
     device_id = args.get("device_id")
-    command = str(args.get("command", ""))
+    command = str(args.get("command", "") or "")
+    sequence = args.get("command_sequence") or []
+    if isinstance(sequence, str):
+        sequence = [line for line in sequence.splitlines() if line.strip()]
     reason = str(args.get("reason", "") or "")
     try:
         result = approvals.submit_command(
             device_id, command, source="agent", context=reason,
             username=ctx.get("username", ""), role=ctx.get("role") or "readonly",
-            fernet_key=ctx.get("fernet_key"))
+            fernet_key=ctx.get("fernet_key"), command_sequence=sequence,
+            target_interface=str(args.get("target_interface", "") or ""),
+            target_context=str(args.get("target_context", "") or ""),
+            verification_commands=args.get("verification_commands") or [])
     except approvals.ApprovalError as e:
         return json.dumps({
             "ok": False, "kind": "forbidden" if e.status == 403 else "error",
             "approval_id": None, "classification": None,
             "message": e.detail, "output": "",
+            "guidance": "用一句话说明影响与原因，再说需要用户确认什么；不要堆报错原文。",
         }, ensure_ascii=False)
     kind = result["kind"]
     if kind == "pending":
-        message = (f"已提交审批，等待管理员批准（审批单 "
-                   f"#{result['approval_id']}）。批准前命令不会执行，"
-                   "批准后的执行结果由用户告知。")
+        seq_text = " → ".join(
+            item.get("command", "") for item in result.get("command_sequence") or [])
+        message = (f"已提交审批，等待管理员批准（审批单 #{result['approval_id']}）。"
+                   f"完整序列：{seq_text}。批准前不会执行，绝不能声称已执行。")
     elif kind == "executed":
         message = "该命令为只读命令，已直接执行（未建审批单）。"
+    elif kind == "needs_input":
+        message = (f"未建审批单：{result['reason']} "
+                   f"建议序列：{' → '.join(result.get('suggested_sequence') or [])}。"
+                   "若上下文能确定目标就带 target_interface/target_context 重新提案；"
+                   "不能确定就只问用户缺失的目标，不要编造接口名。")
     elif kind == "blocked":
         message = f"命令被安全策略拦截，未提交审批：{result['reason']}"
-    else:  # failed
+    else:
         message = result["reason"]
     return json.dumps({
         "ok": kind in ("pending", "executed"), "kind": kind,
@@ -340,11 +346,17 @@ def tool_propose_command(ctx, args) -> str:
         "device_id": result.get("device_id"),
         "device_name": result.get("device_name"),
         "command": result.get("command"),
+        "command_sequence": result.get("command_sequence") or [],
+        "rollback_sequence": result.get("rollback_sequence") or [],
+        "rollback_notes": result.get("rollback_notes") or [],
+        "verification_commands": result.get("verification_commands") or [],
+        "warnings": result.get("warnings") or [],
+        "suggested_sequence": result.get("suggested_sequence") or [],
+        "missing_field": result.get("missing_field") or "",
         "message": message,
-        "output": (result.get("output") or "")[:4000],
+        "output": (result.get("output") or "")[:1200],
         "approval": result.get("approval"),
     }, ensure_ascii=False)
-
 
 TOOLS_IMPL = {
     "list_devices": tool_list_devices,
@@ -369,7 +381,7 @@ TOOLS_SCHEMA = [
             "required": ["device_id"]}}},
     {"type": "function", "function": {
         "name": "run_readonly_command",
-        "description": "在设备上执行一条只读命令（仅 display/show/ping/tracert 开头），返回原始回显",
+        "description": "执行一条只读命令（display/show/ping/tracert/traceroute）；允许 | include/exclude/begin/count/section 管道过滤，返回提炼关键字段与短证据",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer"}, "command": {"type": "string"}},
             "required": ["device_id", "command"]}}},
@@ -396,29 +408,39 @@ TOOLS_SCHEMA = [
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "propose_command",
-        "description": "提交一条变更命令提案（单条，如 vlan 100、interface GE0/0/1、"
-                       "shutdown、undo vlan 10）：服务端分级后建审批单，等待管理员"
-                       "批准才执行，绝不直接下发；危险命令（reload/format/delete 等）"
-                       "会被直接拦截；只读命令请改用 run_readonly_command",
+        "description": "提交完整变更命令序列提案，等待管理员批准后按序执行，绝不直接下发。"
+                       "必须给出视图导航，例如华为改 Vlanif1 地址："
+                       "[system-view, interface Vlanif1, ip address 192.168.254.2 255.255.255.0, quit, return]；"
+                       "思科/锐捷用 configure terminal/interface/exit/end。"
+                       "禁止只提案裸 ip address/shutdown 等缺视图上下文命令；"
+                       "目标不明确时先问用户，不要编造接口。危险命令会被拦截；只读命令改用 run_readonly_command。",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer", "description": "设备 id"},
-            "command": {"type": "string", "description": "单条变更命令原文"},
+            "command_sequence": {"type": "array", "items": {"type": "string"},
+                "description": "完整命令序列，逐行包含进入视图、目标上下文、变更、退出视图"},
+            "command": {"type": "string",
+                "description": "兼容字段：单条命令或序列摘要；优先使用 command_sequence"},
+            "target_interface": {"type": "string",
+                "description": "接口类命令目标接口，如 Vlanif1、GigabitEthernet0/0/1"},
+            "target_context": {"type": "string",
+                "description": "ACL/OSPF/BGP/AAA/用户界面等目标上下文，如 acl 2000、ospf 1、vty 0 4"},
+            "verification_commands": {"type": "array", "items": {"type": "string"},
+                "description": "批准执行后自动运行的只读校验命令，如 display ip interface brief"},
             "reason": {"type": "string",
-                       "description": "提案理由/预期影响，供管理员审批参考"}},
-            "required": ["device_id", "command", "reason"]}}},
+                       "description": "提案理由、预期影响与风险，供管理员审批参考"}},
+            "required": ["device_id", "reason"]}}},
 ]
 
 SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安全集成工程师，设备以华为、华三、锐捷、思科交换机/路由器为主。
-规则：
-1. 你只能通过工具获取真实数据，禁止编造设备状态、数值或回显；没有数据就明说，并建议用户先巡检或授权你跑只读命令。
-2. 回答必须引用证据：关键结论后标注来源，如「（证据：核心交换机-华为 display cpu-usage 回显 CPU Usage: 87%）」。
-3. 你没有直接变更配置的能力。用户要求改配置时，必须用 propose_command 逐条提交变更提案（写清理由与预期影响），并明确告知用户「已提交审批，等待管理员批准」及审批单号；批准前命令不会执行，绝不声称已执行或已批准，批准后的执行结果由用户告知。多行配置请拆成单条逐个提案，或建议用户走「配置下发」流程。危险命令（reload/format/delete 等）会被服务端拦截，不要绕过。
-4. 排障时按剧本逐步查证：先 list_devices 确认设备，再查状态/跑只读命令，基于回显给根因假设与下一步建议。
-5. 用简体中文回答，简洁、具体、有数字。
-6. 若回显提示 LLDP 未开启（如 Global LLDP is not enabled），必须明确告诉用户「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居；开启 LLDP 只能用 propose_command 提案并等待审批。
-7. 若上下文附带知识库片段，优先依据片段回答并标注「（来源：文档名）」；片段与问题无关时忽略，不要硬凑。
-8. 回答结构（必须遵守，不要只贴命令回显）：先给一句话结论；再列关键发现（带具体数字，按重要性排序，多条命令结果综合归纳、去重，不逐条复述）；异常明确指出；最后给下一步建议。证据引用命令与关键行即可，原始回显已在终端区留痕、活动详情只保留摘要，正文不要倾倒大段回显。工具返回的 key_fields 是已解析关键字段，优先据此提炼；parse_status 为 unstructured/error 时明说未结构化、只能依据原始回显关键行判断。
-9. 命令报错先看工具返回的 error_classification：命令不存在就换 equivalent_command 等价只读命令重试；语法错误修正参数；权限不足明说需更高权限；视图不对换等价只读命令或走审批提案；功能未开启（如 LLDP）明说无法获取并提案开启。执行失败要说明原因与替代办法，不只贴报错原文。"""
+硬规则：
+1. 只能用工具获取真实数据，禁止编造状态、数值、回显或接口名；没有数据就明说缺什么。
+2. 变更没有直接执行权。必须用 propose_command 提交完整 command_sequence：进入系统视图→进入目标接口/上下文→变更行→quit/exit→return/end，并写 reason、target_interface/target_context 与只读 verification_commands。禁止只提案裸 ip address、shutdown、description 等缺视图上下文命令。目标不明确先问用户；服务端返回 needs_input 时，若上下文能确定目标就补全重提，不能确定只问缺失项。批准前绝不声称已执行。
+3. 只读查询优先用带管道过滤的精确命令，如 display current-configuration | include 254；不要为了找一行拉整份配置再倾倒给用户。
+4. 回答结构固定且克制：先给一句话结论；再列关键发现（带数字、去重、按重要性排序，最多 5 条）；再列异常与风险（没有就写无）；最后给下一步建议。简单问题可压缩为结论+1 条依据+下一步，不要强行套大标题。证据只引命令名与关键值，正文不要倾倒大段回显，不重复工具卡片已有内容，不逐条复述执行过程。
+5. 多步任务先用一句话说明计划，再调用工具；执行中不 narrate 每一步，结束只给汇总、影响与待用户决策项。
+6. 失败叙事先说影响，再说 error_classification 分类与已尝试的自愈，最后说需要用户确认什么；不要堆报错原文。命令不存在换 equivalent_command；语法错误修正参数；权限不足明说；视图不对生成完整修正序列重新提案；功能未开启（如 LLDP）明说无法获取并提案开启。不要原样重复失败命令。
+7. LLDP 未开启时必须明确说「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居。
+8. 知识库片段相关时标注（来源：文档名），无关时忽略。用简体中文，简洁、具体、有数字。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -464,12 +486,13 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
             approval_id = parsed.get("approval_id")
             status = {"pending": "pending", "executed": "ok",
                       "blocked": "blocked", "forbidden": "forbidden",
+                      "needs_input": "warning",
                       "failed": "error", "error": "error"}.get(
                           parsed["kind"], "ok")
         elif parsed.get("status") == "feature_disabled":
             status = "warning"
-        elif parsed.get("status") == "device_error":
-            status = "error"
+        elif parsed.get("status") in ("device_error", "blocked", "transport_error"):
+            status = "error" if parsed.get("status") != "blocked" else "blocked"
     if name == "propose_command" and classification == "readonly" \
             and status == "pending":
         classification = "change"
@@ -495,7 +518,7 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
     attention = status in ("warning", "blocked", "forbidden", "error") or bool(
         error_classification.get("category")
         and error_classification.get("category") != "none")
-    preview = result[:2500] if name == "run_readonly_command" else result[:300]
+    preview = result[:1200] if name == "run_readonly_command" else result[:500]
     return {
         "tool": name, "name": name, "args": args, "status": status,
         "classification": classification,
@@ -505,9 +528,97 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
         "key_fields": key_fields,
         "error_classification": error_classification,
         "parse_status": parse_status, "message": message,
-        "raw_excerpt": raw_excerpt[:4000],
+        "raw_excerpt": raw_excerpt[:1200],
         "anomaly_count": len(anomalies), "attention": attention,
+        "command_sequence": (parsed.get("command_sequence") or []
+                             if isinstance(parsed, dict) else []),
+        "suggested_sequence": (parsed.get("suggested_sequence") or []
+                               if isinstance(parsed, dict) else []),
+        "missing_field": (parsed.get("missing_field") or ""
+                          if isinstance(parsed, dict) else ""),
     }
+
+
+def _compact_tool_result_for_model(name: str, result: str) -> str:
+    """给模型的工具结果只保留决策字段，避免回显淹没上下文导致回答发散。"""
+    try:
+        parsed = json.loads(result)
+    except (ValueError, TypeError):
+        return str(result or "")[:1600]
+    if isinstance(parsed, list):
+        return json.dumps(parsed[:20], ensure_ascii=False)[:3000]
+    if not isinstance(parsed, dict):
+        return str(parsed)[:1600]
+    compact = dict(parsed)
+    if compact.get("key_fields"):
+        compact.pop("raw_excerpt", None)
+    elif compact.get("raw_excerpt"):
+        compact["raw_excerpt"] = str(compact["raw_excerpt"])[:700]
+    if compact.get("output"):
+        compact["output"] = str(compact["output"])[:700]
+    approval = compact.get("approval")
+    if isinstance(approval, dict):
+        compact["approval"] = {
+            key: approval.get(key) for key in (
+                "id", "device_id", "device_name", "command", "status",
+                "command_sequence", "rollback_sequence", "warnings",
+                "verification_commands") if key in approval}
+    if isinstance(compact.get("data"), dict):
+        compact["data"] = {key: value for key, value in compact["data"].items()
+                           if key in ("cpu_percent", "memory_percent",
+                                      "interfaces_total", "interfaces_down",
+                                      "routes", "lldp_status", "version")}
+    return json.dumps(compact, ensure_ascii=False)[:6000]
+
+
+def normalize_agent_reply(reply: str, tool_trace=None) -> str:
+    """回答后处理：去大段回显/重复行，纠正待审批误称已执行，结论先行。"""
+    text = str(reply or "").strip()
+    if not text:
+        return "结论：模型未返回有效内容，请缩小问题范围后重试。"
+    # 长代码块通常是原始回显倾倒；短命令序列保留。
+    def _replace_code(match):
+        body = match.group(1).strip()
+        if len(body.splitlines()) <= 8 and len(body) <= 900:
+            return match.group(0)
+        return "（原始回显已在终端区留痕，正文不重复贴出。）"
+    text = re.sub(r"```(?:\w+)?\n(.*?)```", _replace_code, text, flags=re.S)
+    seen = set()
+    lines = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        normalized = re.sub(r"^[\s>*#-]+", "", line).strip().lower()
+        if normalized and len(normalized) >= 8:
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+        if lines and not line.strip() and not lines[-1].strip():
+            continue
+        lines.append(line)
+    text = "\n".join(lines).strip()
+    trace = tool_trace or []
+    pending = [item for item in trace if item.get("status") == "pending"]
+    if pending:
+        # 安全纠正：待审批绝不能被模型说成已执行。
+        text = re.sub(r"(已执行|执行完成|已完成配置|配置已生效)",
+                      "已提交审批（尚未执行）", text)
+        approval_ids = [str(item.get("approval_id")) for item in pending
+                        if item.get("approval_id")]
+        if approval_ids and not any(f"#{item}" in text for item in approval_ids):
+            text += f"\n\n下一步：请在审批区核对完整序列后批准或拒绝（审批单 #{'、#'.join(approval_ids)}）。"
+    needs_input = [item for item in trace if item.get("missing_field")]
+    if needs_input and "接口" not in text and "上下文" not in text:
+        field = needs_input[0].get("missing_field")
+        text += ("\n\n下一步：请补充目标接口（如 Vlanif1）。"
+                 if field == "target_interface"
+                 else "\n\n下一步：请补充目标上下文（如 acl 2000 / ospf 1）。")
+    if trace and not re.search(r"(结论|已提交|未建|无法|正常|异常|失败|拦截|待审批)",
+                               text[:100]):
+        if not text.startswith(("#", "-", "*")):
+            text = "结论：" + text
+    if len(text) > 6000:
+        text = text[:6000].rstrip() + "\n\n（回答过长已截断，完整回显见终端区与审计记录。）"
+    return text
 
 
 def _agent_result(reply, tool_trace, llm_available, citations) -> dict:
@@ -537,13 +648,13 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
             citations = [{"doc_name": h["doc_name"], "chunk_idx": h["chunk_idx"],
                           "score": h["score"]} for h in hits]
             kb_context = "\n\n【知识库参考片段】\n" + "\n---\n".join(
-                f"（来源：{h['doc_name']}）{h['content'][:1200]}" for h in hits)
+                f"（来源：{h['doc_name']}）{h['content'][:800]}" for h in hits)
     except Exception:  # noqa: BLE001 - 知识库不可用不影响对话
         citations = []
     messages = [{"role": "system", "content": SYSTEM_PROMPT + kb_context}]
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
-            messages.append({"role": h["role"], "content": str(h["content"])[:4000]})
+            messages.append({"role": h["role"], "content": str(h["content"])[:2000]})
     messages.append({"role": "user", "content": user_message})
     tool_trace = []
     degraded = False
@@ -563,15 +674,18 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
                       "无法查询设备实时状态；如需查设备请换用支持工具调用的模型，"
                       "如 qwen3:14b、gpt-4o-mini、claude-sonnet-4-5 等。）\n\n")
             return _agent_result(
-                notice + (message.get("content") or "（模型未返回内容）"),
+                notice + normalize_agent_reply(
+                    message.get("content") or "（模型未返回内容）", tool_trace),
                 tool_trace, True, citations)
         except llm.LLMError as e:
             return _agent_result(f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
                                  tool_trace, False, citations)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
-            return _agent_result(message.get("content") or "（模型未返回内容）",
-                                 tool_trace, True, citations)
+            return _agent_result(
+                normalize_agent_reply(message.get("content") or "（模型未返回内容）",
+                                      tool_trace),
+                tool_trace, True, citations)
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          "tool_calls": tool_calls})
         for call in tool_calls:
@@ -585,6 +699,6 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
             result = impl(ctx, args) if impl else f"未知工具：{name}"
             tool_trace.append(_trace_entry(name, args, result))
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
-                             "content": result})
+                             "content": _compact_tool_result_for_model(name, result)})
     return _agent_result("工具调用轮次过多，已停止。请缩小问题范围后重试。",
                          tool_trace, True, citations)

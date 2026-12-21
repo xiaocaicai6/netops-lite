@@ -12,6 +12,7 @@
 pyserial 延迟导入：未安装时 SSH/Mock 功能不受影响，只有打开真实串口才报错。
 """
 import os
+import re
 import threading
 import time
 import uuid
@@ -382,6 +383,15 @@ class _ConsoleTransportBase(Transport):
         finally:
             self.last_activity = time.time()
 
+    def execute_sequence(self, items: list[dict]) -> dict:
+        session = self._connect()
+        try:
+            return session.execute_sequence(items)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
     def close(self) -> None:
         """可重复调用；释放串口独占锁。"""
         if self.session is not None:
@@ -449,6 +459,9 @@ class MockConsoleStream(ByteStream):
         self._pending_config: list[str] = []
         self._closed = False
         self._last_was_cr = False
+        self._escape_buf = b""
+        self._history: list[str] = []
+        self._history_pos: int | None = None
         banner = self.data.get("banner") or "Huawei Versatile Routing Platform Software"
         self._enqueue(banner + "\r\nUsername:")
 
@@ -480,24 +493,85 @@ class MockConsoleStream(ByteStream):
                 self._last_was_cr = False
                 continue  # \r\n 只算一次回车
             self._last_was_cr = byte == 0x0D
+            # ANSI 方向键/Home/End/Delete：消费完整转义序列，不污染命令缓冲。
+            if self._escape_buf or byte == 0x1B:
+                self._escape_buf += bytes([byte])
+                if len(self._escape_buf) == 1:
+                    continue
+                if self._escape_buf[1:2] != b"[":
+                    self._escape_buf = b""
+                    continue
+                if len(self._escape_buf) > 2 and 0x40 <= byte <= 0x7E:
+                    sequence, self._escape_buf = self._escape_buf, b""
+                    self._handle_escape(sequence)
+                elif len(self._escape_buf) > 12:
+                    self._escape_buf = b""
+                continue
             if byte == 0x03:  # Ctrl-C：中断当前输入，回到提示符/登录提示
                 self._inbuf = b""
+                self._history_pos = None
                 self._enqueue("^C\r\n" + self._current_prompt())
+            elif byte == 0x15:  # Ctrl-U：删除整行
+                if self._stage != "password" and self._inbuf:
+                    self._enqueue("\b \b" * len(self._inbuf.decode("utf-8", "replace")))
+                self._inbuf = b""
+            elif byte == 0x17:  # Ctrl-W：删除前一个词
+                text = self._inbuf.decode("utf-8", "replace")
+                trimmed = re.sub(r"\s*\S+\s*$", "", text)
+                if self._stage != "password":
+                    self._enqueue("\b \b" * (len(text) - len(trimmed)))
+                self._inbuf = trimmed.encode()
+            elif byte == 0x09:  # Tab：模拟常见命令补全
+                text = self._inbuf.decode("utf-8", "replace")
+                candidates = ["display ", "display current-configuration",
+                              "display interface brief", "system-view",
+                              "interface ", "quit", "return", "save"]
+                matches = [c for c in candidates if c.startswith(text) and c != text]
+                if len(matches) == 1:
+                    suffix = matches[0][len(text):]
+                    self._inbuf += suffix.encode()
+                    if self._stage != "password":
+                        self._enqueue(suffix)
+                elif matches and self._stage != "password":
+                    self._enqueue("\r\n" + "  ".join(matches) + "\r\n"
+                                  + self._current_prompt() + text)
             elif byte in (0x0D, 0x0A):
                 line = self._inbuf.decode("utf-8", "replace").strip()
                 self._inbuf = b""
+                self._history_pos = None
+                if line and self._stage == "logged_in":
+                    self._history.append(line)
                 if self._stage != "password":
                     self._enqueue("\r\n")
                 self._handle_line(line)
-            elif byte in (0x7F, 0x08):  # 退格
+            elif byte in (0x7F, 0x08):  # Backspace：DEL 与 BS 都接受
                 if self._inbuf:
-                    self._inbuf = self._inbuf[:-1]
+                    # 按 UTF-8 字符删，避免中文输入删半个字节。
+                    text = self._inbuf.decode("utf-8", "replace")
+                    self._inbuf = text[:-1].encode()
                     if self._stage != "password":
                         self._enqueue("\b \b")
-            else:
+            elif byte >= 0x20:
                 self._inbuf += bytes([byte])
                 if self._stage != "password":
                     self._enqueue(bytes([byte]))  # 终端回显（密码不回显）
+
+    def _handle_escape(self, sequence: bytes) -> None:
+        if self._stage != "logged_in":
+            return
+        if sequence in (b"\x1b[A", b"\x1b[B") and self._history:
+            if self._history_pos is None:
+                self._history_pos = len(self._history)
+            self._history_pos += -1 if sequence == b"\x1b[A" else 1
+            self._history_pos = max(0, min(len(self._history), self._history_pos))
+            text = (self._history[self._history_pos]
+                    if self._history_pos < len(self._history) else "")
+            self._inbuf = text.encode()
+            self._enqueue("\r\x1b[K" + self._prompt() + text)
+        elif sequence in (b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F",
+                          b"\x1b[1~", b"\x1b[4~", b"\x1b[3~"):
+            # 光标键回显转义序列，前端终端状态机据此移动光标。
+            self._enqueue(sequence)
 
     def close(self) -> None:
         if self._closed:
@@ -620,7 +694,16 @@ class MockConsoleStream(ByteStream):
             else:
                 self._stage = "enable_password"
                 self._enqueue("Password:")
+        elif low.startswith(("display ", "show ", "ping ", "tracert ", "traceroute ")):
+            # 只读命令在用户/系统/子视图均可查；管道过滤由后端模拟。
+            self._flush_pending_config()
+            output = self.backend.run_command(line)
+            self._output_with_paging(output)
         elif low in ("save", "write", "write memory", "save force"):
+            if self._view == "system":
+                self._enqueue("Error: Unrecognized command found at '^' position.\r\n"
+                              + self._prompt())
+                return
             self._waiting_confirm = "save"
             self._enqueue("Warning: All the configuration will be saved. "
                           "Continue? [Y/N]:")
@@ -628,6 +711,37 @@ class MockConsoleStream(ByteStream):
             self._waiting_confirm = "reboot"
             self._enqueue("Warning: System will reboot. Continue? [Y/N]:")
         elif self._view == "system":
+            # 模拟真机视图校验：接口命令不在接口视图必须报错，不能假成功。
+            interface_only = re.match(
+                r"(?i)(undo\s+|no\s+)?(ip\s+address|ipv6\s+address|shutdown|"
+                r"port\s+link-type|port\s+default\s+vlan|switchport)\b", line)
+            is_interface = bool(re.match(
+                r"(?i)(gigabitethernet|ethernet|xgigabitethernet|vlanif|loopback|"
+                r"meth|serial|tunnel|bridge-aggregation)", self._subview or ""))
+            if interface_only and not is_interface:
+                self._enqueue("            ^\r\n"
+                              "Error: Unrecognized command found at '^' position.\r\n"
+                              + self._prompt())
+                return
+            if low.startswith("sysname ") and self._subview:
+                self._enqueue("Error: Unrecognized command found at '^' position.\r\n"
+                              + self._prompt())
+                return
+            known_config = re.match(
+                r"(?i)(undo\s+|no\s+)?(interface|vlan|ip|ipv6|description|"
+                r"shutdown|port|switchport|speed|duplex|mtu|sysname|hostname|"
+                r"ospf|bgp|acl|rule|aaa|local-user|user-interface|"
+                r"authentication|snmp-agent|ntp|dhcp|lldp|stp|lacp|"
+                r"eth-trunk|qos|traffic|classifier|behavior|policy|"
+                r"route-policy|ip-prefix|prefix-list|static|name|mode|"
+                r"peer|network|area|import-route|default-route|gateway|"
+                r"dns|domain|clock|info-center|logbuffer|header|banner)\b",
+                line)
+            if not known_config:
+                self._enqueue("            ^\r\n"
+                              "Error: Unrecognized command found at '^' position.\r\n"
+                              + self._prompt())
+                return
             # 配置行：缓冲到退出配置时一次性合并进演示配置（支持回滚全文替换）
             self._pending_config.append(line)
             if low.startswith("sysname "):
@@ -635,9 +749,27 @@ class MockConsoleStream(ByteStream):
                 self._subview = ""
             elif low.startswith("interface "):
                 self._subview = line.split(None, 1)[1].strip()
-            elif low.startswith(("vlan ", "aaa", "user-interface", "local-user")):
-                self._subview = line.split()[0]
+            elif re.match(r"(?i)vlan\s+\d+\s*$", line):
+                self._subview = "vlan" + line.split()[1]
+            elif low.startswith("ospf"):
+                parts = line.split()
+                self._subview = "ospf-" + (parts[1] if len(parts) > 1 else "1")
+            elif low.startswith("bgp "):
+                self._subview = "bgp-" + line.split()[1]
+            elif low.startswith("acl"):
+                parts = line.split()
+                self._subview = "acl-" + (parts[-1] if parts else "")
+            elif low == "aaa":
+                self._subview = "aaa"
+            elif low.startswith("user-interface"):
+                self._subview = "ui-" + line.split(None, 1)[1].replace(" ", "")
             self._enqueue(self._prompt())
+        elif re.match(r"(?i)(undo\s+|no\s+)?(ip\s+address|shutdown|vlan\s+\d+|"
+                      r"sysname\s+|interface\s+)", line):
+            # 用户视图裸变更命令与真机一致报错。
+            self._enqueue("            ^\r\n"
+                          "Error: Unrecognized command found at '^' position.\r\n"
+                          + self._prompt())
         else:
             output = self.backend.run_command(line)
             self._output_with_paging(output)
@@ -764,6 +896,15 @@ class RawConsoleSession:
         self._check_idle()
         try:
             return self.session.send_config(lines)
+        except ConsoleError as e:
+            raise TransportError(str(e)) from e
+        finally:
+            self.last_activity = time.time()
+
+    def execute_sequence(self, items: list[dict]) -> dict:
+        self._check_idle()
+        try:
+            return self.session.execute_sequence(items)
         except ConsoleError as e:
             raise TransportError(str(e)) from e
         finally:

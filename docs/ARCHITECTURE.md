@@ -149,10 +149,13 @@ diff 由 `difflib` 生成，前端高亮增删行。
 
 工具共 9 个：8 个只读工具 `list_devices`、`get_device_status`、`run_readonly_command`、
 `get_config`、`diff_config`、`get_topology`、`search_inspection`、`search_kb`，
-加 1 个变更提案工具 `propose_command(device_id, command, reason)`——它不执行变更，
-只调用 `approvals.submit_command(source="agent")` 建审批单（命令实为只读时直接执行、
-危险时拦截、只读角色提案被拒），把 `kind/approval_id` 以 JSON 回喂模型，
-系统提示词要求模型如实告知「已提交审批，等待管理员批准」及单号、不得声称已执行。
+加 1 个变更提案工具 `propose_command(device_id, command_sequence, reason,
+target_interface/target_context, verification_commands)`——它不执行变更，
+只调用 `approvals.submit_command(source="agent")` 建序列审批单（只读时直接
+执行、危险时拦截、缺目标上下文返回 `needs_input` 不建单、只读角色提案被拒），
+把完整序列、回退与 `kind/approval_id` 以 JSON 回喂模型。系统提示词与回答
+后处理共同要求结论先行、关键发现带数字、异常与下一步齐全，不倾倒回显，
+批准前不得声称已执行。
 设备为 Console 连接时 run_readonly_command 自动走串口，白名单不变。
 
 返回结构：`{reply, tool_trace, tool_calls, llm_available, citations}`。
@@ -165,49 +168,44 @@ diff 由 `difflib` 生成，前端高亮增删行。
 这一明细，不解析回答文本；对话区展开详情只给摘要与关键字段，完整回显在
 终端与审计中核对。
 
-### 命令分级与审批（单条变更通道，v1.2.0）
+### 命令策略与序列审批（v1.5.0）
 
-工作台手动命令与 Agent `propose_command` 提案共用 `approvals.submit_command`，
-分级口径单一事实源在 `app/approvals.py`（不复制清单：只读判定复用
-`agent.validate_readonly_command`，危险判定复用 `deploy.dangerous_command_label`）：
+手动命令、Agent、巡检模板、剧本与配置下发共用
+`app/command_policy.py` 作为单一事实源：只读白名单与管道过滤、危险清单、
+四厂商提示符视图判定、常用命令—视图规则、序列规范化/自动补全、校验命令
+与回退序列生成都在这里，不再各处复制清单。
 
 | 分级 | 判定 | 处理 |
 |---|---|---|
-| `readonly` | 首词 display/show/ping/tracert/traceroute 且无变更关键词/拼接符号 | 直接经 `transport.run_command` 执行，不建单，写审计 |
-| `change` | 其余单条命令（system-view、vlan、interface、shutdown、save 等） | 建 `pending` 审批单；管理员批准后经 `transport.send_config([command])` 执行（与下发同一传输通道），拒绝不执行 |
-| `dangerous` | 命中危险清单（reload/reboot/format/erase/delete/reset/write erase 等），或含 `; & \| > < \` $` 等多命令/管道/重定向符号，或空/超长（>500 字符） | 直接拦截、不建单，写审计 |
+| `readonly` | display/show/ping/tracert/traceroute，且管道段仅为 include/exclude/begin/count/section | 直接执行，不建单，写审计 |
+| `change` | 其余变更命令或完整序列 | 规范化为完整序列后建 `pending` 单；批准后同会话逐行执行 |
+| `dangerous` | reload/reboot/format/erase/delete/reset 等，或重定向、管道到变更/危险、拼接、命令替换 | 直接拦截、不建单，提示原因与等价安全写法 |
+| `needs_input` | 裸 `ip address/shutdown` 等缺目标接口/上下文 | 事前拦截、不建单，返回建议序列与缺失字段，绝不编造接口 |
 
 ```
-手动命令 POST /api/workbench/exec ┐
-Agent propose_command 提案        ┴→ approvals.submit_command 分级
-  → readonly: 执行返回 {kind:"executed", output}
-  → change:   建单返回 {kind:"pending", approval_id}（只读角色提案 403 + 审计）
-  → dangerous: 返回 {kind:"blocked", reason}
-管理员 POST /api/approvals/{id}/approve → 状态 pending→approved（抢占防重复批准）
-  → 执行 → executed / failed（回显截断存单据）；reject → rejected
-过期：pending 超 expires_at（默认 30 分钟，设置 approval_expire_minutes，1–1440）
-  在查询/审批时惰性标 expired 并审计，过期单不可批准、需重新提案
+手动命令 / Agent propose_command
+  → command_policy.normalize_sequence（视图校验、自动补全、回退生成）
+  → readonly: 直接执行；needs_input/blocked: 不建单；change: 建序列审批单
+管理员批准 → transport.execute_sequence（Console/SSH/Mock 同一接口）
+  → 每行发送前核对提示符视图；失败立即停，后续行 skipped
+  → 成功后跑只读 verification_commands；逐行结果落库
+回退 → POST /api/approvals/{id}/rollback-proposal 只生成新 pending 单
 ```
 
-审批单表 `command_approvals`：`id、device_id、device_name（提案时快照）、command、
-classification、source（agent/manual）、username（提出者）、context（Agent 理由/备注，
-截断 2000 字）、status（pending/approved/rejected/executed/failed/expired）、
-approver、decided_at、reject_reason、output（回显截断保存）、error、
-created_at、expires_at、executed_at`。老库启动时自动建表。
+提示符判定只把已知子视图后缀当子视图，主机名含连字符（如
+`[CONSOLE-HW]`、`[CORE-SW-01]`）仍是系统视图；`[HUAWEI-Vlanif1]`、
+`[HUAWEI-vlan100]`、`[HUAWEI-ospf-1]` 等才进入对应子视图。未知命令不
+误拦，只给警告；已知命令视图不符时自动补导航或事前要求补全。
 
-API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只读命令与查看队列）：
+审批单表 `command_approvals` 在原字段外新增 `sequence_json`、
+`execution_json`、`rollback_json`，老库启动自动补列；老单批准前重新
+规范化，缺上下文时保持 pending 并返回 400。API 入口
+`POST /api/workbench/exec` 与 `POST /api/approvals` 共用同一逻辑，支持
+`command_sequence/target_interface/target_context/verification_commands`。
 
-| 接口 | 说明 |
-|---|---|
-| `POST /api/workbench/exec`、`POST /api/approvals` | 统一命令入口（同一分级逻辑与返回结构 `kind=executed/pending/blocked/failed`） |
-| `GET /api/approvals?status=&device_id=&limit=` | 审批单列表（含 pending_count） |
-| `GET /api/approvals/{id}` | 单据详情 |
-| `POST /api/approvals/{id}/approve` | 批准并立即执行（仅管理员；非 pending 返回 409） |
-| `POST /api/approvals/{id}/reject` | 拒绝，可带 reason（仅管理员；非 pending 返回 409） |
-| `GET /api/workbench/device-status/{device_id}` | 工作台设备状态摘要（在线/最近巡检/待审批数） |
-
-限制：审批是单条命令、无跨单上下文（多行配置逐条提案或走批量下发）；
-提案/批准/拒绝/执行/拦截/过期全部写 `audit_logs`。
+交互终端 WebSocket 双向二进制帧原样转发字节（兼容旧文本帧），前端以
+屏幕状态机处理退格回显、ANSI 光标与清行；退格模式华为/华三默认 BS
+`0x08`、思科/锐捷默认 DEL `0x7F`，可切换并持久化，多行粘贴逐行节流。
 
 ### 配置下发（批量变更通道）
 
@@ -235,11 +233,10 @@ API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只
 1. **工具层**：Agent 只有只读工具 + `propose_command` 提案工具，没有任何
    直接写设备配置的工具——变更提案必须经管理员在审批队列批准才执行；
    巡检/备份命令全部来自 `templates.py` 的只读模板。
-2. **命令白名单**（`agent.validate_readonly_command`）：模型自由生成的命令
-   必须同时满足——首词在 `display/show/ping/tracert/traceroute` 内、
-   不含变更关键词（system-view、configure、undo、reset、save、delete 等）、
-   不含管道/重定向/命令拼接符号（`; & | > < \`` 等）。不满足直接拦截，
-   不下发设备，并把拦截记入审计日志。
+2. **命令白名单**（`command_policy`）：模型自由生成的只读命令首词须在
+   `display/show/ping/tracert/traceroute` 内；管道只允许
+   include/exclude/begin/count/section 过滤段逐段校验，重定向、拼接、
+   命令替换与管道到变更/危险命令一律拦截并审计。
 3. **命令分级审批**（`approvals.classify_command`）：工作台手动命令与 Agent 提案
    同一口径——只读直达、变更待批、危险与命令拼接直接拦截；只读角色不可提案/审批
    （后端 403）；审批单默认 30 分钟过期。批量下发仍走 deploy 门禁，两条通道互不替代。
@@ -306,10 +303,11 @@ Ollama 下载走后台任务 + 轮询：`POST /api/llm/ollama/pull` 启动守护
 python -m unittest discover -s tests -v
 ```
 
-覆盖（198 个用例）：回显解析器、白名单、加密、巡检规则与模板、
+覆盖（212 个用例）：回显解析器、白名单、加密、巡检规则与模板、
 调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
 6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
 Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，socat 虚拟串口对上的真实 pyserial 通道；以及命令分级与审批全流程
-（`tests/test_approvals.py` 18 个：三级分级、建单/批准执行/拒绝/过期、只读角色 403、
-危险拦截、审计、Agent propose_command 与 tool_calls 明细）。改解析器、白名单、协议适配、
+（`tests/test_approvals.py` 三级分级与审批全流程；
+`tests/test_v150_regression.py` 14 个：S5700 三个真机失败夹具、模拟改 IP
+序列审批/校验/回退、失败停行、老单兼容、终端字节流、Agent 质量与 DOM 冒烟）。改解析器、白名单、协议适配、
 下发/合规/剧本/审批分级判定逻辑时必须同步补/改用例。

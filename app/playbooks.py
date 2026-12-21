@@ -10,6 +10,7 @@ import ipaddress
 import re
 
 from . import db
+from .command_policy import validate_readonly_command
 from .crypto import decrypt_text
 from .devices import parsers
 from .devices.templates import vendor_commands
@@ -158,6 +159,11 @@ def _truncate(output: str) -> str:
 
 def _step(transport, title: str, command: str, judge) -> dict:
     """执行一条只读命令并判定；采集失败降级为 info，不中断剧本。"""
+    ok, reason = validate_readonly_command(command)
+    if not ok:
+        return {"title": title, "command": command,
+                "output": f"[已拦截] {reason}", "verdict": "info",
+                "finding": "剧本命令未通过统一只读校验，未发送到设备"}
     try:
         output = transport.run_command(command) or ""
     except Exception as e:  # noqa: BLE001 - 单步失败降级

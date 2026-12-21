@@ -33,7 +33,10 @@ class TestClassify(unittest.TestCase):
                     "display current-configuration",
                     "show running-config",
                     "ping 10.0.0.1", "tracert 10.0.0.254",
-                    "traceroute 10.0.0.254"]:
+                    "traceroute 10.0.0.254",
+                    "display current-configuration | include 254",
+                    "display version | include Huawei",
+                    "show running-config | section interface"]:
             self.assertEqual(classify_command(cmd), "readonly", cmd)
 
     def test_change_commands(self):
@@ -52,7 +55,8 @@ class TestClassify(unittest.TestCase):
                     "reload", "reboot", "erase startup-config",
                     "write erase", "factory-reset", "clear configuration",
                     "initialize", "vlan 10; reboot",
-                    "display version | include Huawei", "", "  "]:
+                    "display version | redirect flash:/x.txt",
+                    "display version | reboot", "", "  "]:
             self.assertEqual(classify_command(cmd), "dangerous", cmd)
 
     def test_detail_reason(self):

@@ -395,7 +395,7 @@ class TestTerminalAndSessions(ConsoleApiTestBase):
             "enable_password": ENABLE_PW})
         self.assertEqual(resp.status_code, 200, resp.text)
         with self.client.websocket_connect(f"/ws/console/{console['id']}") as ws:
-            first = ws.receive_text()
+            first = ws.receive_bytes().decode("utf-8", "replace")
             self.assertIn("Console 已连接", first)
             ws.send_text("admin\r")
             time.sleep(0.5)

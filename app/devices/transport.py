@@ -9,8 +9,12 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from copy import deepcopy
 
+from ..command_policy import (split_pipe_segments, validate_readonly_command,
+                              view_from_prompt)
 from . import hostkeys
+from .command_errors import classify_device_error
 from .mock_data import MOCK_BY_KEY, TRAFFIC_PROFILES
 from .templates import VENDORS, vendor_commands
 
@@ -28,6 +32,33 @@ class Transport(ABC):
     def send_config(self, lines: list[str]) -> str:
         """下发配置命令序列（变更通道，仅配置下发流程调用），返回回显。"""
 
+    def execute_sequence(self, items: list[dict]) -> dict:
+        """按审批序列逐行执行；具体传输应覆写以做提示符视图校验。"""
+        lines = [deepcopy(item) for item in (items or [])]
+        for idx, item in enumerate(lines, start=1):
+            item.setdefault("index", idx)
+            item["status"] = "pending"
+        for pos, item in enumerate(lines):
+            command = str(item.get("command") or "")
+            try:
+                if item.get("classification") == "readonly":
+                    item["output"] = self.run_command(command)
+                elif item.get("is_navigation"):
+                    item["output"] = ""
+                else:
+                    item["output"] = self.send_config([command])
+                item["status"] = "executed"
+            except Exception as exc:  # noqa: BLE001
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                for rest in lines[pos + 1:]:
+                    rest["status"] = "skipped"
+                return {"success": False, "lines": lines,
+                        "stopped_at": item.get("index"), "warnings": [],
+                        "cleanup": "", "final_view": {}}
+        return {"success": True, "lines": lines, "stopped_at": None,
+                "warnings": [], "cleanup": "", "final_view": {}}
+
     def collect(self, vendor: str, items: list[str]) -> dict:
         """按厂商模板批量采集，单项失败不中断整体，错误写入回显。"""
         cmds = vendor_commands(vendor)
@@ -35,6 +66,10 @@ class Transport(ABC):
         for item in items:
             cmd = cmds.get(item)
             if not cmd:
+                continue
+            ok, reason = validate_readonly_command(cmd, vendor)
+            if not ok:
+                raw[item] = f"[采集失败] 巡检模板命令未通过只读校验：{reason}"
                 continue
             try:
                 raw[item] = self.run_command(cmd)
@@ -160,6 +195,103 @@ class SSHTransport(Transport):
         except Exception as e:  # noqa: BLE001
             raise TransportError(f"配置下发失败：{e}") from e
 
+    def _ssh_prompt(self) -> str:
+        conn = self._connect()
+        try:
+            return str(conn.find_prompt() or "")
+        except Exception:
+            return str(getattr(conn, "base_prompt", "") or "")
+
+    def execute_sequence(self, items: list[dict]) -> dict:
+        """SSH 同一会话逐行执行审批序列，提示符判定视图，失败即停。"""
+        conn = self._connect()
+        vendor = self.device.get("vendor") or "unknown"
+        lines = [deepcopy(item) for item in (items or [])]
+        for idx, item in enumerate(lines, start=1):
+            item.setdefault("index", idx)
+            item["status"] = "pending"
+            item.setdefault("output", "")
+            item.setdefault("error_classification", {})
+        result = {"success": True, "lines": lines, "stopped_at": None,
+                  "warnings": [], "cleanup": "", "final_view": {}}
+        prompt = self._ssh_prompt()
+        # 若残留在配置视图，先 return/end 恢复到序列起点。
+        if view_from_prompt(prompt, vendor).get("kind") not in ("user", "privileged", "unknown"):
+            try:
+                exit_cmd = "end" if vendor in ("ruijie", "cisco") else "return"
+                conn.write_channel(exit_cmd + "\r\n")
+                conn.read_until_prompt(read_timeout=15)
+                prompt = self._ssh_prompt()
+                result["cleanup"] = "执行前已从残留配置视图恢复"
+            except Exception as exc:  # noqa: BLE001
+                for item in lines:
+                    item["status"] = "skipped"
+                result.update(success=False, stopped_at=0,
+                              cleanup=f"恢复视图失败：{exc}")
+                return result
+
+        def fail(pos, item, message, classification=None):
+            item["status"] = "failed"
+            item["error"] = message
+            item["error_classification"] = classification or {
+                "category": "unknown_error", "label": "执行失败",
+                "suggested_action": message}
+            for rest in lines[pos + 1:]:
+                rest["status"] = "skipped"
+            result.update(success=False, stopped_at=item.get("index"))
+            current_prompt = self._ssh_prompt()
+            if view_from_prompt(current_prompt, vendor).get("kind") not in (
+                    "user", "privileged", "unknown"):
+                try:
+                    exit_cmd = "end" if vendor in ("ruijie", "cisco") else "return"
+                    conn.write_channel(exit_cmd + "\r\n")
+                    conn.read_until_prompt(read_timeout=15)
+                    result["cleanup"] = "失败后已恢复到用户/特权视图，未自动回退已执行行"
+                except Exception:  # noqa: BLE001
+                    result["cleanup"] = "失败后恢复视图未确认，请人工核对提示符"
+            result["final_view"] = view_from_prompt(self._ssh_prompt(), vendor)
+            return result
+
+        for pos, item in enumerate(lines):
+            command = str(item.get("command") or "").strip()
+            prompt = self._ssh_prompt()
+            actual_view = view_from_prompt(prompt, vendor)
+            actual = actual_view.get("kind") or "unknown"
+            expected = (item.get("view_before") or {}).get("kind") or "unknown"
+            if not (expected == "unknown" or actual == "unknown" or expected == actual
+                    or {expected, actual} <= {"user", "privileged"}):
+                return fail(pos, item,
+                            f"视图不符，未发送该行：期望{item.get('view_label') or expected}，"
+                            f"设备当前为{actual_view.get('label') or actual}（{prompt}）。",
+                            {"category": "wrong_mode", "label": "视图/模式不对",
+                             "suggested_action": "已在发送前停住，请按完整序列重新提案。"})
+            item["status"] = "running"
+            item["actual_view_before"] = actual_view
+            try:
+                # send_command_timing + read_until_prompt 能跟随配置子视图提示符变化。
+                output = conn.send_command_timing(command, read_timeout=2)
+                output = (output or "") + conn.read_until_prompt(read_timeout=120)
+                if re.search(r"(?i)(continue\?|\[y/n\]|\[yes/no\])", output or ""):
+                    conn.write_channel("y\r\n")
+                    output += conn.read_until_prompt(read_timeout=120)
+            except Exception as exc:  # noqa: BLE001
+                item["output"] = str(exc)[-2000:]
+                return fail(pos, item, f"SSH 序列执行失败：{exc}", {
+                    "category": "transport_error", "label": "传输/超时错误",
+                    "suggested_action": "已停止后续行；确认已执行行影响后再决定回退。"})
+            item["output"] = (output or "")[:8000]
+            item["actual_view_after"] = view_from_prompt(self._ssh_prompt(), vendor)
+            classification = classify_device_error(
+                output, command=command, vendor=vendor, mode=actual)
+            item["error_classification"] = classification
+            if classification.get("category") not in (None, "", "none"):
+                return fail(pos, item,
+                            f"第 {item.get('index')} 行执行失败（{classification.get('label')}）："
+                            f"{(output or '').strip()[-500:]}", classification)
+            item["status"] = "executed"
+        result["final_view"] = view_from_prompt(self._ssh_prompt(), vendor)
+        return result
+
     def close(self):
         if self._conn is not None:
             try:
@@ -167,6 +299,39 @@ class SSHTransport(Transport):
             except Exception:  # noqa: BLE001
                 pass
             self._conn = None
+
+
+def _apply_pipe_filters(output: str, filters: list[str]) -> str:
+    """演示设备模拟 include/exclude/begin/count/section 管道过滤。"""
+    lines = (output or "").splitlines()
+    for segment in filters:
+        parts = segment.split(None, 1)
+        action = parts[0].lower() if parts else ""
+        pattern = parts[1].strip().strip("'\"") if len(parts) > 1 else ""
+        try:
+            regex = re.compile(pattern, re.I)
+            matched = lambda line: bool(regex.search(line))  # noqa: E731
+        except re.error:
+            matched = lambda line: pattern.lower() in line.lower()  # noqa: E731
+        if action == "include":
+            lines = [line for line in lines if matched(line)]
+        elif action == "exclude":
+            lines = [line for line in lines if not matched(line)]
+        elif action == "begin":
+            start = next((i for i, line in enumerate(lines) if matched(line)), len(lines))
+            lines = lines[start:]
+        elif action == "section":
+            start = next((i for i, line in enumerate(lines) if matched(line)), len(lines))
+            section = []
+            for line in lines[start:]:
+                if section and line.strip() in ("#", "!"):
+                    break
+                section.append(line)
+            lines = section
+        elif action == "count":
+            count = sum(1 for line in lines if matched(line)) if pattern else len(lines)
+            lines = [str(count)]
+    return "\n".join(lines)
 
 
 # Mock 状态：同一演示设备第二次拉配置时返回变更后的版本，便于演示 diff；
@@ -198,6 +363,10 @@ class MockTransport(Transport):
         self.state = _state_for(device["mock_key"], self.data)
 
     def run_command(self, command: str) -> str:
+        segments = split_pipe_segments(command)
+        if len(segments) > 1:
+            base_output = self.run_command(segments[0])
+            return _apply_pipe_filters(base_output, segments[1:])
         cmds = vendor_commands(self.device["vendor"])
         # 精确匹配模板命令
         for item, tpl in cmds.items():
@@ -260,7 +429,10 @@ class MockTransport(Transport):
         回滚时下发的是回滚点全文（行数很多且含 sysname/hostname 头），
         此时直接以全文替换当前配置，模拟真实回滚效果。
         """
-        clean = [ln.rstrip() for ln in lines if ln.strip() and ln.strip() != "#"]
+        clean = [ln.rstrip() for ln in lines if ln.strip() and ln.strip() != "#"
+                 and ln.strip().lower() not in (
+                     "system-view", "configure terminal", "quit", "exit",
+                     "return", "end")]
         with _mock_lock:
             self.state["deployed"] = True
             if len(clean) >= 8 and any(
@@ -276,11 +448,66 @@ class MockTransport(Transport):
                     if ln.strip() in ("return", "end"):
                         insert_at = i
                         break
-                added = [ln for ln in clean if ln.strip() not in existing]
+                # undo/no 行模拟真实撤销：删除对应配置行，不把撤销命令本身写入配置。
+                removals = []
+                additions = []
+                for ln in clean:
+                    stripped = ln.strip()
+                    if stripped.lower().startswith(("undo ", "no ")):
+                        removals.append(stripped.split(None, 1)[1].strip().lower())
+                    else:
+                        additions.append(ln)
+                if removals:
+                    current_lines = [ln for ln in current_lines
+                                     if ln.strip().lower() not in removals]
+                    existing = {ln.strip() for ln in current_lines}
+                added = [ln for ln in additions if ln.strip() not in existing]
                 new_lines = (current_lines[:insert_at] + ["#"] + added
                              + current_lines[insert_at:])
                 self.state["config"] = "\n".join(new_lines) + "\n"
         return "\n".join(f"[演示模式] 已执行: {ln}" for ln in clean)
+
+    def execute_sequence(self, items: list[dict]) -> dict:
+        """演示 SSH 设备按视图状态逐行执行；裸 ip address 会真实报错。"""
+        lines = [deepcopy(item) for item in (items or [])]
+        for idx, item in enumerate(lines, start=1):
+            item.setdefault("index", idx)
+            item["status"] = "pending"
+            item.setdefault("output", "")
+            item.setdefault("error_classification", {})
+        family_ios = self.device.get("vendor") in ("ruijie", "cisco")
+        current = {"kind": "privileged" if family_ios else "user", "target": "",
+                   "label": "特权视图" if family_ios else "用户视图", "prompt": ""}
+        result = {"success": True, "lines": lines, "stopped_at": None,
+                  "warnings": [], "cleanup": "", "final_view": current}
+        for pos, item in enumerate(lines):
+            command = str(item.get("command") or "").strip()
+            expected = (item.get("view_before") or {}).get("kind") or "unknown"
+            if not (expected == "unknown" or expected == current["kind"]
+                    or {expected, current["kind"]} <= {"user", "privileged"}):
+                item["status"] = "failed"
+                item["error"] = (f"视图不符，未发送该行：期望{item.get('view_label') or expected}，"
+                                 f"当前{current.get('label')}")
+                item["error_classification"] = {
+                    "category": "wrong_mode", "label": "视图/模式不对",
+                    "suggested_action": "请按完整序列重新提案。"}
+                for rest in lines[pos + 1:]:
+                    rest["status"] = "skipped"
+                result.update(success=False, stopped_at=item.get("index"),
+                              final_view=current)
+                return result
+            item["actual_view_before"] = deepcopy(current)
+            if item.get("classification") == "readonly":
+                item["output"] = self.run_command(command)
+            elif item.get("is_navigation"):
+                item["output"] = ""
+            else:
+                item["output"] = self.send_config([command])
+            current = deepcopy(item.get("view_after") or current)
+            item["actual_view_after"] = deepcopy(current)
+            item["status"] = "executed"
+        result["final_view"] = current
+        return result
 
     def close(self):
         pass

@@ -1382,7 +1382,11 @@ def chat(body: ChatBody, request: Request):
 
 class ApprovalSubmitBody(BaseModel):
     device_id: int
-    command: str
+    command: str = ""
+    command_sequence: list[str] = []  # 完整变更序列，逐行含视图导航
+    target_interface: str = ""        # 裸接口命令的目标接口，如 Vlanif1
+    target_context: str = ""          # ACL/OSPF/BGP/用户界面等目标上下文
+    verification_commands: list[str] = []  # 执行后只读校验命令
     source: str = "manual"          # agent | manual
     context: str = ""               # Agent 理由 / 手动备注
 
@@ -1402,6 +1406,10 @@ def _submit_command(body: ApprovalSubmitBody, request: Request):
     sess = current_session(request)
     return _approval_call(
         approvals.submit_command, body.device_id, body.command,
+        command_sequence=body.command_sequence,
+        target_interface=body.target_interface,
+        target_context=body.target_context,
+        verification_commands=body.verification_commands,
         source=body.source, context=body.context,
         username=sess["username"], role=sess.get("role") or "readonly",
         fernet_key=sess.get("fernet_key"))
@@ -1409,8 +1417,8 @@ def _submit_command(body: ApprovalSubmitBody, request: Request):
 
 @app.post("/api/approvals")
 def create_approval(body: ApprovalSubmitBody, request: Request):
-    """命令统一入口：只读直接执行返回 output（不建单）；变更建 pending 单；
-    危险拦截。返回 kind=executed/pending/blocked/failed（见 approvals）。"""
+    """命令/序列统一入口：只读直达、变更序列建 pending、危险拦截、
+    缺目标上下文事前返回 needs_input（不建单）。"""
     return _submit_command(body, request)
 
 
@@ -1449,6 +1457,16 @@ def reject_approval(approval_id: int, request: Request,
     return _approval_call(approvals.reject, approval_id,
                           username=sess["username"],
                           reason=(body.reason if body else ""))
+
+
+@app.post("/api/approvals/{approval_id}/rollback-proposal")
+def rollback_proposal(approval_id: int, request: Request):
+    """把回退序列生成新的待审批单，绝不直接执行回退。"""
+    sess = require_admin(request)
+    return _approval_call(
+        approvals.propose_rollback, approval_id,
+        username=sess["username"], role=sess.get("role") or "readonly",
+        fernet_key=sess.get("fernet_key"))
 
 
 @app.get("/api/workbench/device-status/{device_id}")
@@ -2010,7 +2028,7 @@ def console_session_detail(session_id: int, request: Request):
 @app.websocket("/ws/console/{device_id}")
 async def console_terminal_ws(websocket: WebSocket, device_id: int):
     """Web 终端：cookie 会话鉴权且仅管理员；只读拒绝并关闭、写审计。
-    协议：服务端发文本帧，客户端发文本帧，特殊键以原始控制字符发送。"""
+    协议：双向二进制帧原样转发字节（兼容旧文本帧），控制键不转义。"""
     await websocket.accept()
     token = websocket.cookies.get("netops_session", "")
     sess = SESSIONS.get(token)
