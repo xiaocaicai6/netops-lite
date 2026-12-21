@@ -9,6 +9,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 
+from . import hostkeys
 from .mock_data import MOCK_BY_KEY, TRAFFIC_PROFILES
 from .templates import VENDORS, vendor_commands
 
@@ -56,11 +57,24 @@ class SSHTransport(Transport):
         from netmiko import ConnectHandler
 
         vendor = VENDORS.get(self.device["vendor"], VENDORS["huawei"])
+        host = self.device["ip"]
+        port = int(self.device.get("port") or 22)
+        # 登录前先校验主机密钥（首次自动记录指纹，变更即拒绝，
+        # 且拒绝发生在发送账号密码之前）；正式登录再严格校验一次。
+        try:
+            hostkeys.ensure_pinned(host, port)
+        except hostkeys.HostKeyChangedError as e:
+            raise TransportError(str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(f"SSH 连接失败（取主机密钥阶段）：{e}") from e
         try:
             self._conn = ConnectHandler(
                 device_type=vendor["netmiko_type"],
-                host=self.device["ip"],
-                port=int(self.device.get("port") or 22),
+                host=host,
+                port=port,
+                ssh_strict=True,
+                alt_host_keys=True,
+                alt_key_file=str(hostkeys.known_hosts_path()),
                 username=self.device.get("username") or "",
                 password=self.password,
                 timeout=15,
