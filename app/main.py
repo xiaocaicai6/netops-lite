@@ -2362,6 +2362,10 @@ class SettingsBody(BaseModel):
     snapshot_enabled: bool | None = None
     snapshot_daily_time: str | None = None
     snapshot_keep_daily: int | None = None
+    # v2.2 Agent 自适应
+    agent_heal_budget: int | None = None
+    agent_state_cache_sec: int | None = None
+    agent_probe_enabled: bool | None = None
 
 
 def _console_idle_setting(settings: dict) -> int:
@@ -2423,6 +2427,10 @@ def get_settings(request: Request):
                 float(s.get("snapshot_keep_daily") or 7)),
             "snapshot_last_at": s.get("snapshot_last_at") or "",
             "snapshot_last_error": s.get("snapshot_last_error") or "",
+            "agent_heal_budget": int(float(s.get("agent_heal_budget") or 4)),
+            "agent_state_cache_sec": int(
+                float(s.get("agent_state_cache_sec") or 120)),
+            "agent_probe_enabled": s.get("agent_probe_enabled", "1") == "1",
         },
     }
 
@@ -2439,6 +2447,11 @@ def update_settings(body: SettingsBody, request: Request):
     if "topology_refresh_min" in data:
         data["topology_refresh_min"] = max(
             0, min(int(data["topology_refresh_min"]), 1440))
+    if "agent_heal_budget" in data:
+        data["agent_heal_budget"] = max(0, min(int(data["agent_heal_budget"]), 12))
+    if "agent_state_cache_sec" in data:
+        data["agent_state_cache_sec"] = max(
+            0, min(int(data["agent_state_cache_sec"]), 3600))
     if "snapshot_keep_daily" in data:
         data["snapshot_keep_daily"] = max(
             1, min(int(data["snapshot_keep_daily"]), 60))
@@ -2473,6 +2486,89 @@ def update_settings(body: SettingsBody, request: Request):
                  ", ".join(list(data.keys()) + (["alert_smtp_password"]
                                                  if smtp_password else [])))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ 一键更新
+
+@app.get("/api/update/check")
+def update_check(request: Request):
+    require_admin(request)
+    from . import updater
+    try:
+        return updater.check_update()
+    except updater.UpdateError as e:
+        raise HTTPException(e.status, e.detail) from e
+
+
+@app.get("/api/update/status")
+def update_status(request: Request):
+    current_session(request)
+    from . import updater
+    return {"version": __version__, "state": updater.read_state()}
+
+
+class UpdateStartBody(BaseModel):
+    confirm_pending: bool = False
+
+
+@app.post("/api/update/start")
+def update_start(body: UpdateStartBody, request: Request):
+    sess = require_admin(request)
+    from . import updater
+    try:
+        return updater.start_update(
+            sess["username"], confirm_pending=body.confirm_pending)
+    except updater.UpdateError as e:
+        raise HTTPException(e.status, {"message": e.detail, **e.extra}) from e
+
+
+# ------------------------------------------------------------------ Agent 经验/画像
+# v2.2 自适应引擎：经验可查看/删除/导出/转知识条目，画像可查看。
+
+@app.get("/api/agent/experience")
+def agent_experience_list(request: Request, device_id: int | None = None):
+    current_session(request)
+    from . import adaptive
+    return {"items": adaptive.list_experience(device_id=device_id)}
+
+
+@app.get("/api/agent/experience/export")
+def agent_experience_export(request: Request):
+    current_session(request)
+    from . import adaptive
+    return {"items": adaptive.list_experience(limit=1000),
+            "exported_at": db.now_iso()}
+
+
+@app.delete("/api/agent/experience/{entry_id}")
+def agent_experience_delete(entry_id: int, request: Request):
+    sess = require_admin(request)
+    from . import adaptive
+    if not adaptive.delete_experience(entry_id):
+        raise HTTPException(404, f"经验条目不存在：id={entry_id}")
+    db.audit(sess["username"], "删除Agent经验", f"经验条目 #{entry_id}")
+    return {"ok": True}
+
+
+@app.post("/api/agent/experience/{entry_id}/to-knowledge")
+def agent_experience_to_knowledge(entry_id: int, request: Request):
+    sess = require_admin(request)
+    from . import adaptive
+    try:
+        return adaptive.experience_to_knowledge(
+            entry_id, username=sess["username"])
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.get("/api/devices/{device_id}/profile")
+def device_profile(device_id: int, request: Request):
+    current_session(request)
+    from . import adaptive
+    device = db.query_one("SELECT * FROM devices WHERE id=?", (device_id,))
+    if not device:
+        raise HTTPException(404, f"设备不存在：id={device_id}")
+    return adaptive.get_profile(device)
 
 
 # ------------------------------------------------------------------ 平台日志

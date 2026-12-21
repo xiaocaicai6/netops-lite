@@ -448,7 +448,7 @@ class TestAgentSummaryContract(unittest.TestCase):
 
     def test_system_prompt_requires_conclusion_first_summary(self):
         from app import agent
-        for phrase in ("先给一句话结论", "关键发现", "下一步建议",
+        for phrase in ("直接给结论", "关键发现", "禁止「下一步建议」",
                        "正文不要倾倒大段回显", "error_classification",
                        "equivalent_command"):
             self.assertIn(phrase, agent.SYSTEM_PROMPT)
@@ -467,7 +467,7 @@ class TestAgentSummaryContract(unittest.TestCase):
             result = agent.run_agent(
                 {"username": "admin", "fernet_key": b"x"}, [], "查一下 CPU")
         self.assertEqual(result["reply"], "结论：正常。")
-        self.assertIn("先给一句话结论",
+        self.assertIn("直接给结论",
                       captured["messages"][0]["content"])
 
     def test_frontend_markdown_escapes_before_rendering(self):

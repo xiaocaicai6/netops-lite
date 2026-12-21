@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db, followups, inspection, knowledge, llm, platform_log
+from . import adaptive, db, followups, inspection, knowledge, llm, platform_log
 from .platform_log import redact_text
 from .command_policy import (
     classify_command_detail,
@@ -305,47 +305,123 @@ def tool_run_readonly_command(ctx, args) -> str:
                                    fernet_key=ctx.get("fernet_key"))
     else:
         transport = make_transport(device, password)
-    try:
-        # v2.1：管道过滤带 ^ 锚点或设备端过滤报错时，自动拉全量本地过滤
-        result = run_readonly_with_fallback(transport.run_command, command)
-        output = result["output"]
-    except Exception as e:  # noqa: BLE001
+    # v2.2 自适应执行：缓存复用→经验避坑→报错按类别通用自愈（预算内），
+    # 管道本地过滤兜底包含在引擎内；占用立即停不连环重试。
+    heal = adaptive.execute_readonly_adaptive(
+        device, command, transport.run_command,
+        username=ctx.get("username", ""))
+    transport.close()
+    occupied_attempt = next(
+        (a for a in heal["attempts"]
+         if a.get("category") == "serial_occupied"), None)
+    if occupied_attempt:
+        e = occupied_attempt.get("error") or "串口被终端占用"
         db.audit(ctx["username"], "命令执行失败", f"设备 {device['name']} 命令 {command}：{e}")
-        occupied = "已被占用" in str(e) or "占用" in str(e)
-        if occupied:
-            return json.dumps({
-                "status": "transport_error", "device_id": device["id"],
-                "device_name": device["name"], "command": command,
-                "message": (f"串口正被终端会话占用，这条命令没发到设备：{e}"),
-                "error_classification": {
-                    "category": "serial_occupied", "label": "串口被终端占用",
-                    "suggested_action": "请用户先断开工作台终端连接，"
-                                        "再重新查询；占用期间不要连环重试"
-                                        "其他命令，都会同样失败。"},
-                "guidance": ("明确告诉用户：终端还连着串口，Agent 命令发不"
-                             "进去；请先断开终端再查。不要继续连环发只读"
-                             "命令重试，也不要把占用说成设备故障。"),
-            }, ensure_ascii=False)
         return json.dumps({
             "status": "transport_error", "device_id": device["id"],
             "device_name": device["name"], "command": command,
-            "message": f"命令执行失败：{e}",
+            "message": f"串口正被终端会话占用，这条命令没发到设备：{e}",
+            "error_classification": {
+                "category": "serial_occupied", "label": "串口被终端占用",
+                "suggested_action": "请用户先断开工作台终端连接，再重新查询；"
+                                    "占用期间不要连环重试其他命令。"},
+            "heal_attempts": heal["attempts"],
+            "guidance": ("明确告诉用户：终端还连着串口，Agent 命令发不进去；"
+                         "请先断开终端再查。不要继续连环发只读命令重试，"
+                         "也不要把占用说成设备故障。"),
+        }, ensure_ascii=False)
+    if heal["exhausted"] and not heal["output"]:
+        db.audit(ctx["username"], "命令执行失败",
+                 f"设备 {device['name']} 命令 {command}：{heal['summary']}")
+        return json.dumps({
+            "status": "transport_error", "device_id": device["id"],
+            "device_name": device["name"], "command": command,
+            "message": heal["summary"],
             "error_classification": {
                 "category": "transport_error", "label": "传输/超时错误",
-                "suggested_action": "先说明影响与失败分类，再给替代查法"
-                                    "或需用户确认的点，不要堆报错原文。"},
-            "guidance": "先说明影响与失败分类，再给替代查法或需用户确认的点，不要堆报错原文。",
+                "suggested_action": "已自动尝试多条恢复路径仍失败，"
+                                    "汇总卡点请用户介入，不要再连环重试。"},
+            "heal_attempts": heal["attempts"],
+            "guidance": "汇总已尝试的恢复路径与卡点请用户介入，不要堆报错原文、不要再重试。",
         }, ensure_ascii=False)
-    finally:
-        transport.close()
+    output = heal["output"]
+    result = {"notes": [heal["summary"]] if heal["healed"] or heal["from_cache"] else [],
+              "local_filtered": any(
+                  "本地过滤" in str(n) for a in heal["attempts"]
+                  for n in (a.get("filter_notes") or []))}
     db.audit(ctx["username"], "命令执行", f"设备 {device['name']} 执行只读命令：{command}")
-    structured = structured_command_result(device, command, output)
+    structured = structured_command_result(device, heal["command_used"], output)
+    structured["command"] = command
+    structured["command_used"] = heal["command_used"]
+    structured["heal_attempts"] = heal["attempts"]
+    structured["from_cache"] = heal["from_cache"]
+    structured["healed"] = heal["healed"]
+    if heal["exhausted"]:
+        structured["message"] = heal["summary"]
+        structured["guidance"] = ("已自动尝试多条恢复路径仍未成功，"
+                                  "汇总已尝试路径与卡点请用户介入。")
     if result.get("notes"):
         structured["filter_notes"] = result["notes"]
         structured["local_filtered"] = bool(result.get("local_filtered"))
         structured["guidance"] = ("；".join(result["notes"]) + " "
                                   + structured.get("guidance", ""))
     return json.dumps(structured, ensure_ascii=False)
+
+
+
+def tool_run_readonly_batch(ctx, args) -> str:
+    """批量只读采集：多命令同一会话一次往返，逐条走自适应引擎/缓存。
+
+    目标驱动效率：确认环境状态时一次采齐，不逐条建会话、不重复查
+    缓存内已有状态。单条失败不拖垮整批，失败条目带自愈尝试汇总。
+    """
+    device = _device_or_error(args.get("device_id"))
+    if not device:
+        return "错误：设备不存在，请先用 list_devices 确认 device_id"
+    commands = [str(c).strip() for c in (args.get("commands") or [])
+                if str(c).strip()][:12]
+    if not commands:
+        return "错误：commands 为空"
+    password = decrypt_text(ctx["fernet_key"], device.get("password_enc", ""))
+    import inspect as _inspect
+    if "fernet_key" in _inspect.signature(make_transport).parameters:
+        transport = make_transport(device, password,
+                                   fernet_key=ctx.get("fernet_key"))
+    else:
+        transport = make_transport(device, password)
+    results = []
+    try:
+        for command in commands:
+            ok, reason = validate_readonly_command(command, device.get("vendor"))
+            if not ok:
+                results.append({"command": command, "status": "blocked",
+                                "message": reason})
+                continue
+            heal = adaptive.execute_readonly_adaptive(
+                device, command, transport.run_command,
+                username=ctx.get("username", ""))
+            structured = structured_command_result(
+                device, heal["command_used"], heal["output"])
+            structured.update({
+                "command": command, "command_used": heal["command_used"],
+                "heal_attempts": heal["attempts"],
+                "from_cache": heal["from_cache"], "healed": heal["healed"],
+                "raw_excerpt": structured["raw_excerpt"][:500]})
+            if heal["exhausted"]:
+                structured["message"] = heal["summary"]
+            results.append(structured)
+    finally:
+        transport.close()
+    db.audit(ctx["username"], "命令执行",
+             f"设备 {device['name']} 批量只读采集 {len(commands)} 条（单会话）")
+    return json.dumps({
+        "device": device["name"], "device_id": device["id"],
+        "status": "success" if all(r.get("status") == "success"
+                                   for r in results) else "warning",
+        "results": results,
+        "guidance": "只用各条 key_fields 提炼结论；失败条目已自动自愈尝试，"
+                    "汇总卡点不要连环重试。",
+    }, ensure_ascii=False)
 
 
 def tool_get_config(ctx, args) -> str:
@@ -474,6 +550,7 @@ def tool_propose_command(ctx, args) -> str:
         command = config_text
         sequence = []
     reason = str(args.get("reason", "") or "")
+    device = _device_or_error(device_id) or {"id": device_id}
     try:
         result = approvals.submit_command(
             device_id, command, source="agent", context=reason,
@@ -483,7 +560,10 @@ def tool_propose_command(ctx, args) -> str:
             target_context=str(args.get("target_context", "") or ""),
             verification_commands=args.get("verification_commands") or [],
             window_start=str(args.get("change_window_start", "") or ""),
-            window_end=str(args.get("change_window_end", "") or ""))
+            window_end=str(args.get("change_window_end", "") or ""),
+            goal=adaptive.extract_goal(
+                str(args.get("goal") or ctx.get("goal_text") or reason),
+                device))
     except approvals.ApprovalError as e:
         return json.dumps({
             "ok": False, "kind": "forbidden" if e.status == 403 else "error",
@@ -547,6 +627,7 @@ TOOLS_IMPL = {
     "list_devices": tool_list_devices,
     "get_device_status": tool_get_device_status,
     "run_readonly_command": tool_run_readonly_command,
+    "run_readonly_batch": tool_run_readonly_batch,
     "get_config": tool_get_config,
     "diff_config": tool_diff_config,
     "get_topology": tool_get_topology,
@@ -570,6 +651,14 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer"}, "command": {"type": "string"}},
             "required": ["device_id", "command"]}}},
+    {"type": "function", "function": {
+        "name": "run_readonly_batch",
+        "description": "批量只读采集：一次传多条只读命令，同一会话一次往返采齐（如同时确认接口/VLAN/版本），服务端自动复用状态缓存与报错自愈。需要确认环境状态时优先用它，不要逐条调用 run_readonly_command",
+        "parameters": {"type": "object", "properties": {
+            "device_id": {"type": "integer"},
+            "commands": {"type": "array", "items": {"type": "string"},
+                         "description": "只读命令列表，最多 12 条"}},
+            "required": ["device_id", "commands"]}}},
     {"type": "function", "function": {
         "name": "get_config", "description": "读取某台设备最新一份配置备份",
         "parameters": {"type": "object", "properties": {
@@ -629,7 +718,7 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 1. 只能用工具获取真实数据，禁止编造状态、数值、回显或接口名；没有数据就明说缺什么。
 2. 变更没有直接执行权。必须用 propose_command 提交完整 command_sequence：进入系统视图→进入目标接口/上下文→变更行→quit/exit→return/end，并写 reason、target_interface/target_context 与只读 verification_commands。禁止只提案裸 ip address、shutdown、description 等缺视图上下文命令。目标不明确先问用户；服务端返回 needs_input 时，若上下文能确定目标就补全重提，不能确定只问缺失项。批准前绝不声称已执行。
 3. 只读查询优先用带管道过滤的精确命令，如 display current-configuration | include 254；不要为了找一行拉整份配置再倾倒给用户。
-4. 回答结构固定且克制：先给一句话结论；再列关键发现（带数字、去重、按重要性排序，最多 5 条）；再列异常与风险（没有就写无）；最后给下一步建议。简单问题可压缩为结论+1 条依据+下一步，不要强行套大标题。证据只引命令名与关键值，正文不要倾倒大段回显，不重复工具卡片已有内容，不逐条复述执行过程。
+4. 回答直接给结论，说完即止：先一句话结论；再列关键发现（带数字、去重、按重要性排序，最多 5 条）；异常与风险有才写、没有不写。禁止「下一步建议」段落、客套收尾、罗列可选动作、反问要不要继续——用户需要时会自己问。仅两种情况可提问：真正阻塞需用户决策（缺目标接口、审批待批、高风险确认），或目标本身有歧义且查证无法消除。证据只引命令名与关键值，正文不要倾倒大段回显，不重复工具卡片已有内容，不逐条复述执行过程。后续命令建议只以按钮形式呈现，正文不文字复述。
 5. 多步任务先用一句话说明计划，再调用工具；执行中不 narrate 每一步，结束只给汇总、影响与待用户决策项。
 6. 失败叙事先说影响，再说 error_classification 分类与已尝试的自愈，最后说需要用户确认什么；不要堆报错原文。命令不存在换 equivalent_command；语法错误修正参数；权限不足明说；视图不对生成完整修正序列重新提案；功能未开启（如 LLDP）明说无法获取并提案开启。不要原样重复失败命令。
 7. LLDP 未开启时必须明确说「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居。
@@ -641,7 +730,10 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 13. 批量与范围：用户说「1~24 口」「所有接入端口」「批量」时，target_interface 填范围（如 GigabitEthernet0/0/1~GigabitEthernet0/0/24），command_sequence 只写变更行本身（如 port link-type access、port default vlan 100），服务端自动补 port-group/interface range 导航；绝不逐口展开几十行。范围不确定时先用一条只读命令确认接口清单（如 display interface brief），能查的自己查，不要反问用户能查到的信息；查不到再问。提案理由写清影响范围与数量。
 14. 只读失败处理：工具返回 serial_occupied（串口被终端占用）时，立即停止发其他命令，明确请用户断开终端后再查，不要连环重试、不要说成设备故障。管道过滤失败服务端已自动本地过滤；仍失败时换等价命令或去掉过滤拉全量本地判断，不要原样重复、不要连环发四条同类失败命令。失败原因必须在回答中用人话说明。
 15. 结合设备实际：上下文给了当前设备型号/接口/VLAN 摘要时，提案必须与之适配（接口命名、数量、已有 VLAN）；摘要缺失或过期时先只读确认再提案。少问废话：能从上下文/只读查询确定的直接做，变更走审批直接提案，只在真正缺关键信息（如目标 VLAN 号）时问一句。
-16. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
+17. 目标驱动与效率：先形成目标与验证方法再行动；确认环境状态用 run_readonly_batch 一次采齐，复用画像/缓存不重复查；简单任务走快速路径直接提案，复杂任务才多轮。完成以目标达成验证为准（如 VLAN 生效接口数），不是命令发完。
+18. 自愈分工：只读命令的换写法/本地过滤/重连已由服务端自适应引擎自动完成（结果含 heal_attempts），不要自己连环重试同类命令；引擎汇总已尝试路径仍失败时，把卡点汇总给用户求助。变更报错只生成修正提案走审批，绝不自动重发。
+19. 经验复用：上下文含设备环境画像（已验证命令/踩过的坑）时优先复用已验证写法、避开已证伪写法；与实时回显冲突时以实时为准。
+20. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -749,6 +841,12 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
                                if isinstance(parsed, dict) else []),
         "missing_field": (parsed.get("missing_field") or ""
                           if isinstance(parsed, dict) else ""),
+        "heal_attempts": (parsed.get("heal_attempts") or []
+                          if isinstance(parsed, dict) else []),
+        "command_used": (parsed.get("command_used") or ""
+                         if isinstance(parsed, dict) else ""),
+        "from_cache": bool(parsed.get("from_cache"))
+                      if isinstance(parsed, dict) else False,
     }
 
 
@@ -796,6 +894,13 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
             return match.group(0)
         return "（原始回显已在终端区留痕，正文不重复贴出。）"
     text = re.sub(r"```(?:\w+)?\n(.*?)```", _replace_code, text, flags=re.S)
+    # 回答风格：删除模型自加的「下一步建议」类段落（标题起至文末或
+    # 下一标题前），结论+发现说完即止；阻塞提问由下方确定性逻辑补
+    text = re.sub(
+        r"(?ms)^[\s#>*\-]*(下一步建议|建议下一步|后续建议|下一步|建议)"
+        r"[:：]?\s*\n.*?(?=^#{1,6}\s|\Z)", "", text).strip()
+    text = re.sub(r"(?m)^[\s#>*\-]*(下一步建议|后续建议)[:：].*$", "",
+                  text).strip()
     seen = set()
     lines = []
     for raw in text.splitlines():
@@ -818,7 +923,7 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
         approval_ids = [str(item.get("approval_id")) for item in pending
                         if item.get("approval_id")]
         if approval_ids and not any(f"#{item}" in text for item in approval_ids):
-            text += f"\n\n下一步：请在审批区核对完整序列后批准或拒绝（审批单 #{'、#'.join(approval_ids)}）。"
+            text += f"\n\n待你决策：审批单 #{'、#'.join(approval_ids)} 已提交，请在审批区批准或拒绝。"
     blocked = [item for item in trace if item.get("status") == "blocked"]
     for item in blocked:
         note = item.get("message") or "命令被拦截，未执行。"
@@ -829,9 +934,9 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
     needs_input = [item for item in trace if item.get("missing_field")]
     if needs_input and "接口" not in text and "上下文" not in text:
         field = needs_input[0].get("missing_field")
-        text += ("\n\n下一步：请补充目标接口（如 Vlanif1）。"
+        text += ("\n\n需要你补充：目标接口（如 Vlanif1）。"
                  if field == "target_interface"
-                 else "\n\n下一步：请补充目标上下文（如 acl 2000 / ospf 1）。")
+                 else "\n\n需要你补充：目标上下文（如 acl 2000 / ospf 1）。")
     if trace and not re.search(r"(结论|已提交|未建|无法|正常|异常|失败|拦截|待审批)",
                                text[:100]):
         if not text.startswith(("#", "-", "*")):
@@ -844,7 +949,7 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
 def _agent_result(reply, tool_trace, llm_available, citations,
                   images_sent=False, image_notice="", channel=None,
                   llm_error=None, channels=None, followup_commands=None,
-                  context_used=None) -> dict:
+                  context_used=None, plan=None) -> dict:
     """统一返回结构：旧字段 reply/tool_trace/llm_available/citations 不变，
     新增 tool_calls（与 tool_trace 同内容）供前端渲染紧凑活动流；
     images_sent/image_notice 说明本轮图片是否真的发给了模型；
@@ -856,7 +961,7 @@ def _agent_result(reply, tool_trace, llm_available, citations,
             "image_notice": image_notice, "channel": channel,
             "llm_error": llm_error, "channels": channels or [],
             "followup_commands": followup_commands or [],
-            "context_used": context_used}
+            "context_used": context_used, "plan": plan}
 
 
 def sanitize_playbook_context(context) -> dict | None:
@@ -1065,7 +1170,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 reply = (f"结论：已把整段配置解析为 {seq_len} 行命令序列并提交审批"
                          f"（审批单 #{parsed_result.get('approval_id')}，"
                          f"{parsed_result.get('risk_label') or ''}），批准前不会执行。"
-                         f"{skipped_note}\n\n下一步：请在审批区逐行核对视图与风险后批准或拒绝；"
+                         f"{skipped_note}\n\n待你决策：请在审批区逐行核对视图与风险后批准或拒绝；"
                          "存疑行已在审批卡标出。")
             elif kind == "blocked":
                 reply = (f"结论：整段配置未提交审批。{parsed_result.get('message')}"
@@ -1108,10 +1213,21 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     except Exception:  # noqa: BLE001 - 知识库不可用不影响对话
         citations = []
     device_hint = ""
+    current = None
     if ctx.get("device_id"):
         current = _device_or_error(ctx["device_id"])
         if current:
             device_hint = "\n" + build_device_context(current)
+            profile_text = adaptive.profile_context(current)
+            if profile_text:
+                device_hint += "\n" + profile_text
+    # v2.2 目标驱动计划：目标/步骤/验证方法随结果返回前端紧凑展示，
+    # 决策轨迹写平台日志 agent 类别
+    plan = adaptive.build_plan(user_message or "", current)
+    ctx["goal_text"] = user_message or ""
+    device_hint += ("\n【执行计划】目标：" + (plan["goal"]["text"][:120] or "—")
+                    + "；步骤：" + " → ".join(s["label"] for s in plan["steps"])
+                    + ("；快速路径：复用画像/经验直接推进" if plan["fast_path"] else ""))
     # 剧本联动（4.1）：前端一键带入的剧本结果注入上下文并明示，
     # Agent 接续分析不重查；服务端重建/脱敏/限长，不信任前端原文
     playbook_context = sanitize_playbook_context(context)
@@ -1189,12 +1305,28 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 model_candidates=model_candidates)
         except Exception:  # noqa: BLE001 - 建议生成失败不影响回答
             suggestions = []
+        # 计划步骤状态按工具轨迹收口：有提案→提案完成待批准；
+        # 有只读采集→采集完成；验证在审批执行后由目标判定收口
+        for step in plan["steps"]:
+            if step["key"] in ("collect", "confirm_state") and any(
+                    t["tool"] in ("run_readonly_command", "run_readonly_batch",
+                                  "get_device_status") for t in tool_trace):
+                step["status"] = "done"
+            if step["key"] == "propose" and any(
+                    t["tool"] == "propose_command" for t in tool_trace):
+                step["status"] = "done"
+                step["note"] = "已提交审批，待批准执行后验证目标"
+            if step["key"] in ("answer", "understand"):
+                step["status"] = "done"
+        plan["heal_attempts"] = [
+            attempt for t in tool_trace
+            for attempt in (t.get("heal_attempts") or [])]
         return _agent_result(image_notice + clean_reply, tool_trace, avail,
                              citations, images_sent=vision,
                              image_notice=image_notice,
                              channel=channel_info,
                              followup_commands=suggestions,
-                             context_used=context_used)
+                             context_used=context_used, plan=plan)
 
     degraded = False
 

@@ -486,6 +486,42 @@ CREATE TABLE IF NOT EXISTS llm_channels (
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
+-- ===== v2.2 Agent 自适应执行引擎：环境画像 + 经验记忆 =====
+-- device_profiles 一行一设备：观测到的固件/接口/VLAN/已验证命令/坑，
+-- 执行前注入 Agent 上下文；agent_experience 为命令级经验（成功/失败/
+-- 坑/能力），签名=数字归一命令哈希，新证据可推翻旧结论（overturned）。
+CREATE TABLE IF NOT EXISTS device_profiles (
+    device_id INTEGER PRIMARY KEY,
+    vendor TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    firmware TEXT DEFAULT '',
+    interfaces_json TEXT DEFAULT '[]',
+    vlans_json TEXT DEFAULT '[]',
+    facts_json TEXT DEFAULT '{}',
+    verified_json TEXT DEFAULT '[]',
+    pitfalls_json TEXT DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS agent_experience (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    vendor TEXT DEFAULT '',
+    firmware TEXT DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'success',  -- success|failure|pitfall|capability
+    signature TEXT DEFAULT '',
+    command_pattern TEXT DEFAULT '',
+    category TEXT DEFAULT '',
+    detail TEXT DEFAULT '',
+    source TEXT DEFAULT 'agent',
+    status TEXT NOT NULL DEFAULT 'active',    -- active|overturned
+    hits INTEGER DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_exp_sig ON agent_experience(signature, status);
+CREATE INDEX IF NOT EXISTS idx_agent_exp_device ON agent_experience(device_id, status);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -602,6 +638,11 @@ DEFAULT_SETTINGS = {
     "snapshot_keep_daily": "7",
     "snapshot_last_at": "",
     "snapshot_last_error": "",
+    # v2.2 Agent 自适应：自愈预算（同一目标最多策略切换次数）/ 状态缓存
+    # 时长（秒，0=关）/ 能力探测开关（? 帮助类只读探测）
+    "agent_heal_budget": "4",
+    "agent_state_cache_sec": "120",
+    "agent_probe_enabled": "1",
 }
 
 

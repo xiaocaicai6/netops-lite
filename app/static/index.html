@@ -102,6 +102,21 @@
   .llm-channel-select:focus { outline: none; border-color: #1668dc;
     box-shadow: 0 0 0 2px rgba(22,104,220,.15); }
   .llm-channel-select:disabled { cursor: not-allowed; color: #999; background: #fafafa; }
+
+  .settings-card { margin-bottom: 16px; }
+  .settings-card h3 { margin-top: 0; }
+  .settings-sub { margin: 16px 0 8px; font-size: 13px; color: var(--muted, #666); }
+  .help-tip { display: inline-block; width: 15px; height: 15px; line-height: 15px;
+    text-align: center; border: 1px solid #bbb; border-radius: 50%;
+    font-size: 10px; color: #888; cursor: help; vertical-align: middle; }
+  .log-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .log-tab { border: 1px solid #ddd; background: transparent; border-radius: 14px;
+    padding: 4px 14px; cursor: pointer; font-size: 13px; }
+  .log-tab.active { background: #1677ff; border-color: #1677ff; color: #fff; }
+  .agent-plan { border: 1px solid #e8e8e8; border-radius: 8px; padding: 8px 12px;
+    margin: 8px 0; font-size: 13px; }
+  .agent-plan .plan-step { display: inline-block; margin-right: 10px; }
+  @media (max-width: 760px) { .settings-card .grid { grid-template-columns: 1fr; } }
   .llm-channel-toolbar { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
   .llm-channel-field { flex: 1; min-width: 200px; max-width: 340px; }
   .llm-channel-field label { margin-top: 0; }
@@ -248,6 +263,39 @@
     font-size: 12.5px; color: #555; }
   .wb-layout-modes button + button { border-left: 1px solid #e8e8e8; }
   .wb-layout-modes button.active { background: #1668dc; color: #fff; }
+
+  /* v2.3 终端区精致化：与对话区同一设计语言 */
+  .term-box, #console-term {
+    background: #10141b; color: #d6deeb; border: 1px solid #1f2733;
+    border-radius: 10px; padding: 12px 14px; overflow-y: auto;
+    font-family: "Cascadia Mono", Consolas, "JetBrains Mono", "Courier New", monospace;
+    font-size: 13.5px; line-height: 1.6; white-space: pre-wrap;
+    word-break: break-all; outline: none; cursor: text;
+    scrollbar-width: thin; scrollbar-color: #39424f transparent; }
+  .term-box::-webkit-scrollbar, #console-term::-webkit-scrollbar { width: 8px; height: 8px; }
+  .term-box::-webkit-scrollbar-thumb, #console-term::-webkit-scrollbar-thumb {
+    background: #39424f; border-radius: 4px; }
+  .term-box::selection, #console-term::selection { background: #2f4a73; color: #fff; }
+  .term-box:focus, #console-term:focus { box-shadow: 0 0 0 2px #1668dc inset; }
+  #console-term { height: min(52vh, 560px); min-height: 300px; }
+  .term-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    min-height: 30px; margin-bottom: 8px; }
+  .term-toolbar h3 { margin: 0; font-size: 14px; font-weight: 600; }
+  .term-status { display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; color: #595959; white-space: nowrap; }
+  .term-keys { display: none; }
+  .wb-pane-term .term-box { margin-top: 0; }
+  .wb-window-details { margin-top: 6px; font-size: 12.5px; color: #737373; }
+  .wb-window-details summary { cursor: pointer; list-style: none; }
+  .wb-window-details summary::-webkit-details-marker { display: none; }
+  @media (max-width: 1099px) {
+    .term-keys { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .wb-tabs { gap: 2px; margin-bottom: 8px; border-bottom: 1px solid #e4e7ec; }
+    .wb-tab { padding: 7px 14px; font-size: 13.5px; border-radius: 8px 8px 0 0; }
+    .wb-tab.active { background: #f0f5ff; }
+    .wb-pane-term { min-height: 0; }
+    .wb-pane-term .term-box { flex: 1; }
+  }
   .wb-tabs { display: none; }
   .wb-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; flex: none; }
   .chat-box-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
@@ -525,15 +573,19 @@
         </div>
 
         <div class="card">
-          <div class="row">
-            <h3 style="margin:0;flex:1">交互式终端</h3>
-            <span id="console-term-status"><span class="dot dot-unknown"></span>未连接</span>
+          <div class="term-toolbar">
+            <h3 style="flex:1">交互式终端</h3>
+            <span id="console-term-status" class="term-status"><span class="dot dot-unknown"></span>未连接</span>
+            <label class="terminal-mode" title="退格模式：华为/华三 BS 0x08，思科/锐捷 DEL 0x7F">退格
+              <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
+                <option value="bs">BS</option>
+                <option value="del">DEL</option>
+              </select></label>
             <button class="btn write-only" id="btn-console-connect" onclick="connectConsoleTerm(this)">连接终端</button>
             <button class="btn-danger write-only" id="btn-console-disconnect" onclick="disconnectConsoleTerm()" disabled>断开</button>
             <button class="btn-ghost" onclick="clearConsoleTerm()">清屏</button>
           </div>
-          <div class="row write-only" style="margin:12px 0">
-            <span class="muted">特殊键：</span>
+          <div class="term-keys write-only">
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\r')">Enter</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x03')">Ctrl-C</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1a')">Ctrl-Z</button>
@@ -544,14 +596,8 @@
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ')">空格（翻页）</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q')">q（退出翻页）</button>
             <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x15')">Ctrl-U 删行</button>
-            <label class="terminal-mode">退格模式
-              <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
-                <option value="bs">BS 0x08（华为/华三）</option>
-                <option value="del">DEL 0x7F（思科/锐捷）</option>
-              </select></label>
           </div>
-          <div id="console-term" tabindex="0" title="点击后直接键盘输入"><span id="console-term-output"></span><span class="term-cursor"></span></div>
-          <p class="muted" style="margin-top:8px">点击终端区域后直接键盘输入（含 Enter / Backspace / Delete / Home / End / Tab / Ctrl-C / Ctrl-U / 方向键；多行粘贴逐行节流发送）。华为/华三默认退格 BS 0x08，思科/锐捷默认 DEL 0x7F，可在上方切换并记住。输入由设备回显，密码输入时不回显属正常；若长时间无回显，先按一次 Enter，再核对串口与波特率。连接终端仅管理员可用。</p>
+          <div id="console-term" class="term-box" tabindex="0" title="点击后直接键盘输入（Enter/退格/方向键/Tab/Ctrl-C 均可，多行粘贴逐行发送）"><span id="console-term-output"></span><span class="term-cursor"></span></div>
         </div>
 
         <div class="card">
@@ -889,8 +935,13 @@
           <div class="wb-right" id="wb-right">
             <!-- 右上：终端区 -->
             <div class="card wb-pane-term">
-              <div class="wb-pane-head"><h3 id="wb-term-title">终端</h3>
-                <span id="wb-term-status"><span class="dot dot-unknown"></span>—</span>
+              <div class="wb-pane-head term-toolbar"><h3 id="wb-term-title">终端</h3>
+                <span id="wb-term-status" class="term-status"><span class="dot dot-unknown"></span>—</span>
+                <label class="terminal-mode" title="退格模式：华为/华三 BS 0x08，思科/锐捷 DEL 0x7F">退格
+                  <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
+                    <option value="bs">BS</option>
+                    <option value="del">DEL</option>
+                  </select></label>
                 <span id="wb-console-btns" style="display:none">
                   <button class="btn btn-sm write-only" id="btn-wb-console-connect" onclick="connectWorkbenchConsole()">连接终端</button>
                   <button class="btn-danger btn-sm write-only" id="btn-wb-console-disconnect" onclick="disconnectConsoleTerm()" disabled>断开</button>
@@ -898,9 +949,9 @@
                 <button class="btn-ghost btn-sm" onclick="clearWorkbenchTerm()">清屏</button>
               </div>
               <div id="wb-term-conflict" style="display:none;margin:10px 0"></div>
-              <div id="wb-transcript" class="term-box" style="margin-top:10px"></div>
-              <div id="wb-console-term" class="term-box" tabindex="0" title="点击后直接键盘输入" style="display:none;margin-top:10px"><span id="wb-console-term-output"></span><span class="term-cursor"></span></div>
-              <div class="row write-only" id="wb-console-keys" style="display:none;margin-top:10px">
+              <div id="wb-transcript" class="term-box"></div>
+              <div id="wb-console-term" class="term-box" tabindex="0" title="点击后直接键盘输入" style="display:none"><span id="wb-console-term-output"></span><span class="term-cursor"></span></div>
+              <div class="term-keys write-only" id="wb-console-keys" style="display:none">
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\r','wb-console-term')">Enter</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x03','wb-console-term')">Ctrl-C</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1a','wb-console-term')">Ctrl-Z</button>
@@ -909,24 +960,22 @@
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ','wb-console-term')">空格（翻页）</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q','wb-console-term')">q（退出翻页）</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x15','wb-console-term')">Ctrl-U 删行</button>
-                <label class="terminal-mode">退格
-                  <select class="terminal-backspace-mode" onchange="setTerminalBackspaceMode(this.value)">
-                    <option value="bs">BS 0x08</option>
-                    <option value="del">DEL 0x7F</option>
-                  </select></label>
               </div>
               <div class="wb-cmd-row">
                 <textarea id="wb-cmd-input" rows="2" placeholder="手动命令 / 整段配置（Enter 执行，Shift+Enter 换行）" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();execWorkbenchCommand();}" style="flex:1;font-family:Consolas,monospace"></textarea>
                 <input id="wb-target-interface" placeholder="目标接口，如 Vlanif1" title="裸 ip address/shutdown 等接口命令必填；完整序列已含 interface 时可留空" style="width:150px">
                 <button class="btn" id="btn-wb-exec" onclick="execWorkbenchCommand()">执行</button>
               </div>
-              <div class="row write-only" style="margin-top:6px;font-size:13px">
-                <span class="muted">变更窗口（可选，本机本地时间，可跨零点；窗外批准将被拒绝、挂单保留）：</span>
+              <details class="wb-window-details write-only">
+                <summary>变更窗口（可选）</summary>
+                <div class="row" style="margin-top:6px">
+                <span class="muted">本机本地时间，可跨零点；窗外批准将被拒绝、挂单保留：</span>
                 <input id="wb-window-start" type="time" style="width:120px" aria-label="变更窗口起">
                 <span>至</span>
                 <input id="wb-window-end" type="time" style="width:120px" aria-label="变更窗口止">
-                <span class="muted">留空=不限窗口，只读命令不受影响</span>
-              </div>
+                <span class="muted">留空=不限窗口</span>
+                </div>
+              </details>
             </div>
 
             <div class="wb-divider wb-divider-h" id="wb-divider-h" role="separator" aria-orientation="horizontal"
@@ -1067,23 +1116,19 @@
       </div>
 
       <!-- ===== 平台日志 ===== -->
+      <!-- ===== 日志（平台日志 + 审计合并单入口，页签筛选） ===== -->
       <div class="view" id="view-logs">
         <h2>日志</h2>
         <div class="card">
-          <div class="row" style="margin-bottom:12px">
-            <select id="log-category" style="width:130px">
-              <option value="">全部类型</option>
-              <option value="command">命令执行</option>
-              <option value="approval">审批</option>
-              <option value="error">报错</option>
-              <option value="auth">登录权限</option>
-              <option value="llm">模型调用</option>
-              <option value="config">配置变更</option>
-              <option value="device">设备</option>
-              <option value="inspection">巡检</option>
-              <option value="system">系统</option>
-              <option value="other">其他</option>
-            </select>
+          <div class="log-tabs" role="tablist" aria-label="日志类型">
+            <button class="log-tab active" data-log-tab="" onclick="setLogTab(this)">全部</button>
+            <button class="log-tab" data-log-tab="command" onclick="setLogTab(this)">执行</button>
+            <button class="log-tab" data-log-tab="approval" onclick="setLogTab(this)">审批</button>
+            <button class="log-tab" data-log-tab="error" onclick="setLogTab(this)">报错</button>
+            <button class="log-tab" data-log-tab="agent" onclick="setLogTab(this)">Agent 决策</button>
+            <button class="log-tab" data-log-tab="audit" onclick="setLogTab(this)">审计</button>
+          </div>
+          <div class="row" style="margin:12px 0">
             <select id="log-level" style="width:110px">
               <option value="">全部级别</option>
               <option value="info">信息</option>
@@ -1109,37 +1154,16 @@
         </div>
       </div>
 
-      <!-- ===== 审计日志 ===== -->
-      <div class="view" id="view-audit">
-        <h2>审计日志</h2>
-        <div class="card">
-          <div class="row" style="margin-bottom:12px">
-            <input id="audit-username" placeholder="用户" style="width:140px">
-            <input id="audit-action" placeholder="动作关键词" style="width:170px">
-            <label style="margin:0">从</label><input id="audit-from" type="date" style="width:170px">
-            <label style="margin:0">到</label><input id="audit-to" type="date" style="width:170px">
-            <button class="btn-ghost" onclick="loadAudit()">筛选</button>
-            <button class="btn-ghost" onclick="exportAudit()">导出 CSV</button>
-          </div>
-          <table><thead><tr><th>时间</th><th>用户</th><th>操作</th><th>详情</th></tr></thead>
-          <tbody id="audit-rows"></tbody></table>
-        </div>
-      </div>
-
-      <!-- ===== 系统设置 ===== -->
+      <!-- ===== 系统设置（按功能归组） ===== -->
       <div class="view" id="view-settings">
         <h2>系统设置</h2>
-        <div class="card">
-          <h3>大模型通道（对话助手 / 配置草案 / 知识库向量化）</h3>
-          <p class="muted" style="margin-top:0">可保存多个通道（如本地 Ollama + 云端 API），所有大模型用途统一走当前通道；切换立即对后续对话生效、不打断进行中的请求，调用失败不会自动切换。</p>
+
+        <div class="card settings-card">
+          <h3>大模型</h3>
           <div class="llm-channel-toolbar">
-            <div class="llm-channel-field">
-              <label for="llm-current-channel">当前通道</label>
-              <select id="llm-current-channel" class="llm-channel-select" onchange="activateLlmChannel(this.value)" aria-label="当前大模型通道"></select>
-            </div>
-            <div class="llm-channel-field">
-              <label for="llm-edit-channel">编辑通道</label>
-              <select id="llm-edit-channel" class="llm-channel-select" onchange="editLlmChannel(this.value)" aria-label="选择要编辑的大模型通道"></select>
+            <div class="llm-channel-field" style="flex:1;min-width:240px">
+              <label for="llm-current-channel">当前通道 <span class="help-tip" title="可保存多个通道；选中即切换并编辑该通道，立即对后续对话生效、不打断进行中的请求；调用失败不会自动切换。云端通道下设备回显会发送到云端。">?</span></label>
+              <select id="llm-current-channel" class="llm-channel-select" onchange="selectLlmChannel(this.value)" aria-label="当前大模型通道"></select>
             </div>
             <span class="row write-only llm-channel-actions">
               <button class="btn-ghost btn-sm" onclick="newLlmChannel()">新增</button>
@@ -1148,23 +1172,30 @@
             </span>
           </div>
           <p class="muted" id="llm-channel-summary" style="margin-top:8px"></p>
-          <hr style="border:none;border-top:1px solid #f0f0f0;margin:16px 0">
-          <label>通道名称</label>
-          <input id="set-llm_name" placeholder="如 本地 Ollama / 云端备用">
-          <label>提供方</label>
-          <div class="row" id="llm-provider-radios">
-            <label style="margin:0"><input type="radio" name="llm-provider" value="ollama" onchange="onProviderChange()"> Ollama 本地（推荐，数据不出本机）</label>
-            <label style="margin:0"><input type="radio" name="llm-provider" value="openai" onchange="onProviderChange()"> OpenAI</label>
-            <label style="margin:0"><input type="radio" name="llm-provider" value="anthropic" onchange="onProviderChange()"> Anthropic</label>
-            <label style="margin:0"><input type="radio" name="llm-provider" value="custom" onchange="onProviderChange()"> 自定义 OpenAI 兼容 API（DeepSeek/通义/Kimi 等）</label>
+          <h4 class="settings-sub">连接</h4>
+          <div class="grid">
+            <div><label>通道名称</label><input id="set-llm_name" placeholder="如 本地 Ollama / 云端备用"></div>
+            <div><label>提供方</label>
+              <select id="llm-provider-select" onchange="onProviderSelectChange()">
+                <option value="ollama">Ollama 本地</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="custom">自定义 OpenAI 兼容</option>
+              </select>
+              <span id="llm-provider-radios" style="display:none">
+                <input type="radio" name="llm-provider" value="ollama" onchange="onProviderChange()">
+                <input type="radio" name="llm-provider" value="openai" onchange="onProviderChange()">
+                <input type="radio" name="llm-provider" value="anthropic" onchange="onProviderChange()">
+                <input type="radio" name="llm-provider" value="custom" onchange="onProviderChange()">
+              </span></div>
+            <div><label>BaseURL</label><input id="set-llm_base_url" placeholder=""></div>
+            <div><label>API Key <span class="help-tip" title="加密存储，页面只显示掩码；留空表示不修改已保存的 Key。">?</span></label>
+              <input id="set-llm_api_key" type="password" placeholder="">
+              <p class="muted" id="llm-key-hint" style="margin-top:4px"></p>
+              <label class="write-only" style="margin-top:2px"><input type="checkbox" id="set-llm_clear_key"> 清除已保存的 Key</label></div>
           </div>
-          <label>BaseURL</label>
-          <input id="set-llm_base_url" placeholder="">
-          <label>API Key（加密存储，页面只显示掩码；留空表示不修改已保存的 Key）</label>
-          <input id="set-llm_api_key" type="password" placeholder="">
-          <p class="muted" id="llm-key-hint" style="margin-top:6px"></p>
-          <label class="write-only" style="margin-top:2px"><input type="checkbox" id="set-llm_clear_key"> 清除已保存的 API Key（保存通道时生效）</label>
-          <label>模型名（可手动填写，也可获取模型列表后点选）</label>
+          <h4 class="settings-sub">模型</h4>
+          <label>模型名</label>
           <div class="row">
             <input id="set-llm_model" placeholder="" list="llm-model-datalist" style="flex:1" oninput="onLlmModelInput()">
             <datalist id="llm-model-datalist"></datalist>
@@ -1177,13 +1208,12 @@
               <div id="llm-model-list" class="llm-model-list" role="listbox" aria-label="模型列表"></div>
             </div>
             <div id="ollama-pull-panel" class="ollama-pull-panel">
-              <label style="margin-top:0">下载 Ollama 模型（下载到本通道的 Ollama 地址）</label>
+              <label style="margin-top:0">下载 Ollama 模型</label>
               <div class="row">
                 <input id="ollama-pull-model" placeholder="如 qwen3:14b" style="flex:1">
                 <button class="btn-ghost" id="btn-ollama-pull" onclick="startOllamaPull(this)">下载模型</button>
                 <button class="btn-danger" id="btn-ollama-pull-cancel" onclick="cancelOllamaPull(this)" style="display:none">取消下载</button>
               </div>
-              <p class="muted" style="margin-top:6px">下载在后台进行，可继续使用页面；完成后自动刷新本地模型列表并选中该模型。模型较大时请留意磁盘空间与网络。</p>
               <div id="ollama-pull-progress" class="ollama-pull-progress">
                 <div class="row" style="justify-content:space-between">
                   <span id="ollama-pull-status" class="muted">等待开始</span>
@@ -1194,19 +1224,36 @@
               </div>
             </div>
           </div>
+          <h4 class="settings-sub">参数</h4>
           <div class="grid">
-            <div><label>温度（0–2，运维问答建议 0.2）</label><input id="set-llm_temperature" type="number" min="0" max="2" step="0.1"></div>
-            <div><label>超时（秒，5–1800，本地大模型建议 300）</label><input id="set-llm_timeout" type="number" min="5" max="1800" step="10"></div>
+            <div><label>温度（0–2）</label><input id="set-llm_temperature" type="number" min="0" max="2" step="0.1"></div>
+            <div><label>超时（秒）</label><input id="set-llm_timeout" type="number" min="5" max="1800" step="10"></div>
           </div>
           <div class="row" style="margin-top:14px">
             <button class="btn write-only" id="btn-llm-save-channel" onclick="saveLlmChannel(this)">保存通道</button>
             <button class="btn-ghost write-only" onclick="testLLM()">测试连接</button>
             <span id="llm-test-result" class="muted"></span>
           </div>
-          <p class="muted" style="margin-top:10px">保存后立即生效、无需重启；测试连接按本通道的 BaseURL/Key 进行，结果记为通道健康标识。知识库向量化走当前通道：当前通道为 Ollama 时向量化，否则自动降级关键词检索。云端通道下设备回显数据将发送到云端，请知悉。</p>
         </div>
-        <div class="card">
-          <h3>巡检异常阈值</h3>
+
+        <div class="card settings-card">
+          <h3>Agent 自适应</h3>
+          <div class="grid">
+            <div><label>自愈预算（同一目标最多策略切换次数）</label><input id="set-agent-heal-budget" type="number" min="0" max="12"></div>
+            <div><label>状态缓存时长（秒，0=关闭）</label><input id="set-agent-cache-sec" type="number" min="0" max="3600"></div>
+            <div><label style="margin-top:22px"><input type="checkbox" id="set-agent-probe"> 能力探测（? 帮助类只读试探）</label></div>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <h4 class="settings-sub" style="margin:0;flex:1">经验记忆</h4>
+            <button class="btn-ghost btn-sm" onclick="loadAgentExperience(this)">刷新</button>
+            <button class="btn-ghost btn-sm" onclick="exportAgentExperience()">导出</button>
+          </div>
+          <div id="agent-experience-list"><p class="muted">加载中…</p></div>
+        </div>
+
+        <div class="card settings-card">
+          <h3>告警通知</h3>
+          <h4 class="settings-sub">巡检异常阈值</h4>
           <div class="grid">
             <div><label>CPU 警告 %</label><input id="set-cpu_warn" type="number"></div>
             <div><label>CPU 严重 %</label><input id="set-cpu_crit" type="number"></div>
@@ -1214,28 +1261,27 @@
             <div><label>内存严重 %</label><input id="set-mem_crit" type="number"></div>
             <div><label>接口错包警告（个）</label><input id="set-err_warn" type="number"></div>
             <div><label>接口错包严重（个）</label><input id="set-err_crit" type="number"></div>
+            <div><label>光功率收光警告 dBm</label><input id="set-opt-warn" type="number" step="0.1"></div>
+            <div><label>光功率收光严重 dBm</label><input id="set-opt-crit" type="number" step="0.1"></div>
           </div>
-        </div>
-        <div class="card">
-          <h3>告警通知</h3>
+          <h4 class="settings-sub">通知渠道</h4>
           <div class="row">
             <label style="margin:0"><input type="checkbox" id="set-alert-notify"> 启用告警通知</label>
-            <label style="margin:0">最低通知级别</label>
+            <label style="margin:0">最低级别</label>
             <select id="set-alert-min-level" style="width:150px">
               <option value="warn">警告及以上</option><option value="crit">仅严重</option>
             </select>
             <label style="margin:0">静默时段</label>
             <input id="set-silence-start" type="time" style="width:130px"> 至
             <input id="set-silence-end" type="time" style="width:130px">
-            <span class="muted">留空 = 不静默</span>
           </div>
           <div class="grid" style="margin-top:8px">
             <div><label>SMTP 服务器</label><input id="set-smtp-host" placeholder="smtp.example.com"></div>
             <div><label>SMTP 端口</label><input id="set-smtp-port" type="number" placeholder="465"></div>
             <div><label>SMTP 账号</label><input id="set-smtp-user"></div>
-            <div><label>SMTP 密码（加密存储，留空不修改）</label><input id="set-smtp-password" type="password"></div>
+            <div><label>SMTP 密码（留空不修改）</label><input id="set-smtp-password" type="password"></div>
             <div><label>发件人</label><input id="set-smtp-from"></div>
-            <div><label>收件人（多个用逗号分隔）</label><input id="set-smtp-to"></div>
+            <div><label>收件人（逗号分隔）</label><input id="set-smtp-to"></div>
             <div><label style="margin-top:22px"><input type="checkbox" id="set-smtp-ssl"> 使用 SSL</label></div>
           </div>
           <p class="muted" id="smtp-password-hint" style="margin-top:6px"></p>
@@ -1249,75 +1295,90 @@
           </div>
           <div class="row" style="margin-top:14px">
             <button class="btn-ghost write-only" onclick="testNotify(this)">发送测试通知</button>
-            <span class="muted">先保存设置再测试；测试会按当前已保存设置各渠道各发一条。</span>
+            <span class="muted">先保存设置再测试。</span>
           </div>
         </div>
-        <div class="card">
-          <h3>系统参数</h3>
+
+        <div class="card settings-card">
+          <h3>备份快照</h3>
           <div class="grid">
-            <div><label>探活间隔（分钟，0=关闭自动探活）</label><input id="set-health-interval" type="number" min="0"></div>
-            <div><label>会话超时（分钟）</label><input id="set-session-timeout" type="number" min="1"></div>
-            <div><label>光功率收光警告阈值 dBm（低于触发）</label><input id="set-opt-warn" type="number" step="0.1"></div>
-            <div><label>光功率收光严重阈值 dBm（低于触发）</label><input id="set-opt-crit" type="number" step="0.1"></div>
-            <div><label>知识库 Embedding 模型（Ollama）</label><input id="set-kb-embedding" placeholder="nomic-embed-text"></div>
-            <div><label>审批单过期时间（分钟，默认 30）</label><input id="set-approval-expire" type="number" min="1" max="1440"></div>
-            <div><label>日志保留天数（默认 90）</label><input id="set-log-retention-days" type="number" min="1" max="3650"></div>
-            <div><label>日志条数上限（默认 50000）</label><input id="set-log-max-rows" type="number" min="100" max="1000000"></div>
-            <div><label>SNMP 单请求超时（秒，默认 2）</label><input id="set-snmp-timeout" type="number" min="0.5" max="10" step="0.5"></div>
-            <div><label>SNMP 重试次数（默认 1）</label><input id="set-snmp-retries" type="number" min="0" max="3"></div>
-            <div><label>SNMP 单台采集总时长上限（秒，默认 15，超限回退 CLI）</label><input id="set-snmp-total-timeout" type="number" min="3" max="60"></div>
-            <div><label>拓扑定时刷新间隔（分钟，默认 30，0=关闭；SNMP LLDP 优先、CLI 回退）</label><input id="set-topology-refresh" type="number" min="0" max="1440"></div>
-            <div><label>每日数据快照时刻（本机本地时间，默认 03:30；错过当天补跑）</label><input id="set-snapshot-time" type="time"></div>
-            <div><label>每日快照保留份数（默认 7；手动/恢复前/升级前快照另保留）</label><input id="set-snapshot-keep" type="number" min="1" max="60"></div>
+            <div><label>每日快照时刻</label><input id="set-snapshot-time" type="time"></div>
+            <div><label>每日快照保留份数</label><input id="set-snapshot-keep" type="number" min="1" max="60"></div>
             <div><label style="margin-top:22px"><input type="checkbox" id="set-snapshot-enabled"> 启用每日自动快照</label></div>
           </div>
+          <div class="row write-only" style="margin-top:12px">
+            <button class="btn-ghost btn-sm" onclick="createSnapshotNow(this)">立即快照</button>
+            <button class="btn-ghost btn-sm" onclick="loadSnapshots(this)">刷新列表</button>
+            <button class="btn-ghost btn-sm" onclick="backupSystem(this)">下载数据备份（zip）</button>
+          </div>
+          <p class="muted" style="margin-top:6px" id="snapshot-summary"></p>
+          <div id="snapshot-list"><p class="muted">加载中…</p></div>
+          <div class="write-only">
+            <div class="danger-banner" style="margin-top:14px"><b>恢复将覆盖当前全部数据</b>，请先下载当前备份；输入「确认恢复」后执行，恢复后需重新登录。</div>
+            <div class="row">
+              <input type="file" id="restore-file" accept=".zip" style="width:auto">
+              <input id="restore-confirm" placeholder="输入：确认恢复" style="width:180px">
+              <button class="btn-danger" onclick="restoreSystem(this)">恢复数据</button>
+            </div>
+          </div>
         </div>
-        <div class="card">
+
+        <div class="card settings-card">
           <div class="row"><h3 style="margin:0;flex:1">健康自检</h3>
             <button class="btn-ghost btn-sm" onclick="loadHealthPanel(this)">重新自检</button></div>
-          <p class="muted" style="margin-top:6px">数据库/磁盘/调度器/串口/大模型通道/快照分项状态。未登录的 /api/health 只回基础存活，详情需登录。</p>
-          <div id="health-panel"><p class="muted">加载中…</p></div>
+          <div id="health-panel" style="margin-top:10px"><p class="muted">加载中…</p></div>
         </div>
-        <div class="card write-only">
-          <div class="row"><h3 style="margin:0;flex:1">数据快照</h3>
-            <button class="btn-ghost btn-sm" onclick="createSnapshotNow(this)">立即快照</button>
-            <button class="btn-ghost btn-sm" onclick="loadSnapshots(this)">刷新</button></div>
-          <p class="muted" style="margin-top:6px" id="snapshot-summary">每日自动快照（数据库一致性副本 + configs 打包）保留最近若干份；手动/恢复前/升级前快照不被每日轮转删除。恢复为高危操作：需输入「确认恢复」，恢复前自动再快照当前数据，恢复后需重新登录。升级请用 scripts\upgrade.bat（先快照、失败自动回滚）。</p>
-          <div id="snapshot-list"><p class="muted">加载中…</p></div>
+
+        <div class="card settings-card">
+          <h3>系统参数</h3>
+          <div class="grid">
+            <div><label>探活间隔（分钟，0=关闭）</label><input id="set-health-interval" type="number" min="0"></div>
+            <div><label>拓扑刷新间隔（分钟，0=关闭）</label><input id="set-topology-refresh" type="number" min="0" max="1440"></div>
+            <div><label>知识库 Embedding 模型</label><input id="set-kb-embedding" placeholder="nomic-embed-text"></div>
+            <div><label>日志保留天数</label><input id="set-log-retention-days" type="number" min="1" max="3650"></div>
+            <div><label>日志条数上限</label><input id="set-log-max-rows" type="number" min="100" max="1000000"></div>
+            <div><label>SNMP 单请求超时（秒）</label><input id="set-snmp-timeout" type="number" min="0.5" max="10" step="0.5"></div>
+            <div><label>SNMP 重试次数</label><input id="set-snmp-retries" type="number" min="0" max="3"></div>
+            <div><label>SNMP 单台采集总时长上限（秒）</label><input id="set-snmp-total-timeout" type="number" min="3" max="60"></div>
+          </div>
         </div>
+
+        <div class="card settings-card">
+          <h3>用户与安全</h3>
+          <div class="grid">
+            <div><label>会话超时（分钟）</label><input id="set-session-timeout" type="number" min="1"></div>
+            <div><label>审批单过期时间（分钟）</label><input id="set-approval-expire" type="number" min="1" max="1440"></div>
+          </div>
+          <div class="admin-only" style="margin-top:14px">
+            <h4 class="settings-sub">用户管理（仅管理员）</h4>
+            <div id="user-list"></div>
+            <div class="row" style="margin-top:10px">
+              <input id="new-user-name" placeholder="用户名" style="width:180px">
+              <input id="new-user-password" type="password" placeholder="密码（至少 8 位）" style="width:200px">
+              <select id="new-user-role" style="width:150px">
+                <option value="readonly">只读</option><option value="admin">管理员</option>
+              </select>
+              <button class="btn" onclick="createUser(this)">新建用户</button>
+            </div>
+          </div>
+        </div>
+
         <button class="btn write-only" onclick="saveSettings(this)">保存以上设置</button>
-        <div class="card admin-only" style="margin-top:16px">
-          <h3>用户管理（仅管理员）</h3>
-          <div id="user-list"></div>
-          <h3 style="margin-top:18px">新建用户</h3>
-          <div class="row">
-            <input id="new-user-name" placeholder="用户名" style="width:180px">
-            <input id="new-user-password" type="password" placeholder="密码（至少 8 位）" style="width:200px">
-            <select id="new-user-role" style="width:150px">
-              <option value="readonly">只读</option><option value="admin">管理员</option>
-            </select>
-            <button class="btn" onclick="createUser(this)">新建用户</button>
+
+        <div class="card settings-card" style="margin-top:16px">
+          <div class="row"><h3 style="margin:0;flex:1">关于</h3>
+            <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.3.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <div class="row write-only" style="margin-top:10px">
+            <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
+            <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
+            <span class="muted" id="update-status-text"></span>
           </div>
-          <p class="muted" style="margin-top:8px">只读用户可查看全部页面与对话，但所有写操作按钮隐藏、后端也会拒绝（403）。不能删除自己或最后一个管理员。</p>
-        </div>
-        <div class="card write-only" style="margin-top:16px">
-          <h3>数据备份与恢复</h3>
-          <div class="row">
-            <button class="btn-ghost" onclick="backupSystem(this)">下载数据备份（zip）</button>
-            <span class="muted">打包整个 data 目录（数据库 + 配置备份文件）。</span>
-          </div>
-          <div class="danger-banner" style="margin-top:14px"><b>恢复将覆盖当前全部数据</b>，请先下载一份当前备份。选择备份 zip 并输入「确认恢复」后才能执行，恢复后建议重新登录。</div>
-          <div class="row">
-            <input type="file" id="restore-file" accept=".zip" style="width:auto">
-            <input id="restore-confirm" placeholder="输入：确认恢复" style="width:180px">
-            <button class="btn-danger" onclick="restoreSystem(this)">恢复数据</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="row"><h3 style="margin:0;flex:1">调度计划总览（只读）</h3>
-            <button class="btn-ghost btn-sm" onclick="gotoSchedules()">去巡检中心管理</button></div>
+          <div id="update-summary" style="margin-top:8px"></div>
+          <div id="update-progress" style="margin-top:8px"></div>
           <div id="settings-schedules" style="margin-top:10px"></div>
         </div>
+      </div>
       </div>
 
     </div>
@@ -1715,8 +1776,13 @@ async function api(path, options = {}) {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     const detail = typeof data.detail === 'string' ? data.detail
-      : (data.message || JSON.stringify(data.detail || {}));
-    throw new Error(detail || ('请求失败 HTTP ' + resp.status));
+      : ((data.detail && data.detail.message) || data.message
+         || JSON.stringify(data.detail || {}));
+    const err = new Error(detail || ('请求失败 HTTP ' + resp.status));
+    err.detail = (data.detail && typeof data.detail === 'object')
+      ? data.detail : {};
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -1849,7 +1915,7 @@ function enterApp() {
   loadDevices().then(() => { loadTopology(); });
   loadInspections(); loadTemplates(); loadSchedules(); loadBackups();
   loadCompliance(); loadDeployJobs(); loadPlaybooks(); loadKbDocs();
-  loadAlerts(); loadReports(); loadAudit(); loadSettings();
+  loadAlerts(); loadReports(); loadSettings();
   refreshAlertBadge();
   refreshApprovalBadge();
   clearInterval(alertTimer);
@@ -1863,11 +1929,12 @@ const NAV_GROUPS = [
   {key: 'inspect', label: '巡检监控', views: [['inspection', '巡检中心'], ['monitor', '性能监控'], ['playbooks', '故障剧本']]},
   {key: 'config', label: '配置拓扑', views: [['config', '配置管理'], ['topology', '拓扑图']]},
   {key: 'alerts', label: '告警报表', views: [['alerts', '告警中心'], ['reports', '报表中心'], ['kb', '知识库']]},
-  {key: 'system', label: '系统', views: [['logs', '日志'], ['audit', '审计日志'], ['settings', '系统设置']]},
+  {key: 'system', label: '系统', views: [['logs', '日志'], ['settings', '系统设置']]},
 ];
 const VIEW_GROUP = {};
 NAV_GROUPS.forEach(g => g.views.forEach(([v]) => { VIEW_GROUP[v] = g.key; }));
 VIEW_GROUP.chat = 'workbench';
+VIEW_GROUP.audit = 'system';  // 深链兼容：审计已并入日志页签
 function renderSubtabs(groupKey, activeView) {
   const group = NAV_GROUPS.find(g => g.key === groupKey);
   const bar = $('subtabs');
@@ -1889,6 +1956,11 @@ document.querySelectorAll('.nav-group[data-group]').forEach(el => {
   el.onclick = () => switchGroup(el.dataset.group);
 });
 function switchView(name) {
+  if (name === 'audit') {  // 深链兼容：审计并入日志页「审计」页签
+    switchView('logs');
+    setLogTab(document.querySelector('[data-log-tab="audit"]'));
+    return;
+  }
   if (name === 'chat') {  // 兼容旧调用：对话助手已并入工作台
     switchView('workbench');
     switchWbTab('chat');
@@ -1908,7 +1980,7 @@ function switchView(name) {
   const loaders = {dashboard: loadDashboard, workbench: () => loadWorkbench(), devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
     config: () => { loadBackups(); loadCompliance(); loadDeployJobs(); }, topology: () => { loadTopology(); loadOverrides(); },
     monitor: () => {}, playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
-    logs: () => loadLogs(1), audit: loadAudit, settings: () => { loadSettings(); renderSettingsSchedules(); }};
+    logs: () => loadLogs(1), settings: () => { loadSettings(); renderSettingsSchedules(); }};
   if (loaders[name]) loaders[name]();
 }
 function gotoSchedules() {
@@ -4596,6 +4668,16 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable, image
   div.className = 'msg ' + role;
   let extra = '';
   const calls = (toolCalls && toolCalls.length) ? toolCalls : (trace || []);
+  if (role === 'assistant' && meta && meta.plan && (meta.plan.steps || []).length) {
+    const plan = meta.plan;
+    const mark = {done: '✓', pending: '○', running: '…'};
+    extra += `<div class="agent-plan"><span class="muted">计划</span> ${
+      plan.steps.map(st => `<span class="plan-step">${mark[st.status] || '○'} ${esc(st.label)}</span>`).join('')
+    }${plan.fast_path ? '<span class="muted">（复用画像/经验）</span>' : ''}${
+      (plan.heal_attempts || []).length > 1
+        ? `<div class="muted">自愈调整 ${plan.heal_attempts.length} 次：${esc(plan.heal_attempts.map(a => a.strategy).join(' → '))}</div>` : ''
+    }</div>`;
+  }
   if (role === 'assistant' && calls.length) {
     extra += toolActivityHtml(calls);
   }
@@ -4674,7 +4756,7 @@ function handleChatResponse(r, composed, historyBefore) {
              r.llm_available, null,
              {llm_error: r.llm_error, channels: r.channels,
               followup_commands: r.followup_commands || [],
-              context_used: r.context_used, turn_id: turnId});
+              context_used: r.context_used, plan: r.plan, turn_id: turnId});
   if (composed.images.length && r.images_sent === false) {
     toast('当前模型不支持视觉，图片未发送，本轮只按文字回答。');
   }
@@ -5029,7 +5111,7 @@ function renderWbTermMode() {
   $('wb-transcript').style.display = isConsole ? 'none' : 'block';
   $('wb-console-term').style.display = isConsole ? 'block' : 'none';
   $('wb-console-btns').style.display = isConsole ? 'inline' : 'none';
-  $('wb-console-keys').style.display = isConsole ? 'flex' : 'none';
+  $('wb-console-keys').style.display = isConsole ? '' : 'none';
   $('wb-term-title').textContent = !dev ? '终端'
     : isConsole ? `终端（Console 串口 ${dev.serial_port || '—'}）` : '命令转录（SSH）';
   const wsHere = consoleWs && dev && String(consoleTermDeviceId) === String(dev.id);
@@ -6004,24 +6086,20 @@ async function showReportDetail(id) {
   } catch (e) { toast(e.message); }
 }
 
-/* ===== 审计日志 ===== */
-function auditQuery() {
-  const qs = new URLSearchParams();
-  const u = $('audit-username').value.trim();
-  const a = $('audit-action').value.trim();
-  const f = $('audit-from').value, t = $('audit-to').value;
-  if (u) qs.set('username', u);
-  if (a) qs.set('action', a);
-  if (f) qs.set('date_from', f);
-  if (t) qs.set('date_to', t);
-  return qs;
-}
-/* ===== 平台日志 ===== */
+/* ===== 日志（平台日志 + 审计合并，页签筛选） ===== */
 let logPage = 1;
 let logPages = 1;
+let logCategory = '';
+function setLogTab(el) {
+  if (!el) return;
+  logCategory = el.dataset.logTab || '';
+  document.querySelectorAll('.log-tab').forEach(t =>
+    t.classList.toggle('active', t === el));
+  loadLogs(1);
+}
 function logQuery() {
   const qs = new URLSearchParams();
-  const category = $('log-category').value, level = $('log-level').value;
+  const category = logCategory, level = $('log-level').value;
   const deviceId = $('log-device').value, keyword = $('log-keyword').value.trim();
   const from = $('log-from').value, to = $('log-to').value;
   if (category) qs.set('category', category);
@@ -6087,19 +6165,6 @@ async function cleanupLogs(btn) {
   }, '清理中…');
 }
 function openWbHelp() { $('wb-help-modal').style.display = 'block'; }
-async function loadAudit() {
-  try {
-    const qs = auditQuery();
-    const rows = await api('/api/audit' + (qs.toString() ? '?' + qs : ''));
-    $('audit-rows').innerHTML = rows.map(r => `<tr><td>${esc(r.ts)}</td><td>${esc(r.username)}</td>
-      <td>${esc(r.action)}</td><td>${esc(r.detail)}</td></tr>`).join('')
-      || '<tr><td colspan="4" class="muted">暂无符合条件的审计记录</td></tr>';
-  } catch (e) { toast(e.message); }
-}
-function exportAudit() {
-  const qs = auditQuery();
-  downloadFile('/api/audit/export' + (qs.toString() ? '?' + qs : ''), '审计日志.csv');
-}
 
 /* ===== 系统设置：大模型多通道 ===== */
 let llmSettings = null;
@@ -6151,7 +6216,6 @@ function llmChannelOptionsHtml(includeNew) {
 }
 function renderLlmChannels() {
   const currentSel = $('llm-current-channel');
-  const editSel = $('llm-edit-channel');
   const current = llmChannels.find(c => c.is_current) || llmChannels[0];
   if (currentSel) {
     currentSel.innerHTML = llmChannelOptionsHtml(false);
@@ -6161,10 +6225,10 @@ function renderLlmChannels() {
       ? `当前通道：${current.name}（${current.provider_label} · ${current.model || '未填模型'}）`
       : '';
   }
-  if (editSel) {
-    editSel.innerHTML = llmChannelOptionsHtml(editingChannelId == null);
-    editSel.value = editingChannelId == null ? '' : String(editingChannelId);
-    editSel.disabled = !isAdmin();
+  if (currentSel && editingChannelId == null) {
+    // 新增未保存：可选框显示占位项，保存后回到真实通道
+    currentSel.innerHTML = llmChannelOptionsHtml(true);
+    currentSel.value = '';
   }
   const summary = $('llm-channel-summary');
   if (summary) {
@@ -6217,6 +6281,7 @@ function fillChannelForm(channel) {
   document.querySelectorAll('input[name="llm-provider"]').forEach(el => {
     el.checked = el.value === provider;
   });
+  if ($('llm-provider-select')) $('llm-provider-select').value = provider;
   $('set-llm_name').value = channel ? channel.name : '';
   $('set-llm_base_url').value = channel ? (channel.base_url || '')
     : LLM_PROVIDER_DEFAULTS[provider].base_url;
@@ -6250,6 +6315,25 @@ function updateLlmKeyHint(provider, channel) {
   $('llm-key-hint').textContent = keySet
     ? `当前已保存 API Key：${cfg.api_key_masked || '（掩码仅管理员可见）'}（加密存储）`
     : (keyRequired ? '当前未保存 API Key' : '当前未保存 API Key（该提供方可留空）');
+}
+async function selectLlmChannel(channelId) {
+  /* 单可选框：选中即切换为当前通道并载入其字段编辑，不再双框。 */
+  if (channelId === '' || channelId == null) { newLlmChannel(); return; }
+  const channel = llmChannels.find(c => String(c.id) === String(channelId));
+  if (channel) fillChannelForm(channel);
+  if (String(channelId) !== String(llmCurrentChannelId)) {
+    try { await activateLlmChannel(channelId); }
+    catch (e) { toast('切换通道失败：' + e.message); }
+    const current = llmChannels.find(c => c.is_current) || channel;
+    if (current) fillChannelForm(current);
+  }
+}
+function onProviderSelectChange() {
+  const provider = $('llm-provider-select').value;
+  document.querySelectorAll('input[name="llm-provider"]').forEach(el => {
+    el.checked = el.value === provider;
+  });
+  onProviderChange();
 }
 function editLlmChannel(channelId) {
   if (channelId === '' || channelId == null) { newLlmChannel(); return; }
@@ -6302,7 +6386,7 @@ async function activateLlmChannel(channelId, btn) {
   return run();
 }
 async function duplicateLlmChannel(channelId, btn) {
-  if (!channelId) { toast('先在「编辑通道」可选框选择要复制的通道'); return; }
+  if (!channelId) { toast('先在通道可选框选择要复制的通道'); return; }
   await busy(btn, async () => {
     const r = await postJson('/api/llm/channels/' + channelId + '/duplicate', {});
     toast(r.message || '已复制通道');
@@ -6312,7 +6396,7 @@ async function duplicateLlmChannel(channelId, btn) {
 }
 async function deleteLlmChannel(channelId, btn) {
   const channel = llmChannels.find(c => String(c.id) === String(channelId));
-  if (!channel) { toast('先在「编辑通道」可选框选择要删除的通道'); return; }
+  if (!channel) { toast('先在通道可选框选择要删除的通道'); return; }
   if (llmChannels.length <= 1) {
     toast('至少保留一个大模型通道，不能删除最后一个。如需更换配置，请直接编辑该通道，或先新增通道再删除它。');
     return;
@@ -6635,6 +6719,112 @@ async function testLLM() {
     el.innerHTML = `<span class="tag tag-crit">失败</span> ${esc(e.message)}`;
   }
 }
+
+/* ===== Agent 经验记忆（v2.2 自适应） ===== */
+async function loadAgentExperience(btn) {
+  const el = $('agent-experience-list'); if (!el) return;
+  const run = async () => {
+    try {
+      const r = await api('/api/agent/experience');
+      const items = r.items || [];
+      el.innerHTML = items.length ? `<table><thead><tr><th>设备</th><th>命令形态</th><th>结论</th><th>类别</th><th>命中</th><th></th></tr></thead><tbody>${
+        items.slice(0, 50).map(e => `<tr><td>${esc(e.device_name || '—')}</td>
+          <td><code>${esc(e.command_pattern)}</code></td>
+          <td>${esc({success: '已验证可用', failure: '已证伪', pitfall: '坑', capability: '能力'}[e.outcome] || e.outcome)}</td>
+          <td>${esc(e.category || '—')}</td><td>${esc(e.hits)}</td>
+          <td class="write-only"><button class="btn-ghost btn-sm" onclick="experienceToKnowledge(${e.id}, this)">转知识条目</button>
+          <button class="btn-danger btn-sm" onclick="deleteAgentExperience(${e.id}, this)">删除</button></td></tr>`).join('')
+      }</tbody></table>` : '<p class="muted">暂无经验条目，Agent 执行命令后自动沉淀。</p>';
+    } catch (e) { el.innerHTML = '<p class="muted">经验加载失败</p>'; }
+  };
+  if (btn && btn !== true) await busy(btn, run, '加载中…'); else await run();
+}
+async function deleteAgentExperience(id, btn) {
+  if (!confirm('删除这条经验？删除后 Agent 不再复用/避开该写法。')) return;
+  await busy(btn, async () => {
+    await api('/api/agent/experience/' + id, {method: 'DELETE'});
+    toast('经验已删除'); loadAgentExperience(true);
+  }, '删除中…');
+}
+async function experienceToKnowledge(id, btn) {
+  await busy(btn, async () => {
+    await postJson('/api/agent/experience/' + id + '/to-knowledge', {});
+    toast('已转为知识条目，可在知识库查看');
+  }, '转换中…');
+}
+function exportAgentExperience() {
+  downloadFile('/api/agent/experience/export', 'agent-experience.json');
+}
+
+
+/* ===== 一键更新（v2.3） ===== */
+let updateCheckResult = null;
+async function checkForUpdate(btn) {
+  await busy(btn, async () => {
+    try {
+      const r = await api('/api/update/check');
+      updateCheckResult = r;
+      $('about-version').textContent = 'v' + r.current_version;
+      $('update-status-text').textContent = r.message
+        + (r.dirty_files && r.dirty_files.length
+           ? `；本地有未提交改动（${r.dirty_files.slice(0, 5).join('、')}），更新前请先提交/备份` : '')
+        + (r.pending_approvals ? `；待审批 ${r.pending_approvals} 张` : '');
+      $('btn-do-update').style.display = r.has_update ? '' : 'none';
+      $('update-summary').innerHTML = r.has_update && r.changelog_summary
+        ? `<details open><summary>新版更新摘要</summary><pre>${esc(r.changelog_summary)}</pre></details>` : '';
+    } catch (e) {
+      $('update-status-text').textContent = '检查更新失败：' + e.message;
+      $('btn-do-update').style.display = 'none';
+    }
+  }, '检查中…');
+}
+async function startUpdate(btn) {
+  const r = updateCheckResult || {};
+  if (!confirm(`立即更新到 v${r.remote_version || '新版'}？更新前自动快照，服务将重启，`
+    + '进行中的终端会话会断开，审批单保留；任一步失败自动回滚。')) return;
+  await busy(btn, async () => {
+    try {
+      await postJson('/api/update/start', {confirm_pending: false});
+    } catch (e) {
+      const detail = e.detail || {};
+      if (detail.need_confirm
+          && confirm(detail.message + '\n\n确认继续更新？')) {
+        await postJson('/api/update/start', {confirm_pending: true});
+      } else {
+        $('update-status-text').textContent = detail.message || e.message;
+        return;
+      }
+    }
+    $('update-status-text').textContent = '更新已启动，服务重启中，页面自动等待重连…';
+    pollUpdateProgress();
+  }, '启动更新…');
+}
+async function pollUpdateProgress() {
+  const mark = {done: '✓', running: '…', pending: '○', failed: '✗'};
+  for (let i = 0; i < 180; i++) {
+    await new Promise(res => setTimeout(res, 2000));
+    try {
+      const r = await api('/api/update/status');
+      const state = r.state || {};
+      $('update-progress').innerHTML = (state.steps || []).map(st =>
+        `<span class="plan-step">${mark[st.status] || '○'} ${esc(st.label)}</span>`).join(' ');
+      if (state.message) $('update-status-text').textContent = state.message;
+      if (state.status === 'done') {
+        toast('更新完成：v' + (state.version || r.version));
+        setTimeout(() => location.reload(), 1200);
+        return;
+      }
+      if (state.status === 'rolled_back' || state.status === 'failed') {
+        toast(state.message || '更新未成功，已回滚');
+        return;
+      }
+    } catch (e) {
+      $('update-status-text').textContent = '服务重启中，等待重连…';
+    }
+  }
+  $('update-status-text').textContent = '等待超时，请手工刷新页面或双击 start.bat 后查看日志。';
+}
+
 async function loadSettings() {
   try {
     const s = await api('/api/settings');
@@ -6683,6 +6873,9 @@ async function loadSettings() {
     $('set-snapshot-time').value = sys.snapshot_daily_time || '03:30';
     $('set-snapshot-keep').value = sys.snapshot_keep_daily ?? 7;
     $('set-snapshot-enabled').checked = sys.snapshot_enabled !== false;
+    $('set-agent-heal-budget').value = sys.agent_heal_budget ?? 4;
+    $('set-agent-cache-sec').value = sys.agent_state_cache_sec ?? 120;
+    $('set-agent-probe').checked = sys.agent_probe_enabled !== false;
     if (!isAdmin()) {
       document.querySelectorAll('#view-settings input, #view-settings select, #view-settings textarea')
         .forEach(el => { el.disabled = true; });
@@ -6692,6 +6885,7 @@ async function loadSettings() {
   renderSettingsSchedules();
   loadHealthPanel(true);
   loadSnapshots(true);
+  loadAgentExperience(true);
 }
 async function saveSettings(btn) {
   const thresholds = {};
@@ -6734,6 +6928,9 @@ async function saveSettings(btn) {
     snapshot_daily_time: $('set-snapshot-time').value || '03:30',
     snapshot_keep_daily: parseInt($('set-snapshot-keep').value) || 7,
     snapshot_enabled: $('set-snapshot-enabled').checked ? 1 : 0,
+    agent_heal_budget: parseInt($('set-agent-heal-budget').value) || 0,
+    agent_state_cache_sec: parseInt($('set-agent-cache-sec').value) || 0,
+    agent_probe_enabled: $('set-agent-probe').checked ? 1 : 0,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
   const body = {
@@ -6767,6 +6964,9 @@ async function saveSettings(btn) {
     snapshot_daily_time: system.snapshot_daily_time,
     snapshot_keep_daily: system.snapshot_keep_daily,
     snapshot_enabled: system.snapshot_enabled,
+    agent_heal_budget: system.agent_heal_budget,
+    agent_state_cache_sec: system.agent_state_cache_sec,
+    agent_probe_enabled: system.agent_probe_enabled,
   };
   if (alerts.smtp.password) body.alert_smtp_password = alerts.smtp.password;
   await busy(btn, async () => {

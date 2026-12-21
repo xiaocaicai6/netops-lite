@@ -19,11 +19,12 @@ from datetime import datetime, timedelta, timezone
 from . import db
 
 CATEGORIES = ("command", "approval", "error", "auth", "llm", "config",
-              "device", "inspection", "system", "other")
+              "device", "inspection", "system", "agent", "other")
 CATEGORY_LABELS = {
     "command": "命令执行", "approval": "审批", "error": "报错",
     "auth": "登录权限", "llm": "模型调用", "config": "配置变更",
-    "device": "设备", "inspection": "巡检", "system": "系统", "other": "其他",
+    "device": "设备", "inspection": "巡检", "system": "系统",
+    "agent": "Agent决策", "audit": "审计", "other": "其他",
 }
 LEVELS = ("info", "warn", "error")
 MAX_DETAIL_CHARS = 8000
@@ -194,7 +195,7 @@ def _where(category=None, level=None, device_id=None, keyword=None,
         # 只读角色仅见与己相关（本人操作）的日志
         clauses.append("username=?")
         params.append(username or "")
-    if category:
+    if category and category != "audit":
         if category not in CATEGORIES:
             raise ValueError(f"不支持的日志类型：{category}"
                              f"（可选 {'/'.join(CATEGORIES)}）")
@@ -245,8 +246,6 @@ def _public(row: dict) -> dict:
 def query_logs(category=None, level=None, device_id=None, keyword=None,
                date_from=None, date_to=None, page=1, page_size=50,
                username="", role="readonly") -> dict:
-    where, params = _where(category, level, device_id, keyword,
-                           date_from, date_to, username, role)
     try:
         page = max(1, int(page))
     except (TypeError, ValueError):
@@ -255,13 +254,11 @@ def query_logs(category=None, level=None, device_id=None, keyword=None,
         page_size = min(max(int(page_size), 1), 200)
     except (TypeError, ValueError):
         page_size = 50
-    total_row = db.query_one(
-        f"SELECT COUNT(*) AS c FROM platform_logs{where}", params)
-    total = total_row["c"] if total_row else 0
-    rows = db.query(
-        f"SELECT * FROM platform_logs{where} ORDER BY id DESC LIMIT ? OFFSET ?",
-        (*params, page_size, (page - 1) * page_size))
-    return {"items": [_public(r) for r in rows], "total": total,
+    merged = _merged_items(category, level, device_id, keyword,
+                           date_from, date_to, username, role)
+    total = len(merged)
+    return {"items": merged[(page - 1) * page_size: page * page_size],
+            "total": total,
             "page": page, "page_size": page_size,
             "pages": max(1, (total + page_size - 1) // page_size),
             "categories": CATEGORY_LABELS}
@@ -271,12 +268,80 @@ def export_logs(category=None, level=None, device_id=None, keyword=None,
                 date_from=None, date_to=None, username="", role="readonly",
                 limit=20000) -> list[dict]:
     """导出用全量（上限保护），字段稳定供调优分析。"""
-    where, params = _where(category, level, device_id, keyword,
-                           date_from, date_to, username, role)
+    merged = _merged_items(category, level, device_id, keyword,
+                           date_from, date_to, username, role,
+                           limit=min(max(int(limit), 1), 100000))
+    return list(reversed(merged))
+
+
+
+# ------------------------------------------------------------------ 统一视图
+# v2.3 日志合并：平台日志与审计记录同一视图。审计原件（audit_logs）与
+# 平台日志合并查询；db.audit() 镜像进 platform_logs 的行（detail 以
+# {"action": 开头）在合并视图中排除，避免同一事件出现两次——审计原件
+# 即代表它。按具体类别筛选时保持原口径（镜像行归其推断类别）。
+
+def _audit_items(keyword=None, date_from=None, date_to=None,
+                 username=None, role="readonly", limit=20000):
+    clauses, params = [], []
+    if role != "admin":
+        clauses.append("username=?")
+        params.append(username or "")
+    if keyword:
+        clauses.append("(action LIKE ? OR detail LIKE ? OR username LIKE ?)")
+        like = f"%{keyword}%"
+        params.extend([like, like, like])
+    if date_from:
+        clauses.append("ts >= ?")
+        params.append(str(date_from)[:10] + " 00:00:00")
+    if date_to:
+        clauses.append("ts <= ?")
+        params.append(str(date_to)[:10] + " 23:59:59")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = db.query(
-        f"SELECT * FROM platform_logs{where} ORDER BY id ASC LIMIT ?",
-        (*params, min(max(int(limit), 1), 100000)))
-    return [_public(r) for r in rows]
+        f"SELECT * FROM audit_logs{where} ORDER BY id DESC LIMIT ?",
+        (*params, limit))
+    return [{
+        "id": f"audit-{r['id']}", "ts": r["ts"],
+        "level": infer_level(r["action"], r.get("detail") or ""),
+        "category": "audit", "category_label": "审计",
+        "username": r.get("username") or "", "device_id": None,
+        "device_name": "",
+        "summary": f"{r['action']}" + (f"：{r['detail']}" if r.get("detail") else ""),
+        "detail": {"action": r["action"], "detail": r.get("detail") or ""},
+        "ref_type": "audit", "ref_id": r["id"], "duration_ms": None,
+    } for r in rows]
+
+
+def _merged_items(category=None, level=None, device_id=None, keyword=None,
+                  date_from=None, date_to=None, username="", role="readonly",
+                  limit=20000):
+    """全部/审计视图合并查询（去重镜像行），其余类别走原单表查询。"""
+    if category not in (None, "", "audit"):
+        where, params = _where(category, level, device_id, keyword,
+                               date_from, date_to, username, role)
+        rows = db.query(
+            f"SELECT * FROM platform_logs{where} ORDER BY id DESC LIMIT ?",
+            (*params, limit))
+        return [_public(r) for r in rows]
+    items = []
+    if category != "audit":
+        where, params = _where(None, level, device_id, keyword,
+                               date_from, date_to, username, role)
+        dedup = (" AND " if where else " WHERE ") + \
+            "detail_json NOT LIKE '{\"action\":%'"
+        rows = db.query(
+            f"SELECT * FROM platform_logs{where}{dedup}"
+            " ORDER BY id DESC LIMIT ?", (*params, limit))
+        items.extend(_public(r) for r in rows)
+    if device_id in (None, ""):  # 审计无设备维度，按设备筛选时不混入
+        audit = _audit_items(keyword, date_from, date_to, username, role,
+                             limit=limit)
+        if level:
+            audit = [a for a in audit if a["level"] == level]
+        items.extend(audit)
+    items.sort(key=lambda x: (x["ts"], str(x["id"])), reverse=True)
+    return items[:limit]
 
 
 # ------------------------------------------------------------------ 保留清理

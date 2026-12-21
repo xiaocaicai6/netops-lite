@@ -17,7 +17,7 @@ import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
-from . import change_window, db, platform_log
+from . import adaptive, change_window, db, platform_log
 from .command_policy import (
     RISK_LABELS,
     apply_pipe_filters,
@@ -363,7 +363,7 @@ def expire_stale() -> int:
     return len(rows)
 
 
-def _sequence_payload(normalized: dict) -> dict:
+def _sequence_payload(normalized: dict, goal=None) -> dict:
     return {
         "version": 1,
         "vendor": normalized.get("vendor") or "unknown",
@@ -381,6 +381,7 @@ def _sequence_payload(normalized: dict) -> dict:
         "config_mode": bool(normalized.get("config_mode")),
         "skipped_lines": normalized.get("skipped_lines") or [],
         "impact": normalized.get("impact") or {},
+        "goal": goal or {},
     }
 
 
@@ -454,6 +455,7 @@ def _public(row: dict, now=None) -> dict:
         "requires_high_risk_confirm": risk_level == "high",
         "skipped_lines": sequence.get("skipped_lines") or [],
         "impact": sequence.get("impact") or {},
+        "goal": sequence.get("goal") or {},
         "progress": execution_progress(row["id"]),
         "execution_summary": (execution.get("summary")
                               if isinstance(execution, dict) else None),
@@ -523,7 +525,8 @@ def submit_command(device_id, command="", source="manual", context="",
                    username="", role="readonly", fernet_key=None,
                    command_sequence=None, target_interface="",
                    target_context="", verification_commands=None,
-                   window_start="", window_end="", _now=None) -> dict:
+                   window_start="", window_end="", _now=None, goal=None,
+                   _is_correction=False) -> dict:
     """统一命令/序列入口（手动工作台与 Agent 提案共用）。
 
     kind: executed（只读）/ pending（变更待批，含高风险）/ blocked
@@ -594,6 +597,7 @@ def submit_command(device_id, command="", source="manual", context="",
         "impact": normalized.get("impact") or {},
         "config_mode": config_mode,
         "change_window": window_info,
+        "goal": goal or {},
     }
     if not normalized.get("ok"):
         kind = normalized.get("kind") or "blocked"
@@ -622,7 +626,8 @@ def submit_command(device_id, command="", source="manual", context="",
             raise ApprovalError(
                 403, "只读账号无权提交变更命令提案，请使用管理员账号"
                      "（只读命令可直接执行）")
-        sequence_payload = _sequence_payload(normalized)
+        sequence_payload = _sequence_payload(normalized, goal=goal)
+        sequence_payload["is_correction"] = bool(_is_correction)
         rollback_payload = {"items": normalized.get("rollback_sequence") or [],
                             "notes": normalized.get("rollback_notes") or []}
         # 窗口单 expires_at 仅作信息展示（下个窗口结束），不触发自动过期
@@ -892,6 +897,64 @@ def approve(approval_id, username="", fernet_key=None,
         error = error + " " + execution.get("rollback_auto_note", "") + "。"
     summary = build_execution_summary(
         current["id"], current["device_name"], execution, error)
+    # v2.2 目标达成判定：以校验证据为准，未达成自动诊断并生成修正
+    # 提案（仍走审批、绝不自动重发变更；修正单本身不再连环生成）
+    goal = (current.get("sequence") or {}).get("goal") or {}
+    goal_result = adaptive.evaluate_goal(
+        goal, execution.get("verification") or [],
+        bool(execution.get("success")) and not error)
+    execution["goal_result"] = goal_result
+    summary["goal"] = goal_result
+    if goal.get("criteria"):
+        summary["headline"] += f"；{goal_result['label']}"
+        if goal_result["diagnosis"]:
+            summary["detail"] = (summary.get("detail") or "") + goal_result["diagnosis"]
+        platform_log.record(
+            "agent",
+            f"目标判定 #{current['id']}（{current['device_name']}）："
+            f"{goal_result['label']}"
+            + (f"；{goal_result['diagnosis']}" if goal_result["diagnosis"] else ""),
+            level="info" if goal_result["achieved"] else "warn",
+            username=username, device_id=current["device_id"],
+            device_name=current["device_name"],
+            detail={"goal": goal, "goal_result": goal_result},
+            ref_type="approval", ref_id=current["id"])
+        if not goal_result["achieved"] and execution.get("success") \
+                and not (current.get("sequence") or {}).get("is_correction"):
+            try:
+                correction_commands = []
+                for criterion in goal["criteria"]:
+                    if criterion.get("type") in (
+                            "vlan_interface_count", "vlan_exists"):
+                        correction_commands += [
+                            "system-view", f"vlan {criterion['vlan']}", "quit"]
+                correction_commands += sequence_commands(normalized["items"])
+                correction = submit_command(
+                    current["device_id"], source="agent",
+                    context=("目标未达成自动修正提案（原单 "
+                             f"#{current['id']}）：{goal_result['diagnosis']}"),
+                    username=username, role="admin", fernet_key=fernet_key,
+                    command_sequence=correction_commands,
+                    verification_commands=normalized.get(
+                        "verification_commands") or [],
+                    goal=goal, _is_correction=True)
+                if correction.get("kind") == "pending":
+                    execution["correction_approval_id"] = correction["approval_id"]
+                    summary["headline"] += (
+                        f"；已生成修正提案 #{correction['approval_id']} 待审批")
+            except Exception as exc:  # noqa: BLE001 - 修正建单失败不掩盖原结果
+                execution["correction_error"] = str(exc)
+    # 经验沉淀 + 状态缓存失效：变更后旧只读缓存不可再用
+    try:
+        device_row = _device_or_404(current["device_id"])
+        adaptive.invalidate_device(current["device_id"])
+        adaptive.record_experience(
+            device_row, current["command"],
+            "success" if not error else "failure",
+            category="" if not error else "change_execution",
+            detail=summary["headline"][:300], source="approval")
+    except Exception:  # noqa: BLE001
+        pass
     execution["summary"] = summary
     status = "failed" if error else "executed"
     # v1.9.1 配置漂移时序：确有变更行已执行（成功或部分成功）时，

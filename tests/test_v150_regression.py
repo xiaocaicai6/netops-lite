@@ -252,7 +252,7 @@ class TestAgentQuality(ApprovalApiBase):
         self.assertIn("command_sequence", schema)
         self.assertIn("target_interface", schema)
         self.assertIn("interface Vlanif1", schema)
-        self.assertIn("先给一句话结论", agent.SYSTEM_PROMPT)
+        self.assertIn("直接给结论", agent.SYSTEM_PROMPT)
         self.assertIn("完整修正序列", agent.SYSTEM_PROMPT)
         self.assertIn("| include", agent.SYSTEM_PROMPT)
         self.assertIn("不要倾倒大段回显", agent.SYSTEM_PROMPT)

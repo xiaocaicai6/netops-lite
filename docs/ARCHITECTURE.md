@@ -515,3 +515,27 @@ v2c/v3 authPriv 编解码、四厂商 OID 映射、双通道回退与 via 标注
 保留策略设置 `log_retention_days`（默认 90）/ `log_max_rows`
 （默认 50000），启动与手动清理时按策略删除最旧。审计日志保留人读流水，
 与平台日志分工不重复造。
+
+## Agent 自适应执行引擎（v2.3，app/adaptive.py）
+
+目标驱动而非逐错打补丁：`build_plan` 先形成目标/步骤/验证方法，
+`extract_goal` 提炼可判定条件（如 VLAN 生效接口数），审批执行后
+`evaluate_goal` 按校验回显证据判定达成，未达成自动诊断并生成修正
+提案（走审批、绝不自动重发变更）。环境画像 `device_profiles`
+持久化固件/接口/VLAN/已验证命令/坑，只读回显自动学习；经验记忆
+`agent_experience` 沉淀命令成败，同类任务复用已验证路径、避开已
+证伪写法，新证据推翻旧经验，可转知识条目。只读执行经
+`execute_readonly_adaptive`：状态缓存（TTL 可配，变更后失效）→
+经验避坑 → 按错误类别的通用自愈策略（等价命令/动词适配/简化/
+能力探测/本地过滤/分段采集/重连），自愈预算可配、耗尽汇总求助。
+批量采集 `run_readonly_batch` 同一会话一次往返。决策轨迹写平台
+日志 agent 类别。边界：权限不足/功能未开启/串口占用不自愈重试，
+直接说明或提案；变更自愈只提案；灾难级硬拦不变。
+
+## 日志统一与一键更新（v2.3）
+
+日志单入口：`platform_log._merged_items` 合并审计原件与平台日志，
+审计镜像行去重，页签按类别筛选（含 audit 虚拟类别）。一键更新
+`app/updater.py` 检查远程版本/摘要，`scripts/self_update.py`
+独立进程复用 `scripts/upgrade.py` 快照/拉取/回滚后拉起服务
+（NSSM `sc start` 或 run.py），状态写 `data/update-state.json`。

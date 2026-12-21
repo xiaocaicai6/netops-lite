@@ -433,7 +433,7 @@ class TestChannelDomSmoke(unittest.TestCase):
         self.assertIn("llm-channel-select", meta)
         # 设置页可选框选当前/编辑通道
         self.assertIn('id="llm-current-channel"', html)
-        self.assertIn('id="llm-edit-channel"', html)
+        self.assertNotIn('id="llm-edit-channel"', html)  # v2.3 单可选框
         self.assertIn(".llm-channel-select", html)
         self.assertIn("text-overflow: ellipsis", html)
 

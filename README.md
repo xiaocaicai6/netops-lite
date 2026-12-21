@@ -1,6 +1,6 @@
 # 单机版网络智能运维助手（NetOps Lite）
 
-> 当前版本：**v2.1.0** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> 当前版本：**v2.3.0** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 装在自己电脑上用的网络设备运维平台：集中纳管交换机/路由器，定时巡检出报告，
 配置备份看差异、查合规、带门禁下发，LLDP 自动画拓扑，流量与光功率监控，
@@ -269,11 +269,11 @@ netops-lite/
 │   ├── console_service.py # Console 捕获/开局/恢复/终端会话服务
 │   ├── devices/         # transport(SSH/Serial/Mock)/console_protocol/templates/parsers/snmp_oids/mock_data
 │   └── static/index.html# 前端单页（无 CDN，离线可用）
-├── tests/               # 单元测试（423 个，含 Console、序列审批、S5700 真机失败回归、工作台紧凑活动流、LLM 模型拉取、对话框扩展与多格式粘贴、SNMP 假 Agent 双通道与命令健壮性）
+├── tests/               # 单元测试（448 个，含 Console、序列审批、S5700 真机失败回归、工作台紧凑活动流、LLM 模型拉取、对话框扩展与多格式粘贴、SNMP 假 Agent 双通道与命令健壮性）
 └── data/                # 运行时数据（自动创建，不进仓库）
 ```
 
-## 已知限制（v2.1.0）
+## 已知限制（v2.3.0）
 
 - 真设备 SSH 与真实串口 Console 未经真机验证（开发环境无真机）：SSH 驱动按 netmiko 官方类型配置，
   Console 登录状态机按四厂商常见提示符实现并以模拟回显/虚拟串口验证；USB 转串口驱动、
