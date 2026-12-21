@@ -165,10 +165,26 @@
   .tag-info { background: #f0f5ff; color: #1668dc; border: 1px solid #adc6ff; }
   .tag-change { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; }
   /* ===== 智能运维工作台 ===== */
-  .wb-topbar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  /* v1.7 工作台排版重整：一条顶栏 + 三区等距对齐，提示文本收进帮助 */
+  .wb-topbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .wb-topcard { padding: 10px 14px; margin-bottom: 8px; }
+  .wb-pane-head { display: flex; align-items: center; gap: 8px; flex: none;
+    min-height: 30px; margin-bottom: 8px; }
+  .wb-pane-head h3 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; }
+  .wb-pane-chat.card, .wb-pane-term.card, .wb-pane-status.card {
+    padding: 12px 14px; border: 1px solid #e4e7ec; border-radius: 10px; }
+  .tag-risk-low { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; }
+  .tag-risk-medium { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; }
+  .tag-risk-high { background: #fff1f0; color: #cf1322; border: 1px solid #ffa39e; }
+  .tag-risk-catastrophic { background: #cf1322; color: #fff; border: 1px solid #cf1322; }
+  .log-detail { background: #fafafa; font-size: 12.5px; }
+  .log-detail pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0;
+    font-family: Consolas, monospace; font-size: 12px; }
+  .wb-help-body { line-height: 1.75; font-size: 13.5px; }
+  .wb-help-body h4 { margin: 12px 0 4px; font-size: 13.5px; }
   .wb-topbar select { width: 320px; max-width: 100%; }
-  .wb-status-summary { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; font-size: 13.5px; }
-  .wb-status-summary b { font-size: 15px; }
+  .wb-status-summary { display: inline-flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: #595959; }
+  .wb-status-summary b { font-size: 13.5px; color: #262626; }
   /* 工作台占满窗口高度：对话区随窗口自适应，不再固定 vh 留空白/截断 */
   #view-workbench.active { display: flex; flex-direction: column;
     height: calc(100vh - 44px); min-height: 560px; }
@@ -742,26 +758,28 @@
 
       <!-- ===== 智能运维工作台（对话助手并入此处） ===== -->
       <div class="view" id="view-workbench">
-        <h2>智能运维工作台</h2>
-        <div class="card">
+        <div class="card wb-topcard">
           <div class="wb-topbar">
-            <label style="margin:0">当前设备</label>
-            <select id="wb-device" onchange="onWorkbenchDeviceChange()"></select>
+            <select id="wb-device" onchange="onWorkbenchDeviceChange()" aria-label="当前设备"></select>
             <span id="wb-conn-state"><span class="dot dot-unknown"></span>未选择设备</span>
+            <span class="wb-status-summary" id="wb-status-summary"></span>
             <span style="flex:1"></span>
+            <span class="wb-layout-modes" role="group" aria-label="工作台布局模式">
+              <button type="button" data-wb-layout-mode="balanced" onclick="applyWbLayoutMode('balanced')">均衡</button>
+              <button type="button" data-wb-layout-mode="chat" onclick="applyWbLayoutMode('chat')">对话优先</button>
+              <button type="button" data-wb-layout-mode="terminal" onclick="applyWbLayoutMode('terminal')">终端优先</button>
+            </span>
             <button class="btn-ghost btn-sm" onclick="switchView('playbooks')">故障剧本</button>
             <button class="btn-ghost btn-sm" onclick="switchView('kb')">知识库</button>
-            <button class="btn-ghost btn-sm" onclick="loadWorkbench(this)">刷新状态</button>
+            <button class="btn-ghost btn-sm" onclick="loadWorkbench(this)">刷新</button>
+            <button class="btn-ghost btn-sm" onclick="openWbHelp()" title="工作台帮助" aria-label="工作台帮助">?</button>
           </div>
-          <div id="wb-no-device" style="display:none;margin-top:12px">
-            <div class="info-banner" style="margin:0">暂无设备。先载入演示设备（3 台模拟设备，含模拟 Console）体验完整审批流，或到设备纳管添加真实设备。
-              <div class="row" style="margin-top:8px">
-                <button class="btn btn-sm write-only" onclick="loadDemo(this)">载入演示设备</button>
-                <button class="btn-ghost btn-sm" onclick="switchView('devices')">去设备纳管</button>
-              </div>
+          <div id="wb-no-device" style="display:none;margin-top:10px">
+            <div class="info-banner" style="margin:0">暂无设备。
+              <button class="btn btn-sm write-only" onclick="loadDemo(this)">载入演示设备</button>
+              <button class="btn-ghost btn-sm" onclick="switchView('devices')">去设备纳管</button>
             </div>
           </div>
-          <div class="wb-status-summary" id="wb-status-summary"><span class="muted">选择设备后显示状态摘要…</span></div>
         </div>
 
         <div class="wb-tabs" id="wb-tabs">
@@ -775,19 +793,9 @@
           <div class="card wb-pane-chat" id="view-chat"
                ondragover="onChatDragOver(event)" ondragleave="onChatDragLeave(event)"
                ondrop="onChatDrop(event)">
-            <div class="row"><h3 style="margin:0;flex:1">Agent 对话</h3>
-              <span class="wb-layout-modes" role="group" aria-label="工作台布局模式" title="切换对话与终端占比；也可拖拽中间分隔条自定义，双击分隔条恢复均衡">
-                <button type="button" data-wb-layout-mode="balanced" onclick="applyWbLayoutMode('balanced')">均衡</button>
-                <button type="button" data-wb-layout-mode="chat" onclick="applyWbLayoutMode('chat')">对话优先</button>
-                <button type="button" data-wb-layout-mode="terminal" onclick="applyWbLayoutMode('terminal')">终端优先</button>
-              </span>
-              <button class="btn-ghost btn-sm" onclick="clearChat()">清空对话</button></div>
-            <div id="wb-llm-hint" style="display:none;margin:10px 0"></div>
-            <div class="wb-quick">
-              <button class="btn-ghost btn-sm" onclick="quickChat('当前设备现在健康吗？请查真实状态并引用证据。')">当前设备健康吗</button>
-              <button class="btn-ghost btn-sm" onclick="quickChat('最近一次巡检有哪些异常？哪台最严重？')">最近巡检异常</button>
-              <button class="btn-ghost btn-sm" onclick="quickChat('当前网络拓扑是什么样的？')">看拓扑</button>
-            </div>
+            <div class="wb-pane-head"><h3>Agent 对话</h3>
+              <button class="btn-ghost btn-sm" onclick="clearChat()">清空</button></div>
+            <div id="wb-llm-hint" style="display:none;margin:0 0 8px"></div>
             <div class="chat-box-wrap">
               <div id="chat-box" onscroll="onChatBoxScroll()"></div>
               <button class="btn btn-sm" id="chat-scroll-bottom" onclick="scrollChatToBottom(true)">↓ 回到底部</button>
@@ -796,7 +804,7 @@
             <div id="chat-paste-notice"></div>
             <div class="chat-input-row">
               <textarea id="chat-input" rows="1"
-                     placeholder="例如：核心交换机健康吗？/ 给当前设备新建 vlan 100（变更会走审批）。可粘贴富文本/表格/JSON/配置/日志/截图，或拖入文本文件"
+                     placeholder="提问，或粘贴整段配置下发（走审批）"
                      onkeydown="onChatInputKeydown(event)" oninput="onChatInputChanged()"
                      onpointerup="onChatInputPointerUp()" onpaste="onChatPaste(event)"></textarea>
               <button class="btn-ghost" onclick="openChatExpand()" title="展开大编辑框，适合粘贴整段配置/多行命令序列">展开编辑</button>
@@ -804,16 +812,14 @@
             </div>
             <div class="chat-input-meta">
               <span id="chat-input-count">0 字 · 1 行</span>
-              <span id="chat-input-seq-hint">多行内容将整段发送；若是命令序列，变更仍按完整序列走审批、不会直接执行。</span>
+              <span id="chat-input-seq-hint" style="display:none"></span>
               <span style="flex:1"></span>
               <span class="wb-layout-modes" role="group" aria-label="粘贴模式"
                     title="智能格式：富文本/表格/JSON/配置粘贴自动识别转换；纯文本：原样粘贴不转换（截图与文件仍作附件）">
                 <button type="button" data-chat-paste-mode="smart" onclick="setChatPasteMode('smart')">智能格式</button>
                 <button type="button" data-chat-paste-mode="plain" onclick="setChatPasteMode('plain')">纯文本</button>
               </span>
-              <span>Enter 发送 · Shift+Enter 换行 · 右下角可拖拽拉高</span>
             </div>
-            <p class="muted" style="margin-top:8px">提问会自动带上当前设备上下文。Agent 只读命令直接执行并在右侧终端留痕；变更命令只能提交审批（可在对话行内或右侧队列批准）；危险命令被服务端拦截。回答引用知识库时会标注来源。</p>
           </div>
 
           <div class="wb-divider wb-divider-v" id="wb-divider-v" role="separator" aria-orientation="vertical"
@@ -825,7 +831,7 @@
           <div class="wb-right" id="wb-right">
             <!-- 右上：终端区 -->
             <div class="card wb-pane-term">
-              <div class="row"><h3 style="margin:0;flex:1" id="wb-term-title">终端</h3>
+              <div class="wb-pane-head"><h3 id="wb-term-title">终端</h3>
                 <span id="wb-term-status"><span class="dot dot-unknown"></span>—</span>
                 <span id="wb-console-btns" style="display:none">
                   <button class="btn btn-sm write-only" id="btn-wb-console-connect" onclick="connectWorkbenchConsole()">连接终端</button>
@@ -837,7 +843,6 @@
               <div id="wb-transcript" class="term-box" style="margin-top:10px"></div>
               <div id="wb-console-term" class="term-box" tabindex="0" title="点击后直接键盘输入" style="display:none;margin-top:10px"><span id="wb-console-term-output"></span><span class="term-cursor"></span></div>
               <div class="row write-only" id="wb-console-keys" style="display:none;margin-top:10px">
-                <span class="muted">特殊键：</span>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\r','wb-console-term')">Enter</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x03','wb-console-term')">Ctrl-C</button>
                 <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1a','wb-console-term')">Ctrl-Z</button>
@@ -853,11 +858,10 @@
                   </select></label>
               </div>
               <div class="wb-cmd-row">
-                <textarea id="wb-cmd-input" rows="2" placeholder="手动命令或完整序列（Enter 执行，Shift+Enter 换行）：只读管道可直接查 / 变更序列进审批 / 危险拦截" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();execWorkbenchCommand();}" style="flex:1;font-family:Consolas,monospace"></textarea>
+                <textarea id="wb-cmd-input" rows="2" placeholder="手动命令 / 整段配置（Enter 执行，Shift+Enter 换行）" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();execWorkbenchCommand();}" style="flex:1;font-family:Consolas,monospace"></textarea>
                 <input id="wb-target-interface" placeholder="目标接口，如 Vlanif1" title="裸 ip address/shutdown 等接口命令必填；完整序列已含 interface 时可留空" style="width:150px">
                 <button class="btn" id="btn-wb-exec" onclick="execWorkbenchCommand()">执行</button>
               </div>
-              <p class="muted" style="margin-top:8px" id="wb-term-hint">手动命令经服务端分级：display/show 管道过滤等只读直接执行；变更按完整序列生成审批单、批准后逐行执行；裸 ip address 请填目标接口或写完整序列，缺上下文会事前拦截不建单；reload/format 等危险命令直接拦截。</p>
             </div>
 
             <div class="wb-divider wb-divider-h" id="wb-divider-h" role="separator" aria-orientation="horizontal"
@@ -868,12 +872,11 @@
 
             <!-- 右下：状态与审批区 -->
             <div class="card wb-pane-status" id="wb-approval-panel">
-              <div class="row"><h3 style="margin:0;flex:1">待审批 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
+              <div class="wb-pane-head"><h3>待审批 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
                 <span id="wb-bulk-approval"></span>
                 <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 全部设备</label>
                 <button class="btn-ghost btn-sm" onclick="loadApprovals(this)">刷新</button>
               </div>
-              <p class="muted" style="margin:4px 0" id="wb-approval-hint"></p>
               <div id="wb-approval-list"><p class="muted">加载中…</p></div>
               <div id="wb-approval-history"><p class="muted">加载中…</p></div>
             </div>
@@ -961,6 +964,49 @@
         </div>
         <div class="card"><h3>报表列表</h3><div id="report-list"></div></div>
         <div id="report-detail"></div>
+      </div>
+
+      <!-- ===== 平台日志 ===== -->
+      <div class="view" id="view-logs">
+        <h2>日志</h2>
+        <div class="card">
+          <div class="row" style="margin-bottom:12px">
+            <select id="log-category" style="width:130px">
+              <option value="">全部类型</option>
+              <option value="command">命令执行</option>
+              <option value="approval">审批</option>
+              <option value="error">报错</option>
+              <option value="auth">登录权限</option>
+              <option value="llm">模型调用</option>
+              <option value="config">配置变更</option>
+              <option value="device">设备</option>
+              <option value="inspection">巡检</option>
+              <option value="system">系统</option>
+              <option value="other">其他</option>
+            </select>
+            <select id="log-level" style="width:110px">
+              <option value="">全部级别</option>
+              <option value="info">信息</option>
+              <option value="warn">警告</option>
+              <option value="error">错误</option>
+            </select>
+            <select id="log-device" style="width:180px"><option value="">全部设备</option></select>
+            <input id="log-keyword" placeholder="关键词" style="width:170px">
+            <label style="margin:0">从</label><input id="log-from" type="date" style="width:160px">
+            <label style="margin:0">到</label><input id="log-to" type="date" style="width:160px">
+            <button class="btn" onclick="loadLogs(1)">筛选</button>
+            <button class="btn-ghost" onclick="exportLogs('json')">导出 JSON</button>
+            <button class="btn-ghost" onclick="exportLogs('csv')">导出 CSV</button>
+            <button class="btn-ghost write-only" onclick="cleanupLogs(this)">按保留策略清理</button>
+          </div>
+          <table><thead><tr><th>时间</th><th>级别</th><th>类型</th><th>操作者</th><th>设备</th><th>摘要</th><th>耗时</th><th></th></tr></thead>
+          <tbody id="log-rows"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table>
+          <div class="row" style="margin-top:12px">
+            <button class="btn-ghost btn-sm" id="log-prev" onclick="loadLogs(logPage - 1)">上一页</button>
+            <span class="muted" id="log-page-info"></span>
+            <button class="btn-ghost btn-sm" id="log-next" onclick="loadLogs(logPage + 1)">下一页</button>
+          </div>
+        </div>
       </div>
 
       <!-- ===== 审计日志 ===== -->
@@ -1089,6 +1135,8 @@
             <div><label>光功率收光严重阈值 dBm（低于触发）</label><input id="set-opt-crit" type="number" step="0.1"></div>
             <div><label>知识库 Embedding 模型（Ollama）</label><input id="set-kb-embedding" placeholder="nomic-embed-text"></div>
             <div><label>审批单过期时间（分钟，默认 30）</label><input id="set-approval-expire" type="number" min="1" max="1440"></div>
+            <div><label>日志保留天数（默认 90）</label><input id="set-log-retention-days" type="number" min="1" max="3650"></div>
+            <div><label>日志条数上限（默认 50000）</label><input id="set-log-max-rows" type="number" min="100" max="1000000"></div>
           </div>
         </div>
         <button class="btn write-only" onclick="saveSettings(this)">保存以上设置</button>
@@ -1329,15 +1377,35 @@
 </div>
 
 
+<div class="modal-mask" id="wb-help-modal">
+  <div class="modal wide">
+    <h3>工作台帮助</h3>
+    <div class="wb-help-body">
+      <h4>对话与配置下发</h4>
+      <div>提问自动带当前设备。粘贴整段配置（可带注释、提示符、缩进）并发送，系统解析为命令序列提交审批，批准后逐行执行；说「分析这段配置」则只分析不下发。只读命令直接执行，变更一律走审批。</div>
+      <h4>风险分级</h4>
+      <div>低/中风险审批后执行；高风险（重启、删文件、关远程管理等）批准时需二次确认；仅灾难级（格式化、恢复出厂、删除启动配置）硬拦截并说明原因。拦截都会在对话区明示，可改为审批提案。</div>
+      <h4>布局与粘贴</h4>
+      <div>顶栏切换均衡/对话优先/终端优先，也可拖拽分隔条（双击恢复）。输入框自动增高，Enter 发送、Shift+Enter 换行；支持富文本/表格/JSON/配置/日志/截图粘贴与文件拖入。</div>
+      <h4>终端</h4>
+      <div>Console 设备点「连接终端」后在终端区键盘输入（退格 BS/DEL 可切换）；串口被终端占用时手动命令与审批执行需先断开。SSH 设备终端区为命令转录。</div>
+      <h4>日志</h4>
+      <div>执行、审批、报错、模型调用都在「系统 → 日志」可筛选、导出，供后期调优。</div>
+    </div>
+    <div class="row" style="margin-top:16px; justify-content:flex-end">
+      <button class="btn" onclick="closeModal('wb-help-modal')">知道了</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="chat-expand-modal">
   <div class="modal wide">
     <h3>展开编辑</h3>
-    <p class="muted" style="margin:8px 0">适合粘贴整段配置或多行命令序列。Enter 换行，Ctrl+Enter 直接发送，Esc 关闭并回填到输入框（不丢内容）。</p>
     <textarea id="chat-expand-text" placeholder="在此粘贴或编辑多行内容…"
               oninput="updateChatExpandMeta()" onkeydown="onChatExpandKeydown(event)"></textarea>
     <div class="chat-input-meta">
       <span id="chat-expand-count">0 字 · 1 行</span>
-      <span id="chat-expand-seq-hint">多行内容将整段发送；若是命令序列，变更仍按完整序列走审批、不会直接执行。</span>
+      <span id="chat-expand-seq-hint" style="display:none"></span>
     </div>
     <div class="row" style="margin-top:14px; justify-content:flex-end">
       <button class="btn-ghost" onclick="closeChatExpand()">关闭并回填（Esc）</button>
@@ -1351,7 +1419,7 @@
     <h3>批量批准确认</h3>
     <p class="muted" style="margin-top:8px" id="approval-batch-summary"></p>
     <div class="approval-batch-list" id="approval-batch-list"></div>
-    <p class="muted" style="margin-top:10px">确认后将逐条执行并逐条记录结果；危险命令不会进入审批队列。执行期间请勿重复提交。</p>
+    <p class="muted" style="margin-top:10px">确认后逐条执行并逐条记录结果；含高风险单时需先确认已知风险。</p>
     <div class="row" style="margin-top:16px; justify-content:flex-end">
       <button class="btn-ghost" onclick="closeModal('approval-batch-modal')">取消</button>
       <button class="btn" id="btn-approval-batch-confirm" onclick="confirmBulkApproval(this)">确认批量批准</button>
@@ -1570,7 +1638,7 @@ const NAV_GROUPS = [
   {key: 'inspect', label: '巡检监控', views: [['inspection', '巡检中心'], ['monitor', '性能监控'], ['playbooks', '故障剧本']]},
   {key: 'config', label: '配置拓扑', views: [['config', '配置管理'], ['topology', '拓扑图']]},
   {key: 'alerts', label: '告警报表', views: [['alerts', '告警中心'], ['reports', '报表中心'], ['kb', '知识库']]},
-  {key: 'system', label: '系统', views: [['audit', '审计日志'], ['settings', '系统设置']]},
+  {key: 'system', label: '系统', views: [['logs', '日志'], ['audit', '审计日志'], ['settings', '系统设置']]},
 ];
 const VIEW_GROUP = {};
 NAV_GROUPS.forEach(g => g.views.forEach(([v]) => { VIEW_GROUP[v] = g.key; }));
@@ -1615,7 +1683,7 @@ function switchView(name) {
   const loaders = {dashboard: loadDashboard, workbench: () => loadWorkbench(), devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
     config: () => { loadBackups(); loadCompliance(); loadDeployJobs(); }, topology: () => { loadTopology(); loadOverrides(); },
     monitor: () => {}, playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
-    audit: loadAudit, settings: () => { loadSettings(); renderSettingsSchedules(); }};
+    logs: () => loadLogs(1), audit: loadAudit, settings: () => { loadSettings(); renderSettingsSchedules(); }};
   if (loaders[name]) loaders[name]();
 }
 function gotoSchedules() {
@@ -2895,7 +2963,8 @@ function toolClassification(t) {
   const name = t.name || t.tool;
   const parsed = parseToolParsed(t);
   const cls = t.classification || parsed.classification || '';
-  if (cls === 'dangerous' || t.status === 'blocked') return ['危险', 'tag-crit'];
+  if (cls === 'dangerous') return ['灾难级拦截', 'tag-crit'];
+  if (t.status === 'blocked') return ['未直达', 'tag-change'];
   if (cls === 'change' || (name === 'propose_command' && t.status === 'pending')) {
     return ['变更', 'tag-change'];
   }
@@ -2991,14 +3060,56 @@ function readonlyActivityHtml(group) {
       </div>`).join('')}</div>
   </details>`;
 }
+const blockedConvertCache = new Map();
+let blockedConvertSeq = 0;
+async function convertBlockedToApproval(key, btn) {
+  const entry = blockedConvertCache.get(key);
+  if (!entry) { toast('该拦截记录已失效，请重新发送命令'); return; }
+  await busy(btn, async () => {
+    const r = await postJson('/api/approvals', {
+      device_id: entry.device_id, command: entry.command,
+      source: 'manual', context: '由拦截行改为审批提案'});
+    if (r.kind === 'pending') {
+      if (r.approval) approvalStateCache.set(Number(r.approval.id), r.approval);
+      toast(`已改为审批提案 #${r.approval_id}（${r.risk_label || ''}），批准后执行`);
+      loadApprovals(true); refreshApprovalBadge();
+    } else {
+      toast(r.reason || '未能建审批单');
+    }
+  }, '提交中…');
+}
 function attentionActivityHtml(t) {
   const [clsLabel] = toolClassification(t);
   const [stLabel] = TOOL_STATUS[t.status] || [t.status || '需注意'];
   const isError = ['error', 'failed', 'blocked', 'forbidden'].includes(t.status);
-  return `<details class="activity-row activity-attention${isError ? ' is-error' : ''}">
-    <summary>${activityStatusDot(t.status)}<span class="activity-main">${esc(clsLabel)} · ${esc(readonlyToolTitle(t))}${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</span><span>${esc(stLabel)}</span><span class="activity-chevron">›</span></summary>
+  const parsed = parseToolParsed(t);
+  const canApprove = t.status === 'blocked' && (t.can_approve || parsed.can_approve) && isAdmin();
+  let convertBtn = '';
+  if (canApprove) {
+    const key = 'blocked-' + (++blockedConvertSeq);
+    blockedConvertCache.set(key, {
+      device_id: t.device_id ?? (t.args || {}).device_id ?? wbDeviceId,
+      command: t.blocked_command || t.command || (t.args || {}).command || '',
+    });
+    convertBtn = `<button class="btn btn-xs" onclick="convertBlockedToApproval('${key}',this)">改为审批提案</button>`;
+  }
+  const risk = t.risk_level || parsed.risk_level || '';
+  return `<details class="activity-row activity-attention${isError ? ' is-error' : ''}"${t.status === 'blocked' ? ' open' : ''}>
+    <summary>${activityStatusDot(t.status)}<span class="activity-main">${esc(clsLabel)} · ${esc(maskCommandForDisplay(readonlyToolTitle(t)))}${toolDeviceName(t) ? ` · ${esc(toolDeviceName(t))}` : ''}</span>${riskTagHtml(risk)}<span>${esc(stLabel)}</span>${convertBtn}<span class="activity-chevron">›</span></summary>
     <div class="activity-detail">${toolDetailHtml(t)}</div>
   </details>`;
+}
+const RISK_LABEL = {low: '低风险', medium: '中风险', high: '高风险',
+  catastrophic: '灾难级', none: '只读'};
+function riskTagHtml(level) {
+  if (!level || level === 'none') return '';
+  return `<span class="tag tag-risk-${esc(level)}">${esc(RISK_LABEL[level] || level)}</span>`;
+}
+function maskCommandForDisplay(command) {
+  return String(command || '')
+    .replace(/\b(password|passwd|pwd)\s+(cipher|simple)\s+\S+/gi, '$1 $2 ***')
+    .replace(/\b(community)\s+(read|write)\s+\S+/gi, '$1 $2 ***')
+    .replace(/\$1[ac]\$\S+/g, '***');
 }
 const APPROVAL_STATUS = {pending: ['待审批', 'tag-pending'], approved: ['已批准', 'tag-ok'],
   executed: ['已执行', 'tag-ok'], rejected: ['已拒绝', 'tag-crit'],
@@ -3031,21 +3142,36 @@ function approvalSequenceHtml(a) {
   const verification = a.verification_commands || (a.sequence && a.sequence.verification_commands) || [];
   const rollback = a.rollback_sequence || (a.sequence && a.sequence.rollback_sequence) || [];
   const rollbackNotes = a.rollback_notes || (a.sequence && a.sequence.rollback_notes) || [];
+  const skipped = a.skipped_lines || (a.sequence && a.sequence.skipped_lines) || [];
   const canRollback = isAdmin() && rollback.length && ['executed', 'failed'].includes(a.status);
-  return `<div class="approval-sequence">
-    <div class="approval-sequence-title">完整命令序列（${items.length} 行，批准后按序执行）</div>
-    ${items.map(item => `<div class="approval-seq-line is-${esc(item.status || 'pending')}">
+  const lineHtml = item => `<div class="approval-seq-line is-${esc(item.status || 'pending')}">
       <span class="approval-seq-index">${esc(item.index || '')}</span>
       <span class="approval-seq-view">${esc(item.view_label || (item.view_before && item.view_before.label) || '未知视图')}</span>
-      <code>${esc(item.command || '')}</code>
+      <code>${esc(maskCommandForDisplay(item.command || ''))}</code>
+      ${item.risk_level === 'high' ? riskTagHtml('high') : ''}
+      ${item.context_missing ? '<span class="tag tag-pending">缺上下文·请确认</span>' : ''}
       ${item.auto_completed ? '<span class="tag tag-info">自动补全</span>' : ''}
       <span class="approval-seq-status">${esc(statusLabel[item.status] || item.status || '待执行')}</span>
-    </div>${item.error ? `<div class="approval-warning">第 ${esc(item.index)} 行失败：${esc(item.error)}</div>` : ''}`).join('')}
-    ${warnings.map(w => `<div class="approval-warning">提示：${esc(w)}</div>`).join('')}
+    </div>${item.error ? `<div class="approval-warning">第 ${esc(item.index)} 行失败：${esc(item.error)}</div>` : ''}`;
+  const foldAt = 12;
+  const visible = items.slice(0, foldAt);
+  const folded = items.slice(foldAt);
+  return `<div class="approval-sequence">
+    <div class="approval-sequence-title">命令序列（${items.length} 行）${a.risk_level ? ' ' + riskTagHtml(a.risk_level) : ''}</div>
+    ${visible.map(lineHtml).join('')}
+    ${folded.length ? `<details class="approval-meta" style="padding-left:0">
+      <summary>展开其余 ${folded.length} 行 <span class="activity-chevron">›</span></summary>
+      <div>${folded.map(lineHtml).join('')}</div></details>` : ''}
+    ${warnings.map(w => `<div class="approval-warning">${esc(w)}</div>`).join('')}
+    ${skipped.length ? `<details class="approval-meta" style="padding-left:0">
+      <summary>跳过 ${skipped.length} 行（注释/说明/回显头，不执行） <span class="activity-chevron">›</span></summary>
+      <div class="approval-meta-body">${skipped.map(x =>
+        `<div><code>${esc(maskCommandForDisplay(x.line || ''))}</code> <span class="muted">${esc(x.reason || '')}</span></div>`).join('')}</div>
+    </details>` : ''}
     ${verification.length ? `<div class="muted" style="margin-top:5px">执行后校验：${verification.map(c => `<code>${esc(c)}</code>`).join(' · ')}</div>` : ''}
     ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
       <summary>回退序列（${rollback.length} 行，需另行审批） <span class="activity-chevron">›</span></summary>
-      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(item.command || '')}</code></div>`).join('')}
+      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code></div>`).join('')}
       ${rollbackNotes.map(n => `<div class="approval-warning">${esc(n)}</div>`).join('')}
       ${canRollback ? `<button class="btn-ghost btn-xs" onclick="proposeRollbackApproval(${Number(a.id)},this)">生成回退审批单</button>` : ''}
       </div></details>` : rollbackNotes.map(n => `<div class="approval-warning">回退提示：${esc(n)}</div>`).join('')}
@@ -3078,7 +3204,6 @@ function approvalMetaHtml(a) {
       ${a.error ? `<div>错误：${esc(a.error)}</div>` : ''}
       ${a.output ? `<div>输出摘要：${esc(String(a.output).slice(0, 500))}${String(a.output).length > 500 ? '…' : ''}</div>` : ''}
       ${a.execution && a.execution.stopped_at ? `<div>执行停在第 ${esc(a.execution.stopped_at)} 行；已执行行 ${esc((a.execution.executed_lines || []).join(',') || '无')}，未执行行 ${esc((a.execution.skipped_lines || []).join(',') || '无')}。</div>` : ''}
-      <div class="muted">完整回显见终端区与审计记录。</div>
     </div>
   </details>`;
 }
@@ -3094,7 +3219,8 @@ function approvalRowHtml(a, origin) {
       data-approval-row="${item.id}" data-approval-origin="${origin}">
     <div class="approval-row-main">
       ${approvalActionInFlight.has(Number(item.id)) ? '<span class="activity-spinner"></span>' : activityStatusDot(dotStatus)}
-      <span class="approval-main"><code>${esc(item.command || '')}</code>${approvalSequenceItems(item).length > 1 ? ` · ${approvalSequenceItems(item).length} 行序列` : ''}${item.device_name ? ` · ${esc(item.device_name)}` : ''}</span>
+      <span class="approval-main"><code>${esc(maskCommandForDisplay(item.command || ''))}</code>${approvalSequenceItems(item).length > 1 ? ` · ${approvalSequenceItems(item).length} 行` : ''}${item.device_name ? ` · ${esc(item.device_name)}` : ''}</span>
+      ${riskTagHtml(item.risk_level)}
       <span data-approval-status>${esc(label)}</span>
       ${approvalActionsHtml(item)}
     </div>
@@ -3121,6 +3247,8 @@ function approvalToolHtml(t) {
     rollback_notes: approval.rollback_notes || parsed.rollback_notes || [],
     verification_commands: approval.verification_commands || parsed.verification_commands || [],
     warnings: approval.warnings || parsed.warnings || [],
+    risk_level: approval.risk_level || t.risk_level || parsed.risk_level || '',
+    skipped_lines: approval.skipped_lines || t.skipped_lines || parsed.skipped_lines || [],
     status,
   };
   if (id) approvalStateCache.set(id, {...approvalStateCache.get(id), ...a});
@@ -3993,12 +4121,10 @@ async function sendChat() {
   if (bubble) bubble.innerHTML = '<span class="activity-spinner"></span> 思考与执行中…';
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
   const dev = wbDevice();
-  const wireMessage = dev
-    ? `（工作台当前设备：${dev.name}，device_id=${dev.id}，连接方式=${dev.connection_type || 'ssh'}）\n${composed.wire}`
-    : composed.wire;
   try {
     const r = await postJson('/api/chat',
-      {message: wireMessage, history: chatHistory, images: composed.images});
+      {message: composed.wire, history: chatHistory, images: composed.images,
+       device_id: dev ? dev.id : null});
     thinking.remove();
     const calls = r.tool_calls || r.tool_trace || [];
     appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls, r.llm_available);
@@ -4008,7 +4134,7 @@ async function sendChat() {
     chatHistory.push({role: 'user', content: composed.display},
                      {role: 'assistant', content: r.reply || ''});
     /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
-    calls.filter(t => t.args && (t.args.command || (t.args.command_sequence || []).length)).forEach(t => {
+    calls.filter(t => (t.args && (t.args.command || (t.args.command_sequence || []).length)) || t.approval_id || t.status === 'blocked').forEach(t => {
       const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
       const parsed = parseToolParsed(t);
       let summary = parsed.raw_excerpt || parsed.message
@@ -4016,7 +4142,9 @@ async function sendChat() {
       const cls = parsed.error_classification || {};
       if (cls.suggested_action) summary = '[提示] ' + cls.suggested_action + '\n' + summary;
       const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
-      const commandText = (t.args.command_sequence || []).join(' → ') || t.args.command || '';
+      const commandText = ((t.args || {}).command_sequence || []).join(' → ')
+        || (t.args || {}).command || t.command
+        || (t.approval && t.approval.command) || '';
       wbTranscriptAppend(targetId,
         `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${commandText}\n${String(summary).slice(0, 1600)}\n`);
     });
@@ -4201,9 +4329,6 @@ function renderWbTermMode() {
     $('wb-term-status').innerHTML = dev ? statusDot(online) : '<span class="dot dot-unknown"></span>—';
     renderWbTranscript();
   }
-  $('wb-term-hint').textContent = isConsole
-    ? 'Console 终端直连仅管理员可用（点击终端区键盘输入）；下方手动命令经服务端分级（只读直达 / 变更审批 / 危险拦截），执行时不能与终端同时占用串口。开局向导、密码恢复、开机日志在「设备 → Console 直连」页。'
-    : '手动命令经服务端分级：display/show 管道过滤等只读直接执行；变更按完整序列生成审批单、批准后逐行执行；裸 ip address 请填目标接口或写完整序列，缺上下文会事前拦截不建单；reload/format 等危险命令直接拦截。';
   updateConsoleTermButtons();
 }
 function wbTranscriptAppend(deviceId, text) {
@@ -4237,7 +4362,6 @@ async function execWorkbenchCommand() {
   const dev = wbDevice();
   const input = $('wb-cmd-input');
   const command = input.value.trim();
-  const commandSequence = command.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const targetInterface = ($('wb-target-interface') || {}).value || '';
   if (!dev) { toast('请先选择设备'); return; }
   if (!command) return;
@@ -4254,24 +4378,24 @@ async function execWorkbenchCommand() {
   $('btn-wb-exec').textContent = '执行中…';
   try {
     const r = await postJson('/api/workbench/exec', {
-      device_id: dev.id, command: commandSequence[0] || '',
-      command_sequence: commandSequence,
+      device_id: dev.id, command,
       target_interface: targetInterface.trim(),
       source: 'manual', context: ''});
     if (r.kind === 'executed') {
       log((r.output || '（无输出）') + '\n');
     } else if (r.kind === 'pending') {
       if (r.approval) approvalStateCache.set(Number(r.approval.id), r.approval);
-      log(`[待审批] 完整序列已生成审批单 #${r.approval_id}：${approvalSequenceText(r.approval || r)}\n管理员批准后才按序执行。\n`);
-      toast(`已提交审批单 #${r.approval_id}，可在审批队列批准`);
+      log(`[待审批·${r.risk_label || ''}] 审批单 #${r.approval_id}：${approvalSequenceText(r.approval || r)}\n批准后按序执行。\n`);
+      toast(`已提交审批单 #${r.approval_id}（${r.risk_label || ''}）`);
       loadApprovals(true); loadWorkbenchStatus(true);
     } else if (r.kind === 'needs_input') {
       log(`[未建单] ${r.reason || '缺少目标上下文'}\n建议序列：${(r.suggested_sequence || []).join(' → ')}\n`);
       toast('缺少目标上下文，未建审批单：请填目标接口或改写完整序列');
       input.value = command;
     } else if (r.kind === 'blocked') {
-      log(`[已拦截] ${r.reason || '危险命令已被安全策略拦截'}\n`);
-      toast('危险命令已被拦截：' + (r.reason || ''));
+      log(`[已拦截] ${r.reason || '灾难级命令硬拦截'}\n`);
+      toast('已拦截：' + (r.reason || ''));
+      input.value = command;
     } else {
       log(`[执行失败] ${r.reason || '未知错误'}\n`);
       toast('执行失败：' + (r.reason || ''));
@@ -4353,10 +4477,6 @@ async function loadApprovals(btn) {
     $('wb-pending-count').textContent = globalPending;
     setApprovalBadges(globalPending);
     renderBulkApprovalButton();
-    $('wb-approval-hint').textContent = isAdmin()
-      ? (showAll ? '全部设备的待审批命令；批准后立即执行。'
-                 : '当前设备的待审批命令；批准后立即执行。')
-      : '只读角色可查看，批准/拒绝仅管理员可用。';
     $('wb-approval-list').innerHTML = wbPendingCache.length
       ? wbPendingCache.map(a => approvalRowHtml(a, 'queue')).join('')
       : `<p class="muted">${showAll ? '暂无待审批命令' : '当前设备暂无待审批命令'}</p>`;
@@ -4412,7 +4532,7 @@ function appendApprovalTerminal(id, result, approval) {
   if (dev && dev.connection_type === 'console') appendConsoleTerm('\n' + text);
   else wbTranscriptAppend(deviceId, text);
 }
-async function performApproveApproval(id) {
+async function performApproveApproval(id, confirmHighRisk) {
   id = Number(id);
   const a = approvalStateCache.get(id)
     || wbPendingCache.find(x => Number(x.id) === id) || {id};
@@ -4428,7 +4548,8 @@ async function performApproveApproval(id) {
   updateApprovalMirrors(id, 'pending', '批准执行中…', a);
   let finalNote = '';
   try {
-    const r = await postJson(`/api/approvals/${id}/approve`, {});
+    const r = await postJson(`/api/approvals/${id}/approve`,
+      {confirm_high_risk: !!confirmHighRisk});
     const approval = r.approval || a;
     appendApprovalTerminal(id, r, approval);
     const ok = r.kind === 'executed';
@@ -4480,8 +4601,19 @@ async function approveApproval(id, btn) {
     toast('该设备串口正被终端会话占用：请先断开终端，再批准执行');
     return;
   }
-  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}\n完整序列：\n${a ? approvalSequenceItems(a).map(x => `${x.index}. [${x.view_label || ''}] ${x.command}`).join('\n') : ''}\n批准后立即按序执行，任一行失败即停。`)) return;
-  const outcome = await performApproveApproval(id);
+  const seqText = a ? approvalSequenceItems(a).slice(0, 30)
+    .map(x => `${x.index}. [${x.view_label || ''}] ${maskCommandForDisplay(x.command)}`).join('\n') : '';
+  const moreText = a && approvalSequenceItems(a).length > 30
+    ? `\n…共 ${approvalSequenceItems(a).length} 行` : '';
+  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}${a && a.risk_label ? ' · ' + a.risk_label : ''}\n完整序列：\n${seqText}${moreText}\n批准后立即按序执行，任一行失败即停。`)) return;
+  let confirmHighRisk = false;
+  if (a && a.risk_level === 'high') {
+    const highLines = approvalSequenceItems(a)
+      .filter(x => x.risk_level === 'high').map(x => x.command).join('\n');
+    if (!confirm(`高风险二次确认：\n${highLines}\n\n可能导致业务中断、文件删除或远程管理失效。确认已知风险并批准执行？`)) return;
+    confirmHighRisk = true;
+  }
+  const outcome = await performApproveApproval(id, confirmHighRisk);
   if (!outcome.ok) toast(`审批单 #${id} 未执行：${outcome.reason || '未知错误'}`);
   await loadApprovals(true);
   loadWorkbenchStatus(true);
@@ -4518,7 +4650,7 @@ function openBulkApproval() {
       <input type="checkbox" class="approval-batch-check" value="${a.id}" checked
         onchange="updateBulkSelection()">
       <span style="flex:1;min-width:0">
-        <code>${esc(a.command)}</code> <span class="muted">${approvalSequenceItems(a).length} 行</span><br>
+        <code>${esc(maskCommandForDisplay(a.command))}</code> <span class="muted">${approvalSequenceItems(a).length} 行</span> ${riskTagHtml(a.risk_level)}<br>
         <span class="muted">${esc(approvalSequenceText(a))}</span><br>
         <span class="muted">#${a.id} · ${esc(a.device_name || ('设备 #' + a.device_id))} · ${a.source === 'agent' ? 'Agent 提案' : '手动命令'}${a.context ? ` · ${esc(a.context)}` : ''}${approvalConsoleOccupied(a) ? ' · 终端占用，执行时会失败并记录' : ''}</span>
       </span>
@@ -4531,15 +4663,20 @@ async function confirmBulkApproval(btn) {
   const ids = [...document.querySelectorAll('.approval-batch-check:checked')]
     .map(el => Number(el.value));
   if (!ids.length) { toast('请至少勾选一条待审批命令'); return; }
+  const highSelected = bulkApprovalSnapshot.filter(
+    a => ids.includes(Number(a.id)) && a.risk_level === 'high');
+  let confirmHighRisk = false;
+  if (highSelected.length) {
+    if (!confirm(`所选含 ${highSelected.length} 条高风险审批（重启/删文件等），确认已知风险并批量批准？`)) return;
+    confirmHighRisk = true;
+  }
   closeModal('approval-batch-modal');
   bulkApprovalInProgress = true;
   renderBulkApprovalButton();
-  const hint = $('wb-approval-hint');
   const results = [];
   try {
     for (let i = 0; i < ids.length; i += 1) {
-      if (hint) hint.textContent = `批量批准执行中：${i + 1}/${ids.length}（审批单 #${ids[i]}）`;
-      results.push(await performApproveApproval(ids[i]));
+      results.push(await performApproveApproval(ids[i], confirmHighRisk));
     }
   } finally {
     bulkApprovalInProgress = false;
@@ -4858,6 +4995,77 @@ function auditQuery() {
   if (t) qs.set('date_to', t);
   return qs;
 }
+/* ===== 平台日志 ===== */
+let logPage = 1;
+let logPages = 1;
+function logQuery() {
+  const qs = new URLSearchParams();
+  const category = $('log-category').value, level = $('log-level').value;
+  const deviceId = $('log-device').value, keyword = $('log-keyword').value.trim();
+  const from = $('log-from').value, to = $('log-to').value;
+  if (category) qs.set('category', category);
+  if (level) qs.set('level', level);
+  if (deviceId) qs.set('device_id', deviceId);
+  if (keyword) qs.set('keyword', keyword);
+  if (from) qs.set('date_from', from);
+  if (to) qs.set('date_to', to);
+  return qs;
+}
+function fillLogDevices() {
+  const sel = $('log-device'); if (!sel) return;
+  const current = sel.value;
+  sel.innerHTML = '<option value="">全部设备</option>' + deviceCache.map(d =>
+    `<option value="${d.id}">${esc(d.name)}</option>`).join('');
+  sel.value = current;
+}
+async function loadLogs(page) {
+  fillLogDevices();
+  logPage = Math.min(Math.max(1, page || 1), logPages || 1);
+  const qs = logQuery();
+  qs.set('page', logPage); qs.set('page_size', '50');
+  try {
+    const r = await api('/api/logs?' + qs);
+    logPage = r.page; logPages = r.pages;
+    const levelTag = {info: 'tag-info', warn: 'tag-pending', error: 'tag-crit'};
+    const levelLabel = {info: '信息', warn: '警告', error: '错误'};
+    $('log-rows').innerHTML = (r.items || []).map(item => `
+      <tr>
+        <td style="white-space:nowrap">${esc(item.ts)}</td>
+        <td><span class="tag ${levelTag[item.level] || 'tag-gray'}">${esc(levelLabel[item.level] || item.level)}</span></td>
+        <td>${esc(item.category_label || item.category)}</td>
+        <td>${esc(item.username || '—')}</td>
+        <td>${esc(item.device_name || '—')}</td>
+        <td>${esc(item.summary)}${item.ref_id ? ` <span class="muted">（${esc(item.ref_type)} #${esc(item.ref_id)}）</span>` : ''}</td>
+        <td>${item.duration_ms != null ? esc(item.duration_ms) + ' ms' : '—'}</td>
+        <td><button class="btn-ghost btn-sm" onclick="toggleLogDetail(${item.id})">详情</button></td>
+      </tr>
+      <tr id="log-detail-${item.id}" style="display:none"><td colspan="8" class="log-detail">
+        <pre>${esc(typeof item.detail === 'string' ? item.detail : JSON.stringify(item.detail, null, 2))}</pre>
+      </td></tr>`).join('')
+      || '<tr><td colspan="8" class="muted">暂无符合条件的日志</td></tr>';
+    $('log-page-info').textContent = `第 ${r.page} / ${r.pages} 页 · 共 ${r.total} 条`;
+    $('log-prev').disabled = r.page <= 1;
+    $('log-next').disabled = r.page >= r.pages;
+  } catch (e) { toast(e.message); }
+}
+function toggleLogDetail(id) {
+  const el = $('log-detail-' + id);
+  if (el) el.style.display = el.style.display === 'none' ? '' : 'none';
+}
+function exportLogs(format) {
+  const qs = logQuery();
+  qs.set('format', format);
+  downloadFile('/api/logs/export?' + qs, 'platform-logs.' + format);
+}
+async function cleanupLogs(btn) {
+  if (!confirm('按保留策略（天数/条数上限）清理最旧日志？')) return;
+  await busy(btn, async () => {
+    const r = await postJson('/api/logs/cleanup', {});
+    toast(`清理完成：过期删除 ${r.deleted_expired} 条，超上限删除 ${r.deleted_excess} 条`);
+    loadLogs(1);
+  }, '清理中…');
+}
+function openWbHelp() { $('wb-help-modal').style.display = 'block'; }
 async function loadAudit() {
   try {
     const qs = auditQuery();
@@ -5186,6 +5394,8 @@ async function loadSettings() {
     $('set-opt-crit').value = sys.opt_rx_crit ?? '';
     $('set-kb-embedding').value = sys.kb_embedding_model || '';
     $('set-approval-expire').value = sys.approval_expire_minutes ?? 30;
+    $('set-log-retention-days').value = sys.log_retention_days ?? 90;
+    $('set-log-max-rows').value = sys.log_max_rows ?? 50000;
     if (!isAdmin()) {
       document.querySelectorAll('#view-settings input, #view-settings select, #view-settings textarea')
         .forEach(el => { el.disabled = true; });
@@ -5226,6 +5436,8 @@ async function saveSettings(btn) {
     opt_rx_crit: parseFloat($('set-opt-crit').value),
     kb_embedding_model: $('set-kb-embedding').value.trim(),
     approval_expire_minutes: parseInt($('set-approval-expire').value) || 30,
+    log_retention_days: parseInt($('set-log-retention-days').value) || 90,
+    log_max_rows: parseInt($('set-log-max-rows').value) || 50000,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
   const body = {
@@ -5253,6 +5465,8 @@ async function saveSettings(btn) {
     opt_rx_crit: system.opt_rx_crit,
     kb_embedding_model: system.kb_embedding_model,
     approval_expire_minutes: system.approval_expire_minutes,
+    log_retention_days: system.log_retention_days,
+    log_max_rows: system.log_max_rows,
   };
   const llmKey = $('set-llm_api_key').value;
   if (llmKey) body.llm_api_key = llmKey;

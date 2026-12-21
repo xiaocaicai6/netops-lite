@@ -5,17 +5,24 @@ v1.5 起审批单位是完整命令序列，而不是单条裸命令：
 - 变更序列逐行标明视图与自动补全，管理员批准后在同一会话按序执行；
 - 裸 ``ip address`` 等缺目标上下文的命令在建单前拦截，不等批准后报错；
 - 任一行失败立即停止，逐行结果、已执行行与回退序列一并落库；
-- 危险命令直接拦截、不建单。老审批单无 sequence_json 时兼容读取，
+- v1.7 风险分级：仅灾难级（格式化/恢复出厂/删启动配置）硬拦截且
+  可见；重启等高风险走审批+批准二次确认；其余变更带风险标签走审批。
+  整段配置粘贴自动解析（注释/提示符/行号/回显头剥离，存疑行标出
+  不整段拒绝）。老审批单无 sequence_json 时兼容读取，
   批准前会重新做视图校验，缺上下文的老单不会被盲目执行。
 """
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
-from . import db
+from . import db, platform_log
 from .command_policy import (
+    RISK_LABELS,
     classify_command as _policy_classify,
     classify_command_detail as _policy_detail,
+    max_risk,
     normalize_sequence,
+    parse_config_text,
     sequence_commands,
 )
 from .crypto import decrypt_text
@@ -25,7 +32,7 @@ from .devices.transport import make_transport
 CLASSIFICATIONS = ("readonly", "change", "dangerous")
 STATUSES = ("pending", "approved", "rejected", "executed", "failed", "expired")
 SOURCES = ("agent", "manual")
-MAX_COMMAND_LEN = 500
+MAX_COMMAND_LEN = 2000
 OUTPUT_LIMIT = 16000
 
 
@@ -184,6 +191,11 @@ def expire_stale() -> int:
             db.audit(row["username"], "审批过期",
                      f"审批单 #{row['id']}（{row['device_name']}：{row['command']}）"
                      "超时未审批，已自动过期")
+            platform_log.record(
+                "approval", f"审批单 #{row['id']} 已过期：{row['command']}",
+                level="warn", username=row["username"],
+                device_name=row["device_name"],
+                ref_type="approval", ref_id=row["id"])
     return len(rows)
 
 
@@ -200,6 +212,10 @@ def _sequence_payload(normalized: dict) -> dict:
         "verification_commands": normalized.get("verification_commands") or [],
         "rollback_sequence": normalized.get("rollback_sequence") or [],
         "rollback_notes": normalized.get("rollback_notes") or [],
+        "risk_level": normalized.get("risk_level") or "medium",
+        "risk_label": normalized.get("risk_label") or "",
+        "config_mode": bool(normalized.get("config_mode")),
+        "skipped_lines": normalized.get("skipped_lines") or [],
     }
 
 
@@ -250,6 +266,7 @@ def _public(row: dict) -> dict:
                 "status", "output", "error", "error_classification",
                 "actual_view_before", "actual_view_after") if key in executed})
     sequence = {**sequence, "items": items}
+    risk_level = sequence.get("risk_level") or max_risk(items)
     return {
         "id": row["id"],
         "device_id": row["device_id"],
@@ -265,6 +282,10 @@ def _public(row: dict) -> dict:
         "target_interface": sequence.get("target_interface") or "",
         "target_context": sequence.get("target_context") or "",
         "classification": row["classification"],
+        "risk_level": risk_level,
+        "risk_label": RISK_LABELS.get(risk_level, ""),
+        "requires_high_risk_confirm": risk_level == "high",
+        "skipped_lines": sequence.get("skipped_lines") or [],
         "source": row["source"],
         "username": row.get("username") or "",
         "context": row.get("context") or "",
@@ -329,24 +350,41 @@ def submit_command(device_id, command="", source="manual", context="",
                    target_context="", verification_commands=None) -> dict:
     """统一命令/序列入口（手动工作台与 Agent 提案共用）。
 
-    kind: executed（只读）/ pending（变更待批）/ blocked（危险拦截）/
-    needs_input（缺目标接口或上下文，事前拦截未建单）/ failed（只读失败）。
+    kind: executed（只读）/ pending（变更待批，含高风险）/ blocked
+    （仅灾难级硬拦截，原因可见）/ needs_input（缺目标上下文）/
+    failed（只读失败）。整段配置粘贴自动解析为序列走审批。
     """
     if source not in SOURCES:
         raise ApprovalError(400, f"不支持的命令来源：{source}（可选 agent/manual）")
+    started = time.monotonic()
     if command_sequence:
         commands = command_sequence
-    elif command and ("\n" in str(command) or "\r" in str(command)):
-        commands = str(command).splitlines()
     elif command and str(command).strip():
-        commands = [str(command).strip()]
+        commands = [str(command).strip()] if "\n" not in str(command) \
+            and "\r" not in str(command) else str(command).splitlines()
     else:
         raise ApprovalError(400, "命令为空")
     device = _device_or_404(device_id)
+    # 整段配置识别：多行文本先按配置解析（剥注释/提示符/行号/回显头，
+    # 存疑行单独标出），解析为配置则走 config_mode 不整段拒绝。
+    config_mode = False
+    skipped_lines = []
+    joined = "\n".join(
+        str(c.get("command") if isinstance(c, dict) else c) for c in commands)
+    if len(commands) >= 2 or "\n" in str(command or ""):
+        parsed = parse_config_text(joined, device.get("vendor"))
+        if parsed["is_config"] and parsed["commands"]:
+            commands = parsed["commands"]
+            config_mode = True
+            skipped_lines = parsed["skipped"]
+            if not context:
+                context = (f"整段配置下发（解析 {len(commands)} 行"
+                           f"，跳过 {len(skipped_lines)} 行注释/说明）")
     normalized = normalize_sequence(
         commands, vendor=device.get("vendor"),
         target_interface=target_interface, target_context=target_context,
-        verification_commands=verification_commands)
+        verification_commands=verification_commands,
+        config_mode=config_mode, skipped_lines=skipped_lines)
     submitted = sequence_commands(
         [{"command": c.get("command") if isinstance(c, dict) else c}
          for c in (commands if isinstance(commands, list) else [commands])])
@@ -365,6 +403,12 @@ def submit_command(device_id, command="", source="manual", context="",
         "target_interface": target_interface or "",
         "target_context": target_context or "",
         "source": source,
+        "risk_level": normalized.get("risk_level") or "medium",
+        "risk_label": normalized.get("risk_label") or "",
+        "can_approve": bool(normalized.get("can_approve")),
+        "blocked_command": normalized.get("blocked_command") or "",
+        "skipped_lines": skipped_lines,
+        "config_mode": config_mode,
     }
     if not normalized.get("ok"):
         kind = normalized.get("kind") or "blocked"
@@ -372,6 +416,16 @@ def submit_command(device_id, command="", source="manual", context="",
         db.audit(username, action,
                  f"设备 {device['name']} 命令序列 {' → '.join(submitted)[:500]!r} "
                  f"未建单：{normalized.get('reason')}（来源 {source}）")
+        platform_log.record(
+            "approval" if kind == "needs_input" else "error",
+            f"{'提案待补全' if kind == 'needs_input' else '命令拦截'}"
+            f"（{device['name']}）：{normalized.get('reason')}",
+            level="warn", username=username, device_id=device["id"],
+            device_name=device["name"],
+            detail={"kind": kind, "commands": submitted[:50],
+                    "reason": normalized.get("reason"),
+                    "can_approve": base["can_approve"], "source": source},
+            duration_ms=int((time.monotonic() - started) * 1000))
         return {**base, "kind": kind, "approval_id": None, "output": "",
                 "reason": normalized.get("reason") or "命令序列未通过校验"}
 
@@ -399,6 +453,18 @@ def submit_command(device_id, command="", source="manual", context="",
                  f"审批单 #{approval_id}：{device['name']} 变更序列 {sequence_text[:800]}"
                  f"（来源 {source}）"
                  + (f"；理由：{context[:200]}" if context else ""))
+        platform_log.record(
+            "approval",
+            f"审批提案 #{approval_id}（{device['name']}，"
+            f"{base['risk_label']}，{len(normalized['items'])} 行）：{summary}",
+            username=username, device_id=device["id"],
+            device_name=device["name"],
+            detail={"commands": sequence_commands(normalized["items"]),
+                    "risk_level": base["risk_level"], "source": source,
+                    "context": (context or "")[:500],
+                    "skipped_lines": skipped_lines},
+            ref_type="approval", ref_id=approval_id,
+            duration_ms=int((time.monotonic() - started) * 1000))
         approval = get_approval(approval_id)
         return {**base, "kind": "pending", "approval_id": approval_id,
                 "approval": approval,
@@ -426,6 +492,12 @@ def submit_command(device_id, command="", source="manual", context="",
                 "reason": reason}
     db.audit(username, "命令执行",
              f"设备 {device['name']} 执行只读命令：{summary}（来源 {source}）")
+    platform_log.record(
+        "command", f"只读执行（{device['name']}）：{summary}",
+        username=username, device_id=device["id"], device_name=device["name"],
+        detail={"command": summary, "source": source,
+                "output_chars": len(output)},
+        duration_ms=int((time.monotonic() - started) * 1000))
     return {**base, "kind": "executed", "approval_id": None,
             "output": output[:OUTPUT_LIMIT], "execution": execution,
             "reason": ""}
@@ -433,8 +505,14 @@ def submit_command(device_id, command="", source="manual", context="",
 
 # ------------------------------------------------------------------ 审批动作
 
-def approve(approval_id, username="", fernet_key=None) -> dict:
-    """批准并同步按序列执行。失败停在具体行，不自动回退已执行行。"""
+def approve(approval_id, username="", fernet_key=None,
+            confirm_high_risk=False) -> dict:
+    """批准并同步按序列执行。失败停在具体行，不自动回退已执行行。
+
+    高风险单（重启/删文件等）必须 confirm_high_risk=True 二次确认，
+    否则抛 428 要求前端弹窗确认后重发，审计与日志留痕。
+    """
+    started = time.monotonic()
     expire_stale()
     current = get_approval(approval_id)
     if current["status"] != "pending":
@@ -445,6 +523,19 @@ def approve(approval_id, username="", fernet_key=None) -> dict:
                           (current["device_id"],))
     if not device:
         raise ApprovalError(404, "设备已从台账删除，无法执行该审批单")
+    if current.get("risk_level") == "high" and not confirm_high_risk:
+        high_lines = [item.get("command") for item in current["command_sequence"]
+                      if item.get("risk_level") == "high"]
+        platform_log.record(
+            "approval",
+            f"高风险审批 #{current['id']} 等待二次确认：{'；'.join(high_lines)}",
+            level="warn", username=username, device_id=current["device_id"],
+            device_name=current["device_name"],
+            ref_type="approval", ref_id=current["id"])
+        raise ApprovalError(
+            428, "高风险命令需二次确认后才能批准执行："
+                 + "；".join(high_lines)
+                 + "。请确认已知风险（业务中断/文件删除等）后再次批准。")
     # 批准前复核完整序列；老单缺接口上下文时保持 pending 并明确提示补全，
     # 绝不重演“批准后裸 ip address 落入用户视图报错”。
     normalized = normalize_sequence(
@@ -477,7 +568,21 @@ def approve(approval_id, username="", fernet_key=None) -> dict:
     db.audit(username, "命令批准",
              f"审批单 #{current['id']}：{current['device_name']} 序列 "
              f"{sequence_text[:800]}（提案人 {current['username']}，"
-             f"来源 {current['source']}）")
+             f"来源 {current['source']}"
+             + ("，高风险已二次确认" if current.get("risk_level") == "high"
+                else "") + "）")
+    platform_log.record(
+        "approval",
+        f"审批批准 #{current['id']}（{current['device_name']}，"
+        f"{current.get('risk_label') or ''}）：{current['command']}",
+        username=username, device_id=current["device_id"],
+        device_name=current["device_name"],
+        detail={"commands": sequence_commands(normalized["items"]),
+                "risk_level": current.get("risk_level"),
+                "high_risk_confirmed": bool(
+                    current.get("risk_level") == "high" and confirm_high_risk),
+                "proposer": current["username"], "source": current["source"]},
+        ref_type="approval", ref_id=current["id"])
     execution, output, error = {}, "", ""
     try:
         execution = _execute_sequence_on_device(device, normalized, fernet_key)
@@ -515,6 +620,20 @@ def approve(approval_id, username="", fernet_key=None) -> dict:
         db.audit(username, "命令执行",
                  f"审批单 #{current['id']}：{current['device_name']} "
                  f"执行变更序列 {sequence_text[:800]}（批准人 {username}）")
+    platform_log.record(
+        "error" if error else "command",
+        f"审批执行{'失败' if error else '完成'} #{current['id']}"
+        f"（{current['device_name']}）：{current['command']}"
+        + (f"；{error[:300]}" if error else ""),
+        level="error" if error else "info", username=username,
+        device_id=current["device_id"], device_name=current["device_name"],
+        detail={"commands": sequence_commands(normalized["items"]),
+                "executed_lines": execution.get("executed_lines"),
+                "skipped_lines": execution.get("skipped_lines"),
+                "stopped_at": execution.get("stopped_at"),
+                "error": error[:1000]},
+        ref_type="approval", ref_id=current["id"],
+        duration_ms=int((time.monotonic() - started) * 1000))
     approval = get_approval(current["id"])
     verification_warning = any(
         check.get("status") == "warning"
@@ -523,6 +642,8 @@ def approve(approval_id, username="", fernet_key=None) -> dict:
                        else "已批准并按序列执行")
     return {"kind": "executed" if status == "executed" else "failed",
             "classification": approval["classification"],
+            "risk_level": approval.get("risk_level"),
+            "risk_label": approval.get("risk_label"),
             "approval_id": approval["id"], "approval": approval,
             "command_sequence": approval["command_sequence"],
             "execution": approval["execution"],
@@ -550,6 +671,13 @@ def reject(approval_id, username="", reason="") -> dict:
              f"审批单 #{current['id']}：{current['device_name']} "
              f"{current['command']}（提案人 {current['username']}）"
              + (f"；理由：{reason[:200]}" if reason else ""))
+    platform_log.record(
+        "approval",
+        f"审批拒绝 #{current['id']}（{current['device_name']}）："
+        f"{current['command']}" + (f"；{reason[:200]}" if reason else ""),
+        level="warn", username=username, device_id=current["device_id"],
+        device_name=current["device_name"],
+        ref_type="approval", ref_id=current["id"])
     approval = get_approval(current["id"])
     return {"kind": "rejected", "classification": approval["classification"],
             "approval_id": approval["id"], "approval": approval,

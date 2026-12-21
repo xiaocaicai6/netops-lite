@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from . import (__version__, agent, approvals, console_service, crypto, db,
-               inspection, llm)
+               inspection, llm, platform_log)
 from .devices import mock_data as mock_data_module
 from .devices.mock_data import MOCK_DEVICES
 from .devices.templates import ITEM_LABELS, VENDORS, vendor_commands
@@ -53,6 +53,11 @@ def _session_ttl() -> int:
 @app.on_event("startup")
 def _startup():
     db.init_db()
+    platform_log.record("system", f"平台启动（v{__version__}）")
+    try:
+        platform_log.cleanup()
+    except Exception:  # noqa: BLE001 - 清理失败不阻断启动
+        pass
     # 内置种子：默认巡检模板 + 合规基线规则（模块延迟导入，失败不阻断启动）
     try:
         inspection.seed_default_template()
@@ -73,6 +78,15 @@ def _startup():
     except Exception:  # noqa: BLE001
         pass
     threading.Thread(target=_health_loop, daemon=True, name="health-probe").start()
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception(request: Request, exc: Exception):
+    """未处理异常落平台日志（含堆栈，脱敏），前端只见通用提示。"""
+    from fastapi.responses import JSONResponse as _JSONResponse
+    platform_log.record_exception("", f"{request.method} {request.url.path}", exc)
+    return _JSONResponse(status_code=500,
+                         content={"detail": "平台内部错误，已记录日志，请到「日志」页查看详情"})
 
 
 def _health_loop():
@@ -1373,13 +1387,14 @@ class ChatBody(BaseModel):
     message: str
     history: list[dict] = []
     images: list[ChatImageBody] = []   # 截图粘贴，最多 4 张 png/jpg/webp
+    device_id: int | None = None       # 工作台当前设备（整段配置默认下发目标）
 
 
 @app.post("/api/chat")
 def chat(body: ChatBody, request: Request):
     sess = current_session(request)
     ctx = {"username": sess["username"], "fernet_key": sess.get("fernet_key"),
-           "role": sess.get("role")}
+           "role": sess.get("role"), "device_id": body.device_id}
     try:
         return agent.run_agent(ctx, body.history, body.message,
                                images=[i.model_dump() for i in body.images])
@@ -1453,12 +1468,18 @@ def get_approval(approval_id: int, request: Request):
     return _approval_call(approvals.get_approval, approval_id)
 
 
+class ApprovalApproveBody(BaseModel):
+    confirm_high_risk: bool = False   # 高风险单二次确认（已知风险）
+
+
 @app.post("/api/approvals/{approval_id}/approve")
-def approve_approval(approval_id: int, request: Request):
+def approve_approval(approval_id: int, request: Request,
+                     body: ApprovalApproveBody | None = None):
     sess = require_admin(request)
     return _approval_call(approvals.approve, approval_id,
                           username=sess["username"],
-                          fernet_key=sess.get("fernet_key"))
+                          fernet_key=sess.get("fernet_key"),
+                          confirm_high_risk=bool(body and body.confirm_high_risk))
 
 
 @app.post("/api/approvals/{approval_id}/reject")
@@ -1660,6 +1681,8 @@ class SettingsBody(BaseModel):
     kb_embedding_model: str | None = None
     console_idle_timeout_min: int | None = None
     approval_expire_minutes: int | None = None
+    log_retention_days: int | None = None
+    log_max_rows: int | None = None
 
 
 def _console_idle_setting(settings: dict) -> int:
@@ -1706,6 +1729,8 @@ def get_settings(request: Request):
             "console_idle_timeout_min": _console_idle_setting(s),
             "approval_expire_minutes": int(
                 float(s.get("approval_expire_minutes") or 30)),
+            "log_retention_days": int(float(s.get("log_retention_days") or 90)),
+            "log_max_rows": int(float(s.get("log_max_rows") or 50000)),
         },
     }
 
@@ -1740,6 +1765,82 @@ def update_settings(body: SettingsBody, request: Request):
                  ", ".join(list(data.keys()) + (["alert_smtp_password"]
                                                  if smtp_password else [])))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ 平台日志
+# 结构化事件：命令执行/审批/报错/登录/模型调用/配置变更/系统。
+# 管理员看全量；只读角色仅见与己相关（本人操作）。导出字段稳定供调优。
+
+@app.get("/api/logs")
+def list_platform_logs(request: Request, category: str | None = None,
+                       level: str | None = None, device_id: int | None = None,
+                       keyword: str | None = None, date_from: str | None = None,
+                       date_to: str | None = None, page: int = 1,
+                       page_size: int = 50):
+    sess = current_session(request)
+    try:
+        return platform_log.query_logs(
+            category=category, level=level, device_id=device_id,
+            keyword=keyword, date_from=date_from, date_to=date_to,
+            page=page, page_size=page_size,
+            username=sess["username"], role=sess.get("role") or "readonly")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/logs/export")
+def export_platform_logs(request: Request, format: str = "json",
+                         category: str | None = None, level: str | None = None,
+                         device_id: int | None = None,
+                         keyword: str | None = None,
+                         date_from: str | None = None,
+                         date_to: str | None = None):
+    sess = current_session(request)
+    if format not in ("json", "csv"):
+        raise HTTPException(400, "format 只能是 json 或 csv")
+    try:
+        rows = platform_log.export_logs(
+            category=category, level=level, device_id=device_id,
+            keyword=keyword, date_from=date_from, date_to=date_to,
+            username=sess["username"], role=sess.get("role") or "readonly")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    db.audit(sess["username"], "平台日志导出", f"导出 {len(rows)} 条（{format}）")
+    if format == "json":
+        import json as _json
+        return PlainTextResponse(
+            _json.dumps({"exported_at": db.now_iso(), "count": len(rows),
+                         "logs": rows}, ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition":
+                     "attachment; filename=platform-logs.json"})
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "时间", "级别", "类型", "操作者", "设备ID", "设备",
+                     "摘要", "关联类型", "关联ID", "耗时ms", "详情"])
+    for r in rows:
+        detail = r["detail"]
+        writer.writerow([r["id"], r["ts"], r["level"], r["category_label"],
+                         r["username"], r["device_id"] or "", r["device_name"],
+                         r["summary"], r["ref_type"], r["ref_id"] or "",
+                         r["duration_ms"] if r["duration_ms"] is not None else "",
+                         detail if isinstance(detail, str)
+                         else __import__("json").dumps(detail, ensure_ascii=False)])
+    return PlainTextResponse(
+        "\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition":
+                 "attachment; filename=platform-logs.csv"})
+
+
+@app.post("/api/logs/cleanup")
+def cleanup_platform_logs(request: Request):
+    sess = require_admin(request)
+    result = platform_log.cleanup()
+    db.audit(sess["username"], "平台日志清理",
+             f"过期删除 {result['deleted_expired']} 条，"
+             f"超上限删除 {result['deleted_excess']} 条"
+             f"（保留 {result['retention_days']} 天 / {result['max_rows']} 条）")
+    return {"ok": True, **result}
 
 
 # ------------------------------------------------------------------ 审计与总览

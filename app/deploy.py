@@ -1,7 +1,8 @@
 """配置下发：校验 → 建任务 → 逐台下发校验 → 回滚；大模型只生成草案不下发。
 
 约定（见 v1.0 契约「子任务B」）：
-- validate_config 拦截 reload/reboot/format/erase/delete/reset 等危险命令，
+- validate_config 仅硬拦截灾难级命令（format/恢复出厂/删启动配置）；
+  reload/删普通文件等高风险只警告标注，下发二次确认时由管理员决定（v1.7 分级）。
   空行与注释行（#/! 开头）不作为配置行下发。
 - execute_job 逐台：pre-backup（复用 inspection.backup_one，source='deploy'）
   → send_config 下发 → 拉当前配置与回滚点做 diff 并逐行校验下发行是否出现
@@ -18,7 +19,7 @@ from .crypto import decrypt_text
 from .devices.templates import VENDORS, vendor_commands
 from .devices.transport import make_transport
 
-from .command_policy import dangerous_command_label  # noqa: E402,F401 统一危险清单
+from .command_policy import dangerous_command_label, risk_level  # noqa: E402,F401 统一分级
 
 # 下发后不会出现在 running-config 里的导航/进出视图命令，校验时跳过
 _NAV_LINES = {
@@ -44,7 +45,13 @@ def validate_config(config_text) -> dict:
         low = line.lower()
         label = dangerous_command_label(line)
         if label:
-            errors.append(f"第 {lineno} 行含危险命令 {label}，已拦截：{line}")
+            errors.append(f"第 {lineno} 行含灾难级命令 {label}，已拦截：{line}")
+        else:
+            level, risk_reason = risk_level(line)
+            if level == "high":
+                warnings.append(
+                    f"第 {lineno} 行为高风险命令（{risk_reason}），"
+                    f"下发二次确认时请重点核对：{line}")
         if re.search(r"\bshutdown\b", low) and not low.startswith(("undo", "no ")):
             warnings.append(f"第 {lineno} 行含 shutdown，可能中断接口业务：{line}")
         if low.startswith(("undo ", "no ")):
@@ -331,7 +338,7 @@ def draft_config(requirement: str, vendor: str, fernet_key) -> dict:
             f"你是网络设备配置专家，为{vendor_label}设备编写配置命令。"
             "只输出可直接下发的配置命令本身，不要解释文字；"
             "可以用 # 或 ! 开头的注释行标注每段用途。"
-            "严禁出现 reload、reboot、format、erase、delete、reset 等危险命令。"
+            "严禁出现 format、恢复出厂、删除启动配置等灾难级命令；reload 等高风险命令也不要主动生成。"
             "这是配置草案，将由管理员人工确认后再下发。"},
         {"role": "user", "content": f"厂商：{vendor_label}\n需求：{requirement}"},
     ]
@@ -351,7 +358,7 @@ def draft_config(requirement: str, vendor: str, fernet_key) -> dict:
     db.audit("", "生成配置草案", f"{vendor_label}：{requirement[:120]}")
     if not validation["ok"]:
         return {"ok": False, "draft": draft,
-                "message": "草案含危险命令，已拦截不可直接下发："
+                "message": "草案含灾难级命令，已拦截不可直接下发："
                            + "；".join(validation["errors"])}
     message = "草案已生成（仅供确认，未下发到任何设备）"
     if validation["warnings"]:

@@ -47,7 +47,8 @@ class TestCommandPolicyRegression(unittest.TestCase):
             ok, reason = agent.validate_readonly_command(cmd, "huawei")
             self.assertTrue(ok, (cmd, reason))
 
-    def test_dangerous_pipe_and_redirection_still_blocked(self):
+    def test_dangerous_pipe_and_redirection_go_high_risk_approval(self):
+        # v1.7：管道到变更/重定向/拼接不再硬拦截，改高风险审批且可见
         for cmd in (
             "display version | redirect flash:/x.txt",
             "display version | reboot",
@@ -57,10 +58,11 @@ class TestCommandPolicyRegression(unittest.TestCase):
             "display version | include $(reboot)",
         ):
             detail = command_policy.classify_command_detail(cmd, "huawei")
-            self.assertEqual(detail["classification"], "dangerous", cmd)
-            self.assertNotIn("包含被拦截的符号", detail["reason"])
-            self.assertTrue(any(word in detail["reason"] for word in
-                                ("等价", "请改", "只能", "拦截", "请写明")))
+            self.assertEqual(detail["classification"], "change", cmd)
+            self.assertEqual(detail["risk_level"], "high", cmd)
+            self.assertTrue(detail["can_approve"], cmd)
+            ok, _reason = agent.validate_readonly_command(cmd, "huawei")
+            self.assertFalse(ok, cmd)
 
     def test_prompt_hostname_with_hyphen_is_system_view(self):
         cases = {
@@ -425,7 +427,7 @@ vm.runInContext(script,sandbox,{filename:'index.html-script.js'});
       {index:3,command:'ip address 192.168.254.2 255.255.255.0',view_label:'接口视图（Vlanif1）',status:'executed'}],
     rollback_sequence:[{index:1,command:'undo ip address 192.168.254.2 255.255.255.0',view_label:'接口视图（Vlanif1）'}],
     verification_commands:['display current-configuration | include 254']},'chat')`);
-  assert(card.includes('完整命令序列（3 行'));
+  assert(card.includes('命令序列（3 行'));
   assert(card.includes('接口视图（Vlanif1）'));
   assert(card.includes('自动补全'));
   assert(card.includes('生成回退审批单'));

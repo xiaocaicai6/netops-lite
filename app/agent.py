@@ -1,22 +1,27 @@
 """对话助手 Agent：LLM 工具调用循环。
 
 安全红线：
-- 只读工具直接执行；run_readonly_command 走统一命令策略，允许
-  display/show 的 include/exclude/begin/count/section 管道过滤，
-  拦截管道到变更命令、重定向、多命令拼接与命令替换。
-- 变更只能经 propose_command 提交完整命令序列审批（逐行视图校验、
-  自动补全导航、危险拦截、管理员批准后按序执行），Agent 没有直接
-  下发变更的通道，绝不声称已执行。
-- 每次命令执行/提案/拦截写审计日志。
+- 只读工具直接执行；display/show 管道过滤放行，只读永不因内容词被拦。
+- 变更只能经 propose_command 提交完整命令序列审批（逐行视图与风险
+  分级、自动补全导航、管理员批准后按序执行），Agent 没有直接下发
+  变更的通道，绝不声称已执行。仅灾难级命令硬拦截且必须向用户说明；
+  重启等高风险走高风险审批，不许自行拒绝用户的执行意图。
+- 用户给整段配置 = 要下发到当前设备（走审批）；给回显/日志 = 要分析；
+  给问题 = 要排查。不确定时一句话确认意图，不直接拒绝或拦截。
+- 每次命令执行/提案/拦截/模型调用写平台日志。
 """
 import difflib
 import json
 import re
+import time
 from pathlib import Path
 
-from . import db, inspection, llm
+from . import db, inspection, llm, platform_log
 from .command_policy import (
+    classify_command_detail,
+    config_intent,
     correction_sequence,
+    parse_config_text,
     split_pipe_segments,
     validate_readonly_command as _policy_validate_readonly,
 )
@@ -178,12 +183,32 @@ def tool_run_readonly_command(ctx, args) -> str:
     command = str(args.get("command", ""))
     ok, reason = validate_readonly_command(command, device.get("vendor"))
     if not ok:
-        db.audit(ctx["username"], "命令拦截", f"设备 {device['name']} 命令 {command!r} 被拦截：{reason}")
+        detail = classify_command_detail(command, device.get("vendor"))
+        can_approve = bool(detail.get("can_approve"))
+        db.audit(ctx["username"], "命令拦截", f"设备 {device['name']} 命令 {command!r} 未按只读直达：{reason}")
+        platform_log.record(
+            "error" if not can_approve else "approval",
+            f"只读通道未直达（{device['name']}）：{command}；{reason}",
+            level="warn", username=ctx.get("username", ""),
+            device_id=device["id"], device_name=device["name"],
+            detail={"command": command, "reason": reason,
+                    "risk_level": detail.get("risk_level"),
+                    "can_approve": can_approve})
         return json.dumps({
-            "status": "blocked", "classification": "dangerous",
+            "status": "blocked", "classification": detail["classification"],
+            "risk_level": detail.get("risk_level"),
+            "risk_label": detail.get("risk_label"),
+            "can_approve": can_approve,
             "device_id": device["id"], "device_name": device["name"],
-            "command": command, "message": f"命令被安全策略拦截：{reason}",
-            "guidance": "说明拦截原因并改用等价只读写法；不要原样重试。",
+            "command": command,
+            "message": (f"该命令未按只读直达：{reason}"
+                        + ("它可以改为审批提案，管理员批准后执行。"
+                           if can_approve else "该命令为灾难级，平台硬拦截。")),
+            "guidance": ("必须向用户说明拦了什么、为什么；该命令可走审批，"
+                         "应立即改用 propose_command 提交审批提案，不要拒绝用户。"
+                         if can_approve else
+                         "必须向用户说明灾难级硬拦截原因与本地控制台替代路径，"
+                         "不要假装执行或含糊带过。"),
         }, ensure_ascii=False)
     password = decrypt_text(ctx["fernet_key"], device.get("password_enc", ""))
     # Console 设备需 fernet_key 解密 enable 密码；旧签名自动降级
@@ -301,11 +326,17 @@ def tool_propose_command(ctx, args) -> str:
     """
     from . import approvals
 
-    device_id = args.get("device_id")
+    device_id = args.get("device_id") or ctx.get("device_id")
     command = str(args.get("command", "") or "")
     sequence = args.get("command_sequence") or []
     if isinstance(sequence, str):
         sequence = [line for line in sequence.splitlines() if line.strip()]
+    config_text = str(args.get("config_text", "") or "")
+    if config_text.strip():
+        # 整段配置原文交给服务端解析（注释/提示符/行号/存疑行处理），
+        # 模型不需要逐行抄写，避免抄错或整段拒绝。
+        command = config_text
+        sequence = []
     reason = str(args.get("reason", "") or "")
     try:
         result = approvals.submit_command(
@@ -336,7 +367,9 @@ def tool_propose_command(ctx, args) -> str:
                    "若上下文能确定目标就带 target_interface/target_context 重新提案；"
                    "不能确定就只问用户缺失的目标，不要编造接口名。")
     elif kind == "blocked":
-        message = f"命令被安全策略拦截，未提交审批：{result['reason']}"
+        message = (f"命令被拦截，未提交审批：{result['reason']} "
+                   "必须向用户说明拦了什么、为什么、如何改；"
+                   "灾难级命令平台无审批通道，不要假装执行。")
     else:
         message = result["reason"]
     return json.dumps({
@@ -351,6 +384,11 @@ def tool_propose_command(ctx, args) -> str:
         "rollback_notes": result.get("rollback_notes") or [],
         "verification_commands": result.get("verification_commands") or [],
         "warnings": result.get("warnings") or [],
+        "risk_level": result.get("risk_level"),
+        "risk_label": result.get("risk_label"),
+        "can_approve": result.get("can_approve"),
+        "blocked_command": result.get("blocked_command") or "",
+        "skipped_lines": result.get("skipped_lines") or [],
         "suggested_sequence": result.get("suggested_sequence") or [],
         "missing_field": result.get("missing_field") or "",
         "message": message,
@@ -413,13 +451,17 @@ TOOLS_SCHEMA = [
                        "[system-view, interface Vlanif1, ip address 192.168.254.2 255.255.255.0, quit, return]；"
                        "思科/锐捷用 configure terminal/interface/exit/end。"
                        "禁止只提案裸 ip address/shutdown 等缺视图上下文命令；"
-                       "目标不明确时先问用户，不要编造接口。危险命令会被拦截；只读命令改用 run_readonly_command。",
+                       "目标不明确时先问用户，不要编造接口。用户粘贴整段配置时把原文放 config_text，"
+                       "服务端自动解析成序列走审批，不要逐行抄写、不要拒绝。重启等高风险走高风险审批，"
+                       "仅灾难级（格式化/恢复出厂/删启动配置）硬拦截；只读命令改用 run_readonly_command。",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer", "description": "设备 id"},
             "command_sequence": {"type": "array", "items": {"type": "string"},
                 "description": "完整命令序列，逐行包含进入视图、目标上下文、变更、退出视图"},
             "command": {"type": "string",
                 "description": "兼容字段：单条命令或序列摘要；优先使用 command_sequence"},
+            "config_text": {"type": "string",
+                "description": "用户粘贴的整段设备配置原文（含注释/提示符/缩进均可），服务端解析为命令序列走审批"},
             "target_interface": {"type": "string",
                 "description": "接口类命令目标接口，如 Vlanif1、GigabitEthernet0/0/1"},
             "target_context": {"type": "string",
@@ -440,7 +482,9 @@ SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安�
 5. 多步任务先用一句话说明计划，再调用工具；执行中不 narrate 每一步，结束只给汇总、影响与待用户决策项。
 6. 失败叙事先说影响，再说 error_classification 分类与已尝试的自愈，最后说需要用户确认什么；不要堆报错原文。命令不存在换 equivalent_command；语法错误修正参数；权限不足明说；视图不对生成完整修正序列重新提案；功能未开启（如 LLDP）明说无法获取并提案开启。不要原样重复失败命令。
 7. LLDP 未开启时必须明确说「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居。
-8. 知识库片段相关时标注（来源：文档名），无关时忽略。用简体中文，简洁、具体、有数字。"""
+8. 知识库片段相关时标注（来源：文档名），无关时忽略。用简体中文，简洁、具体、有数字。
+9. 意图理解：用户给整段配置=要下发到当前设备，立即用 propose_command 的 config_text 提交审批（解析存疑行会在审批卡标出），不要先长篇分析、不要拒绝、不要说「不能执行」；用户给回显/日志=要分析；用户给问题=要排查。意图不确定时只问一句话确认，不直接拦截。
+10. 拦截可见：工具返回 blocked/needs_input 时，必须在回答中明确说明拦了什么、为什么、怎么改或如何走审批；can_approve=true 时应改走审批提案而不是拒绝用户。绝不静默吞掉、假装执行或含糊带过。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -530,6 +574,18 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
         "parse_status": parse_status, "message": message,
         "raw_excerpt": raw_excerpt[:1200],
         "anomaly_count": len(anomalies), "attention": attention,
+        "command": (parsed.get("command") or args.get("command") or ""
+                    if isinstance(parsed, dict) else args.get("command") or ""),
+        "risk_level": (parsed.get("risk_level") or ""
+                       if isinstance(parsed, dict) else ""),
+        "risk_label": (parsed.get("risk_label") or ""
+                       if isinstance(parsed, dict) else ""),
+        "can_approve": bool(parsed.get("can_approve"))
+                       if isinstance(parsed, dict) else False,
+        "blocked_command": (parsed.get("blocked_command") or ""
+                            if isinstance(parsed, dict) else ""),
+        "skipped_lines": (parsed.get("skipped_lines") or []
+                          if isinstance(parsed, dict) else []),
         "command_sequence": (parsed.get("command_sequence") or []
                              if isinstance(parsed, dict) else []),
         "suggested_sequence": (parsed.get("suggested_sequence") or []
@@ -606,6 +662,13 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
                         if item.get("approval_id")]
         if approval_ids and not any(f"#{item}" in text for item in approval_ids):
             text += f"\n\n下一步：请在审批区核对完整序列后批准或拒绝（审批单 #{'、#'.join(approval_ids)}）。"
+    blocked = [item for item in trace if item.get("status") == "blocked"]
+    for item in blocked:
+        note = item.get("message") or "命令被拦截，未执行。"
+        if note[:24] not in text and "拦截" not in text:
+            text += f"\n\n拦截说明：{note}"
+        if item.get("can_approve") and "审批" not in text:
+            text += "\n该命令可改为审批提案，管理员批准后执行。"
     needs_input = [item for item in trace if item.get("missing_field")]
     if needs_input and "接口" not in text and "上下文" not in text:
         field = needs_input[0].get("missing_field")
@@ -661,6 +724,48 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                         else "当前模型不支持视觉，未发送"))
         except Exception:  # noqa: BLE001 - 审计失败不阻断对话
             pass
+    # 整段配置确定性意图处理：用户粘贴整段配置并表达应用意图（或纯配置
+    # 粘贴）时，不依赖模型理解，直接解析成序列提案走审批；明确要求
+    # 分析时才交给模型。无当前设备则说明缺什么，不静默拦截。
+    parsed_config = parse_config_text(user_message or "")
+    if parsed_config["is_config"] and config_intent(user_message or "") != "analyze":
+        device_id = ctx.get("device_id")
+        if not device_id:
+            devices = db.query("SELECT id, name FROM devices ORDER BY id")
+            if len(devices) == 1:
+                device_id = devices[0]["id"]
+        if device_id:
+            result_json = tool_propose_command(ctx, {
+                "device_id": device_id, "config_text": user_message,
+                "reason": "用户粘贴整段配置，解析为命令序列下发（走审批）"})
+            entry = _trace_entry("propose_command",
+                                 {"device_id": device_id}, result_json)
+            parsed_result = json.loads(result_json)
+            kind = parsed_result.get("kind")
+            skipped = parsed_result.get("skipped_lines") or []
+            skipped_note = (f"跳过 {len(skipped)} 行注释/说明/回显头"
+                            "（审批卡可查看明细）。" if skipped else "")
+            if kind == "pending":
+                seq_len = len(parsed_result.get("command_sequence") or [])
+                reply = (f"结论：已把整段配置解析为 {seq_len} 行命令序列并提交审批"
+                         f"（审批单 #{parsed_result.get('approval_id')}，"
+                         f"{parsed_result.get('risk_label') or ''}），批准前不会执行。"
+                         f"{skipped_note}\n\n下一步：请在审批区逐行核对视图与风险后批准或拒绝；"
+                         "存疑行已在审批卡标出。")
+            elif kind == "blocked":
+                reply = (f"结论：整段配置未提交审批。{parsed_result.get('message')}"
+                         f"{skipped_note}")
+            elif kind == "needs_input":
+                reply = f"结论：整段配置还缺目标上下文，未建审批单。{parsed_result.get('message')}"
+            else:
+                reply = f"结论：{parsed_result.get('message') or '整段配置处理未完成。'}"
+            return _agent_result(image_notice + reply, [entry], True, [],
+                                 images_sent=False, image_notice=image_notice)
+        return _agent_result(
+            image_notice + "结论：已识别为整段设备配置，但当前没有选定目标设备，"
+            "未提交审批。请先在工作台选择当前设备，再重新发送这段配置，"
+            "我会解析成命令序列走审批下发。",
+            [], True, [], images_sent=False, image_notice=image_notice)
     available, reason = llm.check_available(config)
     if not available:
         return _agent_result(
@@ -680,7 +785,15 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 f"（来源：{h['doc_name']}）{h['content'][:800]}" for h in hits)
     except Exception:  # noqa: BLE001 - 知识库不可用不影响对话
         citations = []
-    messages = [{"role": "system", "content": SYSTEM_PROMPT + kb_context}]
+    device_hint = ""
+    if ctx.get("device_id"):
+        current = _device_or_error(ctx["device_id"])
+        if current:
+            device_hint = (f"\n当前设备：{current['name']}（id={current['id']}，"
+                           f"厂商 {current.get('vendor')}）。用户说「当前设备」"
+                           "或粘贴配置未指明设备时，默认指这台。")
+    messages = [{"role": "system",
+                 "content": SYSTEM_PROMPT + device_hint + kb_context}]
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             messages.append({"role": h["role"], "content": str(h["content"])[:2000]})
@@ -700,15 +813,39 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                              image_notice=image_notice)
 
     degraded = False
+
+    def call_llm(tools):
+        started = time.monotonic()
+        try:
+            result = llm.chat_completion(config, messages, tools)
+        except Exception as exc:
+            platform_log.record(
+                "llm",
+                f"模型调用失败（{config.get('provider')}/{config.get('model')}）：{exc}",
+                level="error", username=ctx.get("username", ""),
+                detail={"provider": config.get("provider"),
+                        "model": config.get("model"), "error": str(exc)[:500],
+                        "tools": bool(tools)},
+                duration_ms=int((time.monotonic() - started) * 1000))
+            raise
+        platform_log.record(
+            "llm",
+            f"模型调用完成（{config.get('provider')}/{config.get('model')}）",
+            username=ctx.get("username", ""),
+            detail={"provider": config.get("provider"),
+                    "model": config.get("model"), "tools": bool(tools),
+                    "tool_calls": len(result.get("tool_calls") or [])},
+            duration_ms=int((time.monotonic() - started) * 1000))
+        return result
+
     for _ in range(8):
         try:
-            message = llm.chat_completion(
-                config, messages, None if degraded else TOOLS_SCHEMA)
+            message = call_llm(None if degraded else TOOLS_SCHEMA)
         except llm.ToolUnsupportedError:
             # 模型不支持工具调用：降级为普通对话，明确告知无法查设备
             degraded = True
             try:
-                message = llm.chat_completion(config, messages, None)
+                message = call_llm(None)
             except llm.LLMError as e:
                 return done(f"模型调用失败：{e}\n\n{llm.GUIDANCE}", False)
             notice = ("（提示：当前模型不支持工具调用，已切换为普通对话，"

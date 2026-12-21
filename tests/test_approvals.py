@@ -50,14 +50,20 @@ class TestClassify(unittest.TestCase):
             self.assertEqual(classify_command(cmd), "change", cmd)
 
     def test_dangerous_commands(self):
+        # v1.7：仅灾难级硬拦截；重启/重定向等改走高风险审批
         for cmd in ["format flash:", "delete startup.cfg",
                     "delete flash:/vrpcfg.zip", "reset saved-configuration",
-                    "reload", "reboot", "erase startup-config",
+                    "erase startup-config",
                     "write erase", "factory-reset", "clear configuration",
-                    "initialize", "vlan 10; reboot",
-                    "display version | redirect flash:/x.txt",
-                    "display version | reboot", "", "  "]:
+                    "initialize", "", "  "]:
             self.assertEqual(classify_command(cmd), "dangerous", cmd)
+        for cmd in ["reload", "reboot", "vlan 10; reboot",
+                    "display version | redirect flash:/x.txt",
+                    "display version | reboot", "delete flash:/old.txt"]:
+            detail = approvals.classify_command_detail(cmd)
+            self.assertEqual(detail["classification"], "change", cmd)
+            self.assertEqual(detail["risk_level"], "high", cmd)
+            self.assertTrue(detail["can_approve"], cmd)
 
     def test_detail_reason(self):
         detail = approvals.classify_command_detail("format flash:")
@@ -211,7 +217,7 @@ class TestSubmitAndApprove(ApprovalApiBase):
             self.assertEqual(body["kind"], "blocked")
             self.assertEqual(body["classification"], "dangerous")
             self.assertIsNone(body["approval_id"])
-            self.assertIn("delete", body["reason"])
+            self.assertIn("灾难级", body["reason"])
         after = db.query_one(
             "SELECT COUNT(*) AS c FROM command_approvals")["c"]
         self.assertEqual(before, after)

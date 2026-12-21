@@ -1,4 +1,4 @@
-"""统一命令策略：只读白名单、危险命令、视图规则与命令序列。
+"""统一命令策略：只读白名单、风险分级、视图规则、命令序列与整段配置解析。
 
 本模块是手动命令、Agent 工具、巡检模板与审批执行共同使用的单一事实源。
 核心目标是把三类真机失败挡在执行前：
@@ -7,45 +7,89 @@
 - ``ip address`` 等命令必须带接口视图上下文，裸命令不能批准后才报错；
 - 变更审批以完整命令序列为单位，逐行标明视图、自动补全与回退方式。
 
-未知厂商/未知命令采取保守但不误拦的策略：危险清单仍拦截，视图规则未
-覆盖时只给警告并按当前视图执行，避免换设备后大面积不可用。
+v1.7 拦截策略重构（用户真机反馈「太容易触发危险拦截、直接拦截我也
+看不见」）：只有真正灾难性不可逆命令硬拦截（格式化存储、恢复出厂、
+删除启动配置/系统文件、清空保存配置）；重启、删普通文件等高风险命令
+走高风险审批（批准时二次确认）；其余变更一律走带风险标签的审批，
+由管理员决定。过滤 pattern、注释、参数值中出现危险词不触发；只读
+命令永不因内容词被拦。任何拦截都必须可见并说明如何改/如何走审批。
+
+未知厂商/未知命令采取不误拦策略：灾难清单仍拦截，视图规则未覆盖时
+只给警告并按当前视图执行，避免换设备后大面积不可用。
 """
 from __future__ import annotations
 
 import re
 from copy import deepcopy
 
-MAX_COMMAND_LEN = 500
-MAX_SEQUENCE_LINES = 100
+MAX_COMMAND_LEN = 2000
+MAX_SEQUENCE_LINES = 1000
 READONLY_PREFIXES = ("display", "show", "ping", "tracert", "traceroute")
 PIPE_FILTERS = ("include", "exclude", "begin", "count", "section")
 CN_VENDORS = {"huawei", "h3c"}
 IOS_VENDORS = {"ruijie", "cisco"}
 
-# 危险命令清单与配置下发共用。只检查命令段首，不把管道过滤 pattern
-# 中的普通词（例如 | include shutdown）误判为要执行 shutdown。
-_DANGEROUS = [
-    (r"reload\b", "reload（重启设备）"),
-    (r"reboot\b", "reboot（重启设备）"),
-    (r"format\b", "format（格式化存储）"),
-    (r"erase\b", "erase（擦除配置/文件）"),
-    (r"delete\b", "delete（删除文件/启动配置）"),
-    (r"reset\s+saved-configuration\b", "reset saved-configuration（清空保存配置）"),
-    (r"reset\b", "reset（重置类命令）"),
+# ------------------------------------------------------------------ 风险分级
+# 分级表（与 docs/ARCHITECTURE.md 同步）：
+#   catastrophic 灾难级：硬拦截不建单。格式化存储、恢复出厂、删除启动
+#     配置/系统文件、清空保存配置、初始化设备——不可逆且无审批价值。
+#   high 高风险：走审批 + 批准二次确认。重启设备、删/擦普通文件、覆盖
+#     启动配置、删除路由协议进程、关远程管理（可能锁死自己）、命令拼接/
+#     重定向等语法风险。
+#   medium 中风险：走审批。接口地址/开关、VLAN、路由、ACL、端口配置等
+#     常规变更，可能影响业务但可回退。
+#   low 低风险：走审批（只读不建单）。描述、sysname、LLDP 开启、保存
+#     配置、视图导航等影响面小的变更。
+# 只检查命令段首，不把管道过滤 pattern / 注释 / 参数值中的普通词
+# （例如 | include shutdown、description delete-uplink）误判为命令。
+RISK_LEVELS = ("low", "medium", "high", "catastrophic")
+RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险",
+               "catastrophic": "灾难级（硬拦截）", "none": "只读"}
+_RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3, "catastrophic": 4}
+
+_CATASTROPHIC = [
+    (r"format\b", "format（格式化存储，数据不可恢复）"),
     (r"factory[-\s]reset\b", "factory-reset（恢复出厂）"),
+    (r"reset\s+saved-configuration\b", "reset saved-configuration（清空保存配置）"),
+    (r"reset\s+factory", "reset factory（恢复出厂）"),
     (r"write\s+erase\b", "write erase（擦除启动配置）"),
+    (r"erase\s+(startup-config|nvram|flash:?\s*$|slot\d+/flash:?\s*$)",
+     "erase（擦除启动配置/整个存储）"),
+    (r"(delete|erase)\s+\S*(startup-config|startup\.cfg|vrpcfg|saved-configuration)",
+     "删除启动/保存配置文件"),
+    (r"(delete|erase)\s+\S*\.(cc|bin|img|pkg)\b",
+     "删除系统镜像文件"),
     (r"clear\s+configuration\b", "clear configuration（清空配置）"),
     (r"initialize\b", "initialize（初始化设备）"),
 ]
-_DANGEROUS_RE = [(re.compile(r"^\s*(?:undo\s+|no\s+)?" + pat, re.I), label)
-                 for pat, label in _DANGEROUS]
+_CATASTROPHIC_RE = [(re.compile(r"^\s*(?:undo\s+|no\s+)?" + pat, re.I), label)
+                    for pat, label in _CATASTROPHIC]
 
-# 只读命令首段中禁止出现的变更动作。注意只检查首段，管道 pattern 不受影响。
-_READONLY_BLOCKED = [
-    "system-view", "configure", "undo", "reset", "delete", "save", "write",
-    "erase", "reload", "reboot", "shutdown", "format", "copy", "ftp", "tftp",
-    "telnet", "ssh", "debugging", "terminal", "sysname", "vlan batch",
+_HIGH_RISK = [
+    (r"(reload|reboot|restart)\b", "重启设备，业务会中断直至重启完成"),
+    (r"(delete|erase)\b", "删除/擦除文件，删错可能影响启动或回滚"),
+    (r"copy\s+\S+\s+(startup-config|startup\.cfg|vrpcfg)",
+     "覆盖启动配置，重启后按新配置生效"),
+    (r"startup\s+saved-configuration\b", "指定下次启动配置"),
+    (r"boot-loader\b", "修改启动镜像/BootLoader"),
+    (r"(undo|no)\s+(ospf|bgp|isis|rip)\b", "删除路由协议进程，可能大面积断路"),
+    (r"(undo|no)\s+(ssh|stelnet|telnet)\s+server\b",
+     "关闭远程管理服务，可能把自己锁在设备外"),
+    (r"reset\s+(boot-loader|factory)", "重置启动相关配置"),
 ]
+_HIGH_RISK_RE = [(re.compile(r"^\s*" + pat, re.I), label)
+                 for pat, label in _HIGH_RISK]
+
+_LOW_RISK_PREFIXES = (
+    "description", "alias ", "sysname", "hostname", "lldp enable",
+    "lldp run", "cdp run", "save", "write memory", "write",
+    "info-center", "clock timezone", "banner", "header",
+    "system-view", "sys", "configure terminal", "conf t", "configure",
+    "quit", "exit", "return", "end", "enable", "super", "commit",
+    "screen-length", "terminal ", "history-command", "idle-timeout",
+    "exec-timeout", "logging synchronous",
+)
+
 
 VIEW_LABELS = {
     "user": "用户视图",
@@ -104,28 +148,38 @@ def split_pipe_segments(command: str) -> list[str]:
     return segments
 
 
-def _symbol_reason(command: str) -> str:
-    """返回真危险符号的人性化拦截说明；无命中返回空串。"""
+def symbol_risk(command: str) -> tuple[str, str]:
+    """语法风险判定，返回 (risk_level, 说明)；无风险返回 ("", "")。
+
+    v1.7 起分号/&/重定向/命令替换/反斜杠不再硬拦截：序列层会把拼接
+    拆成逐行审批展示，重定向等按高风险审批由管理员决定。仅控制字符
+    （终端控制序列伪装）仍硬拦截。description/remark/banner 等文本类
+    命令的参数里出现这些符号是正常描述，不触发。
+    """
     cmd = command or ""
+    low = cmd.strip().lower()
+    if low.startswith(("description", "remark", "banner", "header", "alias ")):
+        return "", ""
     if "\x00" in cmd or any(ord(ch) < 0x20 and ch not in "\t" for ch in cmd):
-        return ("命令含控制字符，可能把终端控制序列伪装成命令，已拦截。"
-                "请只粘贴可见的单条命令。")
+        return "catastrophic", ("命令含控制字符，可能把终端控制序列伪装成命令，"
+                                "已拦截。请只粘贴可见的命令文本。")
     if ";" in cmd:
-        return ("分号会把多条命令拼在一起绕过逐条审批，已拦截。"
-                "请拆成命令序列逐行提交，审批卡会逐行展示。")
+        return "high", "分号拼接多条命令，将拆成逐行序列审批展示。"
     if "&&" in cmd or "||" in cmd or "&" in cmd:
-        return ("&/&&/|| 会拼接或后台执行多条命令，已拦截。"
-                "请拆成命令序列逐行提交。")
+        return "high", "&/&&/|| 拼接命令，将拆成逐行序列审批展示。"
     if "`" in cmd or "$(" in cmd or "${" in cmd:
-        return ("命令替换（反引号或 $(...)）可能在设备侧展开执行，已拦截。"
-                "请写明最终要执行的命令原文。")
+        return "high", "含命令替换（反引号或 $(...)），请审批时确认展开结果。"
     if ">" in cmd or "<" in cmd:
-        return ("重定向符号可能把输出写入文件或从文件读入命令，已拦截。"
-                "只读过滤可改用 | include / | exclude / | begin / | count。")
+        return "high", "含重定向符号，可能把输出写入文件，请审批时确认目标文件。"
     if "\\" in cmd:
-        return ("反斜杠可能用于转义或续行拼接，已拦截。"
-                "请写成完整单行命令；管道过滤可使用 | include <关键词>。")
-    return ""
+        return "high", "含反斜杠转义/续行，请审批时确认命令原文。"
+    return "", ""
+
+
+def _symbol_reason(command: str) -> str:
+    """兼容旧调用：仅硬拦截（控制字符）返回说明，其余返回空串。"""
+    level, reason = symbol_risk(command)
+    return reason if level == "catastrophic" else ""
 
 
 def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[bool, str]:
@@ -139,9 +193,11 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
         return False, "命令为空"
     if len(cmd) > MAX_COMMAND_LEN:
         return False, f"命令过长（上限 {MAX_COMMAND_LEN} 字符）"
-    reason = _symbol_reason(cmd)
-    if reason:
+    level, reason = symbol_risk(cmd)
+    if level == "catastrophic":
         return False, reason
+    if level:
+        return False, f"该命令含语法风险（{reason}）不按只读直达，将走审批。"
     segments = split_pipe_segments(cmd)
     if any(not segment for segment in segments):
         return False, ("管道两侧不能为空。请写成 "
@@ -151,13 +207,9 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
     if first_word not in READONLY_PREFIXES:
         return False, (f"只允许 display/show/ping/tracert/traceroute 开头的只读命令，"
                        f"收到：{first_word}。变更命令请提交审批序列。")
-    low_first = first.lower()
-    for keyword in _READONLY_BLOCKED:
-        if re.search(r"(?<![\w-])" + re.escape(keyword) + r"(?![\w-])", low_first):
-            return False, (f"只读命令首段包含变更关键词「{keyword}」，已拦截。"
-                           "若只是想过滤包含该词的配置行，请写成 "
-                           "display current-configuration | include "
-                           f"{keyword}。")
+    # v1.7：display/show 本身是只读动词，参数中出现 ssh/telnet/save/
+    # shutdown 等词只是查询对象（如 display ssh server status），
+    # 永不因内容词拦截；真风险只看管道段与语法符号。
     if first_word in ("ping", "tracert", "traceroute"):
         args = first.split()[1:]
         if not args or not all(re.fullmatch(r"[\w.\-:]+", arg) for arg in args):
@@ -166,9 +218,9 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
         parts = segment.split(None, 1)
         action = parts[0].lower() if parts else ""
         if action not in PIPE_FILTERS:
-            return False, (f"管道后只能接只读过滤段 include/exclude/begin/count/section，"
-                           f"收到「{segment}」，已拦截，因为它可能执行第二条命令。"
-                           "等价安全写法：display current-configuration | include 254。")
+            return False, (f"管道后「{segment}」不是只读过滤段"
+                           "（include/exclude/begin/count/section），"
+                           "不按只读直达，将作为变更走审批由管理员确认。")
         if action != "count" and (len(parts) < 2 or not parts[1].strip()):
             return False, f"管道过滤段「{action}」缺少匹配内容，请补上关键词。"
         if action == "count" and len(parts) > 1 and parts[1].strip():
@@ -177,12 +229,8 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
     return True, ""
 
 
-def dangerous_command_label(command: str | None) -> str | None:
-    """单条命令危险判定；管道过滤 pattern 中的词不算命令。"""
-    line = (command or "").strip()
-    if not line or line.lower().startswith("description"):
-        return None
-    # 配置下发中 description 后可跟任意描述；审批分类同样不误判。
+def _command_candidates(line: str) -> list[str]:
+    """拆出真正要执行的命令段首候选；管道过滤 pattern 不算命令。"""
     segments = split_pipe_segments(line)
     candidates = []
     if segments:
@@ -191,47 +239,123 @@ def dangerous_command_label(command: str | None) -> str | None:
         action = segment.lower().split(None, 1)[0] if segment else ""
         if action not in PIPE_FILTERS:
             candidates.extend(re.split(r"[;&]+", segment))
-    for candidate in candidates:
-        if candidate.lower().startswith("description"):
+    return [c.strip() for c in candidates if c.strip()]
+
+
+def catastrophic_command_label(command: str | None) -> str | None:
+    """灾难级判定（硬拦截）：仅不可逆毁灭性命令。注释/描述/过滤词不触发。"""
+    line = (command or "").strip()
+    if not line or line.lower().startswith(("description", "remark", "banner")):
+        return None
+    for candidate in _command_candidates(line):
+        if candidate.lower().startswith(("description", "remark", "banner")):
             continue
-        for pattern, label in _DANGEROUS_RE:
+        for pattern, label in _CATASTROPHIC_RE:
             if pattern.search(candidate):
                 return label
     return None
 
 
-def classify_command_detail(command, vendor: str | None = None) -> dict:
-    """返回 {classification, reason}，reason 为可直接展示的中文说明。"""
+def dangerous_command_label(command: str | None) -> str | None:
+    """兼容旧名（配置下发共用）：v1.7 起仅灾难级返回标签并硬拦截；
+    重启/删普通文件等高风险不再返回，改走高风险审批。"""
+    return catastrophic_command_label(command)
+
+
+def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str]:
+    """单条命令风险分级，返回 (level, 中文风险说明)。
+
+    level: none（只读）/ low / medium / high / catastrophic。
+    """
     cmd = (command or "").strip()
     if not cmd:
-        return {"classification": "dangerous", "reason": "命令为空"}
+        return "catastrophic", "命令为空"
+    if validate_readonly_command(cmd, vendor)[0]:
+        return "none", "只读命令"
+    label = catastrophic_command_label(cmd)
+    if label:
+        return "catastrophic", f"灾难级命令 {label}，硬拦截不进入审批"
+    level, reason = symbol_risk(cmd)
+    if level == "catastrophic":
+        return level, reason
+    for candidate in _command_candidates(cmd):
+        for pattern, label in _HIGH_RISK_RE:
+            if pattern.search(candidate):
+                return "high", label
+    if level == "high":
+        return "high", reason
+    segments = split_pipe_segments(cmd)
+    if len(segments) > 1 and any(
+            (seg.lower().split(None, 1)[0] if seg else "") not in PIPE_FILTERS
+            for seg in segments[1:]):
+        return "high", "管道后接非只读过滤段，可能执行第二条命令或写文件"
+    low = cmd.lower()
+    base, _neg = _strip_negation(cmd)
+    if low.startswith(_LOW_RISK_PREFIXES) or base.lower().startswith(
+            ("description", "alias ")):
+        return "low", "影响面小的变更，可回退"
+    if re.match(r"(?i)(shutdown|undo\s+shutdown|no\s+shutdown)\b", cmd):
+        return "medium", "接口开关，可能中断该接口业务，可回退"
+    return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
+
+
+def classify_command_detail(command, vendor: str | None = None) -> dict:
+    """返回分类 + 风险分级，reason 为可直接展示的中文说明。
+
+    classification: readonly（直达）/ change（走审批，含高风险）/
+    dangerous（仅灾难级硬拦截）。can_approve 表示能否改为审批提案。
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return {"classification": "dangerous", "reason": "命令为空",
+                "risk_level": "catastrophic", "risk_label": RISK_LABELS["catastrophic"],
+                "risk_reason": "命令为空", "can_approve": False}
     if len(cmd) > MAX_COMMAND_LEN:
         return {"classification": "dangerous",
-                "reason": f"命令过长（上限 {MAX_COMMAND_LEN} 字符）"}
+                "reason": f"命令过长（上限 {MAX_COMMAND_LEN} 字符），请拆行提交",
+                "risk_level": "catastrophic",
+                "risk_label": RISK_LABELS["catastrophic"],
+                "risk_reason": "命令过长", "can_approve": False}
     if "\n" in cmd or "\r" in cmd:
         return {"classification": "dangerous",
-                "reason": "单条命令字段不能包含换行；多行配置请用 command_sequence 逐行提交。"}
+                "reason": "单条命令字段不能包含换行；多行配置请用 command_sequence 逐行提交。",
+                "risk_level": "catastrophic",
+                "risk_label": RISK_LABELS["catastrophic"],
+                "risk_reason": "含换行", "can_approve": False}
     ok, readonly_reason = validate_readonly_command(cmd, vendor)
     if ok:
         reason = "只读命令，可直接执行"
         if len(split_pipe_segments(cmd)) > 1:
             reason = "只读管道过滤命令，可直接执行"
-        return {"classification": "readonly", "reason": reason}
-    label = dangerous_command_label(cmd)
-    if label:
+        return {"classification": "readonly", "reason": reason,
+                "risk_level": "none", "risk_label": RISK_LABELS["none"],
+                "risk_reason": reason, "can_approve": False}
+    level, risk_reason = risk_level(cmd, vendor)
+    if level == "catastrophic":
         return {"classification": "dangerous",
-                "reason": f"危险命令 {label}，已被安全策略拦截，不进入审批。"}
-    symbol_reason = _symbol_reason(cmd)
-    if symbol_reason:
-        return {"classification": "dangerous", "reason": symbol_reason}
-    segments = split_pipe_segments(cmd)
-    if len(segments) > 1:
-        return {"classification": "dangerous", "reason": readonly_reason}
-    return {"classification": "change", "reason": "变更命令，需管理员审批后按完整序列执行"}
+                "reason": f"{risk_reason}。如确需执行，请到设备本地控制台人工操作，"
+                          "平台不提供该命令的审批通道。",
+                "risk_level": level, "risk_label": RISK_LABELS[level],
+                "risk_reason": risk_reason, "can_approve": False}
+    return {"classification": "change",
+            "reason": f"{RISK_LABELS[level]}变更，需管理员审批后按完整序列执行"
+                      + ("，批准时需二次确认" if level == "high" else ""),
+            "risk_level": level, "risk_label": RISK_LABELS[level],
+            "risk_reason": risk_reason, "can_approve": True}
 
 
 def classify_command(command, vendor: str | None = None) -> str:
     return classify_command_detail(command, vendor)["classification"]
+
+
+def max_risk(items) -> str:
+    """序列整体风险 = 逐行最高风险。"""
+    level = "none"
+    for item in items or []:
+        item_level = item.get("risk_level") or "none"
+        if _RISK_ORDER.get(item_level, 0) > _RISK_ORDER.get(level, 0):
+            level = item_level
+    return level
 
 
 # ------------------------------------------------------------------ 视图模型
@@ -377,6 +501,16 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
     match = re.match(r"(?i)route-policy\s+(\S+)", cmd)
     if match:
         return _view("route-policy", match.group(1))
+    match = re.match(r"(?i)interface\s+range\s+(.+)", cmd)
+    if match:
+        return _view("interface", match.group(1).strip())
+    if re.match(r"(?i)(dhcp\s+server\s+ip-pool|ip\s+pool|isis\s+\S+|"
+                r"authentication-profile\s+\S+|"
+                r"(radius-server|hwtacacs-server)\s+template\s+\S+|"
+                r"traffic\s+(classifier|behavior|policy)\s+\S+|"
+                r"qos-profile\s+\S+|domain\s+\S+|ap-group\s+\S+|"
+                r"wlan\s+\S+|security-profile\s+\S+)", cmd):
+        return _view("other-config", cmd)
     return None
 
 
@@ -423,6 +557,18 @@ def required_views(command: str, vendor: str | None = None) -> tuple[set[str] | 
     if re.match(r"(peer\b|import-route\b|network\b|area\b|default-route-advertise\b|"
                 r"preference\b|filter-policy\b|maximum\s+load-balancing\b)", low):
         return {"ospf", "bgp"}, "路由协议配置"
+    if re.match(r"(authentication-scheme|authorization-scheme|"
+                r"accounting-scheme|service-scheme)\b", low):
+        return {"aaa"}, "AAA 方案配置"
+    if re.match(r"(gateway-list|dns-list|lease\b|option\s+\d+|"
+                r"domain-name\b|static-bind\b|expired\b)", low):
+        return {"other-config"}, "DHCP 地址池配置"
+    if re.match(r"(portswitch|traffic-policy\b|storm-control\b|"
+                r"loopback-detect\b|bpdu\b|port-isolate\b|"
+                r"dhcp\s+snooping\s+trust|arp\s+anti-attack|"
+                r"mac-address\s+max|qos\s+(queue|car|gts)\b|"
+                r"trust\s+(dscp|8021p|cos|exp)\b|undo\s+portswitch)", low):
+        return {"interface"}, "接口配置"
     if re.match(r"(authentication-mode|user\s+privilege|protocol\s+inbound|"
                 r"transport\s+input|idle-timeout|screen-length|history-command|"
                 r"set\s+authentication\s+password|password\b|login\b|"
@@ -614,11 +760,16 @@ def build_rollback_sequence(items: list[dict], family: str) -> tuple[list[dict],
 
 def normalize_sequence(commands, vendor: str | None = None,
                        target_interface: str = "", target_context: str = "",
-                       verification_commands=None, _build_rollback: bool = True) -> dict:
+                       verification_commands=None, _build_rollback: bool = True,
+                       config_mode: bool = False, skipped_lines=None) -> dict:
     """规范化并校验命令序列。
 
-    返回 ok=True 时 items 可直接存审批单；ok=False 时 kind 为
-    blocked/needs_input，并给 suggested_sequence。服务端绝不编造接口名。
+    返回 ok=True 时 items 可直接存审批单（逐行含视图与风险等级，整体
+    risk_level 为逐行最高）；ok=False 时 kind 为 blocked（仅灾难级硬
+    拦截）/needs_input（缺目标上下文），并给 suggested_sequence 与
+    can_approve，拦截原因必须对用户可见。服务端绝不编造接口名。
+    config_mode=True（整段配置粘贴）时，缺上下文/解析存疑的行不整段
+    拒绝：保留在序列中并标 context_missing + 警告，审批时逐行确认。
     """
     if isinstance(commands, str):
         raw_commands = commands.splitlines()
@@ -636,15 +787,31 @@ def normalize_sequence(commands, vendor: str | None = None,
         if command.startswith(("#", "!")) and not command.lower().startswith("!software"):
             warnings.append(f"注释行未纳入执行序列：{command}")
             continue
+        # 分号/&& 拼接拆成逐行，审批卡逐行展示，不再整条硬拦截；
+        # description 等文本命令参数中的符号不拆。
+        if not command.lower().startswith(
+                ("description", "remark", "banner", "header", "alias ")):
+            parts = [part.strip() for part in
+                     re.split(r";|&&|\|\|", command) if part.strip()]
+            if len(parts) > 1:
+                warnings.append(
+                    f"拼接命令已拆成 {len(parts)} 行逐行审批：{command}")
+                cleaned.extend(parts)
+                continue
         cleaned.append(command)
     if not cleaned:
         return {"ok": False, "kind": "blocked", "classification": "dangerous",
                 "reason": "命令序列为空", "items": [], "warnings": warnings,
-                "suggested_sequence": []}
+                "suggested_sequence": [], "can_approve": False,
+                "risk_level": "catastrophic",
+                "skipped_lines": skipped_lines or []}
     if len(cleaned) > MAX_SEQUENCE_LINES:
         return {"ok": False, "kind": "blocked", "classification": "dangerous",
-                "reason": f"命令序列过长（上限 {MAX_SEQUENCE_LINES} 行）",
-                "items": [], "warnings": warnings, "suggested_sequence": []}
+                "reason": f"命令序列过长（{len(cleaned)} 行，上限 "
+                          f"{MAX_SEQUENCE_LINES} 行），请分段提交审批",
+                "items": [], "warnings": warnings, "suggested_sequence": [],
+                "can_approve": False, "risk_level": "catastrophic",
+                "skipped_lines": skipped_lines or []}
 
     vendor = normalize_vendor(vendor)
     family = syntax_family(vendor, cleaned)
@@ -654,7 +821,7 @@ def normalize_sequence(commands, vendor: str | None = None,
     items: list[dict] = []
 
     def add_item(command: str, before: dict, after: dict, auto: bool,
-                 source: str = "submitted") -> dict:
+                 source: str = "submitted", context_missing: bool = False) -> dict:
         detail = classify_command_detail(command, vendor)
         item = {
             "index": len(items) + 1,
@@ -663,6 +830,10 @@ def normalize_sequence(commands, vendor: str | None = None,
             "view_after": deepcopy(after),
             "view_label": before.get("label") or VIEW_LABELS.get(before.get("kind"), ""),
             "classification": detail["classification"],
+            "risk_level": detail.get("risk_level") or "none",
+            "risk_label": detail.get("risk_label") or "",
+            "risk_reason": detail.get("risk_reason") or "",
+            "context_missing": bool(context_missing),
             "auto_completed": bool(auto),
             "is_navigation": navigation_transition(command, before, family) is not None,
             "source": source,
@@ -685,13 +856,23 @@ def normalize_sequence(commands, vendor: str | None = None,
             return {"ok": False, "kind": "blocked", "classification": "dangerous",
                     "reason": f"第 {len(items) + 1} 行被拦截：{detail['reason']}",
                     "items": items, "warnings": warnings,
-                    "suggested_sequence": []}
+                    "suggested_sequence": [], "can_approve": False,
+                    "blocked_command": command,
+                    "risk_level": "catastrophic",
+                    "risk_label": RISK_LABELS["catastrophic"],
+                    "skipped_lines": skipped_lines or []}
         transition = navigation_transition(command, current, family)
         low = command.lower()
         required, rule_label = required_views(command, vendor)
         # 显式 interface 与 target_interface 不一致时事前拦截，避免改错口。
         iface_match = re.match(r"(?i)interface\s+(\S+)", command)
         if iface_match and target_interface and \
+                iface_match.group(1).lower() != target_interface.lower() \
+                and config_mode:
+            warnings.append(
+                f"序列接口 {iface_match.group(1)} 与目标接口 {target_interface} "
+                "不一致，按序列原文审批，请审批时确认。")
+        elif iface_match and target_interface and \
                 iface_match.group(1).lower() != target_interface.lower():
             return {"ok": False, "kind": "needs_input",
                     "classification": "change",
@@ -700,7 +881,9 @@ def normalize_sequence(commands, vendor: str | None = None,
                     "items": items, "warnings": warnings,
                     "suggested_sequence": _suggested_sequence(
                         command, {"interface"}, family, target_interface),
-                    "missing_field": "target_interface"}
+                    "missing_field": "target_interface", "can_approve": True,
+                    "risk_level": detail.get("risk_level") or "medium",
+                    "skipped_lines": skipped_lines or []}
         if transition is not None:
             # 进入子视图必须先在系统视图；自动补 system-view/configure terminal。
             if transition["kind"] in ("interface", "vlan", "ospf", "bgp", "acl",
@@ -727,9 +910,24 @@ def normalize_sequence(commands, vendor: str | None = None,
                 add_navigation(_exit_all_command(family))
             elif "system" in required and current["kind"] in ("user", "privileged"):
                 add_navigation(_enter_system_command(family))
+            elif current["kind"] not in ("user", "privileged", "system") \
+                    and "interface" not in required \
+                    and required != {"system"}:
+                # 已在配置子视图（如 DHCP 地址池/AAA）内，子行按当前视图
+                # 执行，不因规则表归类不同被拽出视图（整段配置常见）。
+                warnings.append(
+                    f"「{command}」按当前{current['label']}执行，请审批时确认。")
             elif required - {"system"}:
                 nav, after, missing = _context_navigation(
                     required, target_interface, target_context, family)
+                if missing and config_mode:
+                    # 整段配置：缺上下文行单独标出请审批确认，不整段拒绝。
+                    warnings.append(
+                        f"「{command}」缺少目标上下文（{rule_label}），"
+                        f"将按{current['label']}执行，审批时请确认或先补全视图。")
+                    add_item(command, current, current, False,
+                             context_missing=True)
+                    continue
                 if missing:
                     field_label = "目标接口" if missing == "target_interface" else "目标上下文"
                     return {
@@ -742,7 +940,9 @@ def normalize_sequence(commands, vendor: str | None = None,
                         "items": items, "warnings": warnings,
                         "suggested_sequence": _suggested_sequence(
                             command, required, family, target_interface, target_context),
-                        "missing_field": missing,
+                        "missing_field": missing, "can_approve": True,
+                        "risk_level": detail.get("risk_level") or "medium",
+                        "skipped_lines": skipped_lines or [],
                     }
                 if current["kind"] in ("user", "privileged"):
                     add_navigation(_enter_system_command(family))
@@ -783,13 +983,17 @@ def normalize_sequence(commands, vendor: str | None = None,
             continue
         ok, reason = validate_readonly_command(command, vendor)
         if not ok:
-            return {"ok": False, "kind": "blocked", "classification": "dangerous",
-                    "reason": f"校验命令不是只读命令：{reason}", "items": items,
-                    "warnings": warnings, "suggested_sequence": []}
+            warnings.append(f"校验命令「{command}」不是只读命令，已忽略：{reason}")
+            continue
         verification.append(command)
+    overall_risk = max_risk(items)
     return {
         "ok": True, "kind": "pending" if classification == "change" else "readonly",
         "classification": classification, "reason": "",
+        "risk_level": overall_risk, "risk_label": RISK_LABELS.get(overall_risk, ""),
+        "can_approve": classification == "change",
+        "config_mode": bool(config_mode),
+        "skipped_lines": skipped_lines or [],
         "vendor": vendor, "family": family,
         "target_interface": target_interface, "target_context": target_context,
         "summary_command": summary, "items": items, "warnings": warnings,
@@ -816,3 +1020,138 @@ def correction_sequence(command: str, vendor: str | None = None,
             "suggested_sequence": normalized.get("suggested_sequence") or [],
             "missing_field": normalized.get("missing_field") or "",
             "explanation": normalized.get("reason") or "需要补充目标上下文后才能生成修正序列。"}
+
+
+# ------------------------------------------------------------------ 整段配置解析
+
+_CONFIG_PREFIXES = (
+    "system-view", "sysname", "hostname", "interface", "vlan", "aaa",
+    "user-interface", "line ", "ospf", "bgp", "isis", "acl", "ip ",
+    "ipv6 ", "undo ", "no ", "shutdown", "description", "port ",
+    "switchport", "stp ", "dhcp", "lldp", "snmp-agent", "info-center",
+    "ntp", "clock", "banner", "header", "local-user", "username",
+    "radius-server", "hwtacacs-server", "ssh ", "stelnet", "telnet",
+    "http", "rule ", "permit", "deny", "peer ", "network ", "area ",
+    "import-route", "route-policy", "ip-prefix", "traffic", "qos",
+    "authentication", "authorization", "accounting", "domain ",
+    "gateway-list", "dns-list", "lease", "option ", "speed", "duplex",
+    "mtu", "negotiation", "flow-control", "eth-trunk", "lacp", "mode ",
+    "trust ", "storm-control", "loopback-detect", "portswitch",
+    "configure", "conf t", "router ", "enable", "save", "write",
+    "quit", "exit", "return", "end", "commit", "reset ", "delete",
+    "copy ", "startup", "boot-loader", "password", "set ", "protocol",
+    "transport", "idle-timeout", "screen-length", "history-command",
+    "user privilege", "service-scheme", "domain-name",
+)
+_HEADER_PATTERNS = [
+    re.compile(r"(?i)^!?\s*software version"),
+    re.compile(r"(?i)^version\s+[\d.]+"),
+    re.compile(r"(?i)^(building configuration|current configuration|"
+               r"running configuration|last configuration|"
+               r"nvram config last updated)"),
+    re.compile(r"(?i)^time\s*[:：]"),
+    re.compile(r"^[-=*_]{4,}$"),
+    re.compile(r"(?i)^(sysname|hostname)\s+\S+\s*$"),  # 保留，见下
+]
+_PROMPT_RE = re.compile(
+    r"^(?:<[^>\r\n]{1,80}>|\[[^\]\r\n]{1,100}\]|"
+    r"[\w.\-]{1,80}(?:\([^)]{1,40}\))?[>#])\s*")
+_LINE_NO_RE = re.compile(r"^\d{1,5}\s*[.)、:：]\s+|^\d{1,5}\s{2,}(?=[A-Za-z])")
+_APPLY_WORDS = ("应用", "下发", "执行", "刷进去", "刷入", "配置到", "配到",
+                "改成这样", "按这个", "照这个", "帮我配", "帮我改", "生效",
+                "apply", "deploy", "push")
+_ANALYZE_WORDS = ("分析", "看看", "解释", "检查", "有没有问题", "对不对",
+                  "什么意思", " review", "analyze", "check")
+
+
+def _looks_like_config_line(command: str) -> bool:
+    low = command.strip().lower()
+    return low.startswith(_CONFIG_PREFIXES)
+
+
+def parse_config_text(text: str, vendor: str | None = None) -> dict:
+    """解析用户粘贴的整段设备配置，容错提取可执行命令序列。
+
+    处理：Markdown 代码围栏、提示符前缀（<HUAWEI> / [HUAWEI-GE0/0/1] /
+    Switch(config)#）、行号、# / ! 分隔与注释、空行、display 输出头、
+    缩进层级（子行去缩进，视图由序列规范化按块补全）。
+    解析不了的行（散文/意图说明/回显头）单独列入 skipped 并说明原因，
+    不整段拒绝。返回 commands / skipped / detected_vendor / is_config。
+    """
+    commands: list[str] = []
+    skipped: list[dict] = []
+    config_like = 0
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("```"):
+            continue
+        indented = line[:1] in (" ", "\t")
+        command = _LINE_NO_RE.sub("", stripped, count=1).strip()
+        command = _PROMPT_RE.sub("", command, count=1).strip()
+        command = _LINE_NO_RE.sub("", command, count=1).strip()
+        if not command:
+            continue
+        if command in ("#", "!") or command.startswith(("#", "!")):
+            skipped.append({"line": stripped, "reason": "注释/分隔行"})
+            continue
+        low = command.lower()
+        if any(pat.search(command) for pat in _HEADER_PATTERNS[:-1]):
+            skipped.append({"line": stripped, "reason": "配置回显头，非命令"})
+            continue
+        if re.match(r"(?i)^(display|show)\s+", command):
+            skipped.append({"line": stripped, "reason": "查看命令（回显来源），非配置"})
+            continue
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", command))
+        if has_cjk and not low.startswith(
+                ("description", "remark", "sysname", "hostname", "banner",
+                 "header", "alias ", "local-user", "username")):
+            skipped.append({"line": stripped,
+                            "reason": "无法解析为设备命令的文本行"})
+            continue
+        commands.append(command)
+        if indented or _looks_like_config_line(command):
+            config_like += 1
+    detected = ""
+    joined = "\n".join(commands).lower()
+    if re.search(r"(?m)^(sysname|system-view|user-interface|"
+                 r"interface (gigabitethernet|xgigabitethernet)\d+/\d+/)", joined):
+        detected = "huawei" if re.search(r"interface \w+0/0/", joined) else "h3c"
+        if "sysname" in joined and not re.search(r"interface \w+0/0/", joined):
+            detected = normalize_vendor(vendor) if vendor else "huawei"
+    elif re.search(r"(?m)^(hostname|configure terminal|switchport|"
+                   r"router (ospf|bgp)|line vty)", joined):
+        detected = normalize_vendor(vendor) if normalize_vendor(vendor) in IOS_VENDORS else "cisco"
+    is_config = len(commands) >= 3 and config_like >= max(2, len(commands) * 0.5)
+    if len(commands) >= 2 and re.search(
+            r"(?im)^(interface|vlan|aaa|user-interface|ospf|acl)\b", joined):
+        is_config = True
+    return {"commands": commands, "skipped": skipped,
+            "detected_vendor": detected, "is_config": bool(is_config),
+            "config_line_count": len(commands)}
+
+
+def config_intent(text: str) -> str:
+    """整段配置的意图判定：apply（下发）/ analyze（分析）/ unknown。
+
+    只看配置行之外的说明文字；无说明文字的纯配置粘贴按 apply 处理
+    （用户给配置=要下发，走审批），明确说分析/看看则不自动提案。
+    """
+    prose_lines = []
+    for raw in str(text or "").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        command = _PROMPT_RE.sub("", stripped, count=1).strip()
+        if _looks_like_config_line(command) and not re.search(
+                r"[\u4e00-\u9fff]", command.split(None, 1)[0] if command else ""):
+            continue
+        prose_lines.append(stripped)
+    prose = " ".join(prose_lines).lower()
+    if any(word in prose for word in _ANALYZE_WORDS):
+        return "analyze"
+    if any(word in prose for word in _APPLY_WORDS):
+        return "apply"
+    return "unknown"

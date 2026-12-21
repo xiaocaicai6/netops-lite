@@ -458,13 +458,19 @@ class TestCompliance(BaseTestCase):
 
 class TestDeployValidate(BaseTestCase):
     def test_dangerous_commands_blocked(self):
-        for cmd in ("reload", "reboot", "format flash:", "erase startup-config",
+        # v1.7：仅灾难级硬拦截；reload 等高风险只警告、下发确认时决定
+        for cmd in ("format flash:", "erase startup-config",
                     "delete startup-config", "delete flash:/vrpcfg.zip",
                     "reset saved-configuration", "write erase",
-                    "factory-reset", "vlan 10\nreload", "ntp server 1.1.1.1; reboot"):
+                    "factory-reset"):
             result = deploy.validate_config(cmd)
             self.assertFalse(result["ok"], cmd)
             self.assertTrue(result["errors"], cmd)
+        for cmd in ("reload", "reboot", "vlan 10\nreload",
+                    "ntp server 1.1.1.1; reboot"):
+            result = deploy.validate_config(cmd)
+            self.assertTrue(result["ok"], cmd)
+            self.assertTrue(any("高风险" in w for w in result["warnings"]), cmd)
 
     def test_normal_config_ok_and_lines_cleaned(self):
         result = deploy.validate_config(
@@ -488,7 +494,7 @@ class TestDeployValidate(BaseTestCase):
 
     def test_create_job_validation(self):
         with self.assertRaises(ValueError):
-            deploy.create_job("危险任务", "reload", [self.huawei], "admin")
+            deploy.create_job("危险任务", "format flash:", [self.huawei], "admin")
         with self.assertRaises(ValueError):
             deploy.create_job("无设备", "ntp-service unicast-server 10.0.0.254",
                               [], "admin")
@@ -596,14 +602,14 @@ class TestDraftConfig(BaseTestCase):
         self.assertNotIn("ntp-service", self.pull_config(self.huawei))
 
     def test_dangerous_draft_blocked(self):
-        reply = {"content": "reload\nntp-service unicast-server 10.0.0.254",
+        reply = {"content": "format flash:\nntp-service unicast-server 10.0.0.254",
                  "tool_calls": []}
         with mock.patch.object(deploy.llm, "check_available",
                                return_value=(True, "可用")), \
                 mock.patch.object(deploy.llm, "chat_completion", return_value=reply):
             result = deploy.draft_config("配 NTP 并重启", "huawei", FERNET_KEY)
         self.assertFalse(result["ok"])
-        self.assertIn("危险命令", result["message"])
+        self.assertIn("灾难级", result["message"])
 
     def test_empty_requirement(self):
         result = deploy.draft_config("  ", "huawei", FERNET_KEY)

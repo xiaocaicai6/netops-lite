@@ -287,6 +287,24 @@ CREATE TABLE IF NOT EXISTS command_approvals (
     execution_json TEXT DEFAULT '{}',         -- v1.5 逐行执行结果
     rollback_json TEXT DEFAULT '{}'           -- v1.5 回退序列提案
 );
+-- ===== v1.7 平台结构化日志（执行/审批/报错/登录/模型调用，供调优） =====
+CREATE TABLE IF NOT EXISTS platform_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',       -- info | warn | error
+    category TEXT NOT NULL DEFAULT 'other',   -- command|approval|error|auth|llm|config|device|inspection|system|other
+    username TEXT DEFAULT '',
+    device_id INTEGER,
+    device_name TEXT DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    detail_json TEXT DEFAULT '',              -- 脱敏后的详情 JSON/文本
+    ref_type TEXT DEFAULT '',                 -- approval | inspection | session 等关联类型
+    ref_id INTEGER,                           -- 关联 ID（如审批单号）
+    duration_ms INTEGER                       -- 执行/调用耗时（毫秒），无则 NULL
+);
+CREATE INDEX IF NOT EXISTS idx_platform_logs_ts ON platform_logs(ts);
+CREATE INDEX IF NOT EXISTS idx_platform_logs_cat ON platform_logs(category, level);
+CREATE INDEX IF NOT EXISTS idx_platform_logs_dev ON platform_logs(device_id);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -351,6 +369,9 @@ DEFAULT_SETTINGS = {
     "kb_embedding_model": "nomic-embed-text",
     # 命令审批：pending 单过期时长（分钟），查询时惰性判定
     "approval_expire_minutes": "30",
+    # v1.7 平台日志保留策略：保留天数 + 条数上限，超限自动清理最旧
+    "log_retention_days": "90",
+    "log_max_rows": "50000",
 }
 
 
@@ -426,10 +447,23 @@ def set_setting(key: str, value: str) -> None:
 
 
 def audit(username: str, action: str, detail: str = "") -> None:
+    # v1.7：审计详情先脱敏再落库，并镜像进结构化平台日志（全量覆盖，
+    # 既有调用点无需改造）；镜像失败不影响审计本身。
+    try:
+        from .platform_log import redact_text, record_from_audit
+        safe_detail = redact_text(detail or "")
+    except Exception:  # noqa: BLE001
+        safe_detail = detail or ""
+        record_from_audit = None
     execute(
         "INSERT INTO audit_logs(ts, username, action, detail) VALUES (?, ?, ?, ?)",
-        (now_iso(), username or "", action, detail[:2000]),
+        (now_iso(), username or "", action, safe_detail[:2000]),
     )
+    if record_from_audit is not None:
+        try:
+            record_from_audit(username or "", action, safe_detail)
+        except Exception:  # noqa: BLE001 - 日志镜像失败不阻断业务
+            pass
 
 
 def dumps(obj) -> str:

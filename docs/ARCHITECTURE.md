@@ -26,7 +26,7 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
    ├── app/reports.py ───── 周报/月报汇总与导出
    ├── app/monitor.py ───── 流量（CLI 计数器差值）/光功率监控
    ├── app/agent.py ─────── 对话 Agent（只读工具 + propose_command 变更提案 + 白名单 + 知识库引用）
-   ├── app/approvals.py ─── 命令分级与审批（只读直达/变更待批/危险拦截，工作台与 Agent 共用）
+   ├── app/approvals.py ─── 命令分级与审批（只读直达/变更待批/高风险二次确认/灾难级硬拦截，工作台与 Agent 共用）
    ├── app/console_service.py Console 捕获/开局/密码恢复/终端会话与审计
    ├── app/llm.py ───────── LLM 适配层（OpenAI 兼容 / Anthropic 双协议）
    ├── app/crypto.py ────── 主密码哈希、凭证加解密、多管理员密钥包装
@@ -84,7 +84,7 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 | 巡检监控 | 巡检中心、性能监控、故障剧本 |
 | 配置拓扑 | 配置管理、拓扑图 |
 | 告警报表 | 告警中心（带未读角标）、报表中心、知识库 |
-| 系统 | 审计日志、系统设置 |
+| 系统 | 日志、审计日志、系统设置 |
 
 ### 智能运维工作台三区
 
@@ -168,18 +168,19 @@ target_interface/target_context, verification_commands)`——它不执行变更
 这一明细，不解析回答文本；对话区展开详情只给摘要与关键字段，完整回显在
 终端与审计中核对。
 
-### 命令策略与序列审批（v1.5.0）
+### 命令策略与序列审批（v1.5 起，v1.7 风险分级）
 
 手动命令、Agent、巡检模板、剧本与配置下发共用
-`app/command_policy.py` 作为单一事实源：只读白名单与管道过滤、危险清单、
+`app/command_policy.py` 作为单一事实源：只读白名单与管道过滤、风险分级清单、整段配置解析（`parse_config_text`：注释/提示符/行号/回显头剥离，存疑行标出）、
 四厂商提示符视图判定、常用命令—视图规则、序列规范化/自动补全、校验命令
 与回退序列生成都在这里，不再各处复制清单。
 
 | 分级 | 判定 | 处理 |
 |---|---|---|
 | `readonly` | display/show/ping/tracert/traceroute，且管道段仅为 include/exclude/begin/count/section | 直接执行，不建单，写审计 |
-| `change` | 其余变更命令或完整序列 | 规范化为完整序列后建 `pending` 单；批准后同会话逐行执行 |
-| `dangerous` | reload/reboot/format/erase/delete/reset 等，或重定向、管道到变更/危险、拼接、命令替换 | 直接拦截、不建单，提示原因与等价安全写法 |
+| `change`（低/中风险） | 常规配置变更（接口/VLAN/路由/ACL 等）与描述/sysname/保存等小影响变更 | 建待审批单，逐行风险标签，批准后按序执行 |
+| `change`（高风险） | reload/reboot、删/擦普通文件、覆盖启动配置、删路由协议、关远程管理、拼接/重定向/管道到变更 | 建待审批单，批准时二次确认（已知风险） |
+| `dangerous`（灾难级） | format、factory-reset、reset saved-configuration、删启动配置/系统镜像、clear configuration、initialize、控制字符 | 硬拦截、不建单，对话区明示原因与本地控制台替代路径 |
 | `needs_input` | 裸 `ip address/shutdown` 等缺目标接口/上下文 | 事前拦截、不建单，返回建议序列与缺失字段，绝不编造接口 |
 
 ```
@@ -211,7 +212,7 @@ target_interface/target_context, verification_commands)`——它不执行变更
 
 ```
 前端创建任务（标题+配置片段+目标设备）
-  → deploy.validate_config 拦截危险命令（reload/format/erase 等）
+  → deploy.validate_config 拦截灾难级命令（format/恢复出厂/删启动配置），高风险警告标注
   → 管理员输入「确认下发」二次确认（路由层校验）
   → 逐台：backup_one 存回滚点 → transport.send_config 下发
           → 拉当前配置与回滚点 diff + 逐行校验下发行是否生效
@@ -236,9 +237,9 @@ target_interface/target_context, verification_commands)`——它不执行变更
 2. **命令白名单**（`command_policy`）：模型自由生成的只读命令首词须在
    `display/show/ping/tracert/traceroute` 内；管道只允许
    include/exclude/begin/count/section 过滤段逐段校验，重定向、拼接、
-   命令替换与管道到变更/危险命令一律拦截并审计。
+   命令替换与管道到变更按高风险走审批，灾难级硬拦截并记录日志。
 3. **命令分级审批**（`approvals.classify_command`）：工作台手动命令与 Agent 提案
-   同一口径——只读直达、变更待批、危险与命令拼接直接拦截；只读角色不可提案/审批
+   同一口径——只读直达、变更待批（高风险二次确认）、灾难级硬拦截可见、拼接拆行审批；只读角色不可提案/审批
    （后端 403）；审批单默认 30 分钟过期。批量下发仍走 deploy 门禁，两条通道互不替代。
 4. **凭证与权限**：设备密码、云端 API Key 以主密码派生密钥 Fernet 加密存储，
    明文只在服务端内存会话中短暂存在；服务只监听 127.0.0.1；
@@ -311,3 +312,18 @@ Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、�
 `tests/test_v150_regression.py` 14 个：S5700 三个真机失败夹具、模拟改 IP
 序列审批/校验/回退、失败停行、老单兼容、终端字节流、Agent 质量与 DOM 冒烟）。改解析器、白名单、协议适配、
 下发/合规/剧本/审批分级判定逻辑时必须同步补/改用例。
+
+
+## 平台日志（v1.7）
+
+`app/platform_log.py` + SQLite 表 `platform_logs`：结构化事件（时间、级别、
+类型、操作者、设备、摘要、详情 JSON、关联类型/ID、耗时 ms），覆盖命令
+执行、审批（提案/批准/拒绝/过期/执行结果）、报错与异常堆栈、登录权限、
+模型调用（提供方/模型/耗时/成败，不记 Key 与完整提示词）、配置变更、
+系统启停。既有 `db.audit()` 自动镜像汇入，关键路径显式 `record()` 补
+结构化详情；密码/Key/community 落库前脱敏。接口 `GET /api/logs`
+（筛选分页，管理员全量、只读仅本人）、`GET /api/logs/export`
+（JSON/CSV，字段稳定供调优）、`POST /api/logs/cleanup`（管理员）；
+保留策略设置 `log_retention_days`（默认 90）/ `log_max_rows`
+（默认 50000），启动与手动清理时按策略删除最旧。审计日志保留人读流水，
+与平台日志分工不重复造。

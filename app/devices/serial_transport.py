@@ -735,7 +735,11 @@ class MockConsoleStream(ByteStream):
                 r"eth-trunk|qos|traffic|classifier|behavior|policy|"
                 r"route-policy|ip-prefix|prefix-list|static|name|mode|"
                 r"peer|network|area|import-route|default-route|gateway|"
-                r"dns|domain|clock|info-center|logbuffer|header|banner)\b",
+                r"dns|domain|clock|info-center|logbuffer|header|banner|"
+                r"protocol|transport|idle-timeout|screen-length|"
+                r"history-command|user|service-type|password|"
+                r"gateway-list|dns-list|lease|option|ssh|stelnet|telnet|"
+                r"radius-server|hwtacacs-server|undo)\b",
                 line)
             if not known_config:
                 self._enqueue("            ^\r\n"
