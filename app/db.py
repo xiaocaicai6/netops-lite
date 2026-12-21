@@ -264,6 +264,26 @@ CREATE TABLE IF NOT EXISTS console_captures (
     analysis_json TEXT DEFAULT '',
     created_by TEXT DEFAULT ''
 );
+-- ===== 命令审批（智能运维工作台）新增表 =====
+CREATE TABLE IF NOT EXISTS command_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL,
+    device_name TEXT DEFAULT '',              -- 提案时设备名快照（设备改名/删除后仍可追溯）
+    command TEXT NOT NULL,
+    classification TEXT NOT NULL DEFAULT 'change',  -- readonly | change（dangerous 直接拦截不建单）
+    source TEXT NOT NULL DEFAULT 'manual',    -- agent | manual
+    username TEXT DEFAULT '',                 -- 提出者
+    context TEXT DEFAULT '',                  -- Agent 理由 / 手动备注摘要
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | rejected | executed | failed | expired
+    approver TEXT DEFAULT '',                 -- 审批人（批准或拒绝者）
+    decided_at TEXT DEFAULT '',               -- 审批时间
+    reject_reason TEXT DEFAULT '',
+    output TEXT DEFAULT '',                   -- 执行回显（截断保存）
+    error TEXT DEFAULT '',                    -- 执行失败原因
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
+    executed_at TEXT DEFAULT ''
+);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -322,6 +342,8 @@ DEFAULT_SETTINGS = {
     "opt_rx_crit": "-28",
     # 知识库 embedding 模型（Ollama）
     "kb_embedding_model": "nomic-embed-text",
+    # 命令审批：pending 单过期时长（分钟），查询时惰性判定
+    "approval_expire_minutes": "30",
 }
 
 
@@ -368,6 +390,18 @@ def execute(sql: str, params=()) -> int:
             cur = conn.execute(sql, params)
             conn.commit()
             return cur.lastrowid
+        finally:
+            conn.close()
+
+
+def execute_rowcount(sql: str, params=()) -> int:
+    """执行写 SQL 并返回受影响行数（条件更新抢占状态时用）。"""
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur.rowcount
         finally:
             conn.close()
 

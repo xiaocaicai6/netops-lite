@@ -25,7 +25,8 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
    ├── app/kb.py ────────── 知识库（PDF/TXT/MD 切块，向量/BM25 检索）
    ├── app/reports.py ───── 周报/月报汇总与导出
    ├── app/monitor.py ───── 流量（CLI 计数器差值）/光功率监控
-   ├── app/agent.py ─────── 对话 Agent（只读工具 + 白名单 + 知识库引用）
+   ├── app/agent.py ─────── 对话 Agent（只读工具 + propose_command 变更提案 + 白名单 + 知识库引用）
+   ├── app/approvals.py ─── 命令分级与审批（只读直达/变更待批/危险拦截，工作台与 Agent 共用）
    ├── app/console_service.py Console 捕获/开局/密码恢复/终端会话与审计
    ├── app/llm.py ───────── LLM 适配层（OpenAI 兼容 / Anthropic 双协议）
    ├── app/crypto.py ────── 主密码哈希、凭证加解密、多管理员密钥包装
@@ -48,17 +49,18 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 |---|---|---|
 | `run.py` | 启动入口：端口（`NETOPS_PORT`）、监听 127.0.0.1、开浏览器 | 监听地址是安全决定，不要改 0.0.0.0 |
 | `app/main.py` | 全部 HTTP 接口、双角色鉴权/登录锁定/session、设置读写、整站备份恢复 | 新接口加在这里；写操作走 require_admin 并写审计 |
-| `app/db.py` | 建表与数据访问（含 Console 会话/捕获表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单 |
+| `app/db.py` | 建表与数据访问（含 Console 会话/捕获表、`command_approvals` 审批单表）、老库加列迁移（MIGRATION_COLUMNS） | 数据目录由 `NETOPS_DATA_DIR` 决定，默认 `data/`；新列走迁移清单，新表用 `CREATE TABLE IF NOT EXISTS` 老库自动建 |
 | `app/scheduler.py` | 定时计划计算与到期执行（防重复、无密钥跳过留痕） | 凭证密钥由管理员登录后驻留内存传入 |
 | `app/alerts.py` | 告警产生/去重/恢复、SMTP 与四种 Webhook 通知 | 通知失败不抛异常；内网地址不走代理 |
 | `app/compliance.py` | 合规规则种子与判定（剔除否定/注释行防误判） | seed 不覆盖用户改过的规则 |
-| `app/deploy.py` | 下发门禁全流程 | **变更红线所在**：大模型只有 draft_config，无执行权 |
+| `app/deploy.py` | 下发门禁全流程 + 危险命令清单（`dangerous_command_label`） | **批量变更红线所在**：大模型只有 draft_config，无执行权；危险清单与 approvals 共用同一份 |
 | `app/playbooks.py` | 剧本定义与判定 | 参数白名单校验防命令注入；判定不了降级 info 不误报 |
 | `app/kb.py` | 文档切块、Ollama embedding / BM25 双路检索 | 无 Ollama 自动降级并标记 embed_status |
 | `app/monitor.py` | 流量差值采样、光功率采集与告警 | 计数器回绕记 0 并注明 |
 | `app/crypto.py` | PBKDF2 主密码哈希、主密码派生 Fernet 密钥、凭证加解密 | 改派生参数会让已存凭证解不开，慎改 |
 | `app/inspection.py` | 线程池并发巡检、规则判定（阈值/异常分级）、LLDP 拓扑构建 | 阈值默认值与设置页联动 |
-| `app/agent.py` | 工具定义与实现、白名单校验、Agent 工具调用循环 | **只读红线所在**，见下 |
+| `app/agent.py` | 工具定义与实现、白名单校验、Agent 工具调用循环、`tool_calls` 明细组装 | **只读红线所在**，见下；变更只能经 `propose_command` 建审批单 |
+| `app/approvals.py` | 命令三级分级、审批单建单/批准执行/拒绝/惰性过期、工作台设备状态摘要 | **单条变更红线所在**：分级口径单一事实源（复用 agent 白名单 + deploy 危险清单，不复制清单）；全部动作写审计 |
 | `app/llm.py` | 提供方配置解析、双协议请求/响应转换、测试连接、Key 掩码 | 新提供方优先走 OpenAI 兼容协议 |
 | `app/devices/transport.py` | Transport 抽象：run_command（只读）/ send_config（变更，仅下发流程） | 上层只依赖接口；按 connection_type 选 SSH/Serial/Mock |
 | `app/console_service.py` | Console 捕获、开局向导、密码恢复、终端录制与审计 | 最高权限通道：仅管理员、独占锁、空闲超时、密码脱敏 |
@@ -67,7 +69,44 @@ app/main.py ── FastAPI 路由层（双角色鉴权/登录锁定、参数校�
 | `app/devices/templates.py` | 厂商 → netmiko 类型 + 各采集项只读命令 | 新厂商从这里加 |
 | `app/devices/parsers.py` | CPU/内存/接口/路由/日志/LLDP/环境回显解析 | 改解析必须配测试用例 |
 | `app/devices/mock_data.py` | 3 台 SSH 演示设备 + 1 台 Console 演示机的回显与预置异常 | 演示与真机同路径，改采集逻辑要同步 |
-| `app/static/index.html` | 前端单页 14 个视图（看板/纳管/Console/巡检/配置/拓扑/监控/对话/剧本/知识库/告警/报表/审计/设置） | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
+| `app/static/index.html` | 前端单页：7 分组导航 + 组内子页签（见下「前端结构」），原 14 视图中对话并入智能运维工作台 | 无构建、无 CDN，原生 JS + SVG；只读角色隐藏写按钮 |
+
+## 前端结构（v1.2.0）
+
+导航为顶层 7 分组、组内子页签（`NAV_GROUPS` 定义，`switchView` 按视图反查所属组；
+单视图的组不显示子页签条；旧 `chat` 视图名保留为兼容别名，跳工作台对话区）：
+
+| 分组 | 子页签（视图） |
+|---|---|
+| 总览 | 总览看板 |
+| 智能运维 | 智能运维工作台（导航带待审批角标，30 秒轮询刷新） |
+| 设备 | 设备纳管、Console 直连 |
+| 巡检监控 | 巡检中心、性能监控、故障剧本 |
+| 配置拓扑 | 配置管理、拓扑图 |
+| 告警报表 | 告警中心（带未读角标）、报表中心、知识库 |
+| 系统 | 审计日志、系统设置 |
+
+### 智能运维工作台三区
+
+顶部：当前设备选择、连接状态、设备状态摘要（`GET /api/workbench/device-status/{id}`：
+在线状态/最后在线、最近巡检 CPU/内存/异常数、该设备待审批单数；无巡检数据时字段如实为空）。
+
+- **左：Agent 对话区**（原对话助手，`view-chat` 容器并入工作台）。提问自动带当前设备
+  上下文；回答下方按 `tool_calls` 明细逐条渲染工具卡片：工具名、命令、状态色
+  （成功绿/待审批黄/拦截·无权·失败红）、结果摘要（可展开）、提案卡的审批单号与
+  「去审批」按钮（定位右侧队列对应单）。
+- **右上：终端区**。SSH 设备显示命令转录流（手动命令与 Agent 只读/提案动作按时间
+  追加，Agent 结果为摘要截断）；Console 设备显示交互终端，与「设备 → Console 直连」
+  页**共享同一条 WebSocket 串口会话**（`consoleWs` + `consoleTermOwner` 标记归属，
+  同一串口不能双占，两处输出同步，切到其他设备时提示会话冲突、需先断开）。
+  终端下方是手动命令框，经 `POST /api/workbench/exec` 走服务端分级审批；
+  串口被终端占用期间手动命令不能同时执行，界面有提示。
+- **右下：状态与审批区**。待审批队列（可切换当前设备/全部设备）+ 最近已处理；
+  管理员可批准（批准即执行并回显结果）/拒绝（可填理由），只读角色只能看。
+
+布局：宽屏左右分栏（对话 | 终端+审批上下叠），窄屏（媒体查询断点）切换为
+「对话 / 终端 / 状态与审批」三页签，状态与审批页签带待审批角标。
+状态色统一口径：成功绿、警告橙、危险红、待审批黄、信息蓝。
 
 ## 核心数据流
 
@@ -91,7 +130,8 @@ Console 设备与 SSH 设备共用同一 Transport 接口：串口层先经登�
 同一串口独占锁定，终端/捕获/巡检冲突时明确报错。交互终端走 WebSocket raw 通道，
 不经 Agent 白名单（管理员直连），但全程录制审计、密码脱敏、空闲超时断开；
 Agent 与巡检经 Console 时仍只走 run_command 白名单与模板命令，
-配置变更仍只能经 deploy 下发门禁或开局向导的确认流程。
+单条配置变更经命令审批批准后走同一串口通道执行，批量变更仍只能经 deploy 下发门禁
+或开局向导的确认流程。
 
 配置备份是独立流程：拉 `config` 模板命令回显 → 存
 `data/configs/<设备>/时间戳` 文件 → `config_backups` 表记索引；
@@ -101,17 +141,72 @@ diff 由 `difflib` 生成，前端高亮增删行。
 ### 对话排障
 
 ```
-用户提问 → main.py → agent.run_agent()
-  → llm.py 按设置页提供方组装请求（带 7 个只读工具的 schema）
+用户在工作台提问（自动带当前设备上下文） → main.py → agent.run_agent()
+  → llm.py 按设置页提供方组装请求（带 9 个工具的 schema）
   → 模型返回 tool_call → agent.py 执行对应工具 → 结果回喂模型 → 循环至最终回答
-  → 回答连同工具调用轨迹返回前端
+  → 回答连同 tool_calls 明细返回前端，渲染为工具卡片并在终端转录流留痕
 ```
 
-工具：`list_devices`、`get_device_status`、`run_readonly_command`、
-`get_config`、`diff_config`、`get_topology`、`search_inspection`、`search_kb`，全部只读；
+工具共 9 个：8 个只读工具 `list_devices`、`get_device_status`、`run_readonly_command`、
+`get_config`、`diff_config`、`get_topology`、`search_inspection`、`search_kb`，
+加 1 个变更提案工具 `propose_command(device_id, command, reason)`——它不执行变更，
+只调用 `approvals.submit_command(source="agent")` 建审批单（命令实为只读时直接执行、
+危险时拦截、只读角色提案被拒），把 `kind/approval_id` 以 JSON 回喂模型，
+系统提示词要求模型如实告知「已提交审批，等待管理员批准」及单号、不得声称已执行。
 设备为 Console 连接时 run_readonly_command 自动走串口，白名单不变。
 
-### 配置下发（唯一变更通道）
+返回结构：`{reply, tool_trace, tool_calls, llm_available, citations}`。
+`tool_calls` 与旧字段 `tool_trace` 同内容，每条明细含
+`{tool/name, args, status, result_preview/output_summary, approval_id}`；
+status 取值 `ok | pending（提案待审批）| blocked（危险拦截）| forbidden（只读角色提案被拒）| error`，
+`approval_id` 仅 propose_command 建单时非空。前端工具卡片与转录流只消费这一明细，
+不解析回答文本。
+
+### 命令分级与审批（单条变更通道，v1.2.0）
+
+工作台手动命令与 Agent `propose_command` 提案共用 `approvals.submit_command`，
+分级口径单一事实源在 `app/approvals.py`（不复制清单：只读判定复用
+`agent.validate_readonly_command`，危险判定复用 `deploy.dangerous_command_label`）：
+
+| 分级 | 判定 | 处理 |
+|---|---|---|
+| `readonly` | 首词 display/show/ping/tracert/traceroute 且无变更关键词/拼接符号 | 直接经 `transport.run_command` 执行，不建单，写审计 |
+| `change` | 其余单条命令（system-view、vlan、interface、shutdown、save 等） | 建 `pending` 审批单；管理员批准后经 `transport.send_config([command])` 执行（与下发同一传输通道），拒绝不执行 |
+| `dangerous` | 命中危险清单（reload/reboot/format/erase/delete/reset/write erase 等），或含 `; & \| > < \` $` 等多命令/管道/重定向符号，或空/超长（>500 字符） | 直接拦截、不建单，写审计 |
+
+```
+手动命令 POST /api/workbench/exec ┐
+Agent propose_command 提案        ┴→ approvals.submit_command 分级
+  → readonly: 执行返回 {kind:"executed", output}
+  → change:   建单返回 {kind:"pending", approval_id}（只读角色提案 403 + 审计）
+  → dangerous: 返回 {kind:"blocked", reason}
+管理员 POST /api/approvals/{id}/approve → 状态 pending→approved（抢占防重复批准）
+  → 执行 → executed / failed（回显截断存单据）；reject → rejected
+过期：pending 超 expires_at（默认 30 分钟，设置 approval_expire_minutes，1–1440）
+  在查询/审批时惰性标 expired 并审计，过期单不可批准、需重新提案
+```
+
+审批单表 `command_approvals`：`id、device_id、device_name（提案时快照）、command、
+classification、source（agent/manual）、username（提出者）、context（Agent 理由/备注，
+截断 2000 字）、status（pending/approved/rejected/executed/failed/expired）、
+approver、decided_at、reject_reason、output（回显截断保存）、error、
+created_at、expires_at、executed_at`。老库启动时自动建表。
+
+API 概要（均需登录；批准/拒绝需管理员，只读角色可执行只读命令与查看队列）：
+
+| 接口 | 说明 |
+|---|---|
+| `POST /api/workbench/exec`、`POST /api/approvals` | 统一命令入口（同一分级逻辑与返回结构 `kind=executed/pending/blocked/failed`） |
+| `GET /api/approvals?status=&device_id=&limit=` | 审批单列表（含 pending_count） |
+| `GET /api/approvals/{id}` | 单据详情 |
+| `POST /api/approvals/{id}/approve` | 批准并立即执行（仅管理员；非 pending 返回 409） |
+| `POST /api/approvals/{id}/reject` | 拒绝，可带 reason（仅管理员；非 pending 返回 409） |
+| `GET /api/workbench/device-status/{device_id}` | 工作台设备状态摘要（在线/最近巡检/待审批数） |
+
+限制：审批是单条命令、无跨单上下文（多行配置逐条提案或走批量下发）；
+提案/批准/拒绝/执行/拦截/过期全部写 `audit_logs`。
+
+### 配置下发（批量变更通道）
 
 ```
 前端创建任务（标题+配置片段+目标设备）
@@ -132,20 +227,24 @@ diff 由 `difflib` 生成，前端高亮增删行。
 
 ## 只读红线如何落地
 
-三层防线，改代码时不要削弱任何一层：
+四层防线，改代码时不要削弱任何一层：
 
-1. **工具层**：Agent 只有只读工具，没有任何写设备配置的工具；
+1. **工具层**：Agent 只有只读工具 + `propose_command` 提案工具，没有任何
+   直接写设备配置的工具——变更提案必须经管理员在审批队列批准才执行；
    巡检/备份命令全部来自 `templates.py` 的只读模板。
 2. **命令白名单**（`agent.validate_readonly_command`）：模型自由生成的命令
    必须同时满足——首词在 `display/show/ping/tracert/traceroute` 内、
    不含变更关键词（system-view、configure、undo、reset、save、delete 等）、
    不含管道/重定向/命令拼接符号（`; & | > < \`` 等）。不满足直接拦截，
    不下发设备，并把拦截记入审计日志。
-3. **凭证与权限**：设备密码、云端 API Key 以主密码派生密钥 Fernet 加密存储，
+3. **命令分级审批**（`approvals.classify_command`）：工作台手动命令与 Agent 提案
+   同一口径——只读直达、变更待批、危险与命令拼接直接拦截；只读角色不可提案/审批
+   （后端 403）；审批单默认 30 分钟过期。批量下发仍走 deploy 门禁，两条通道互不替代。
+4. **凭证与权限**：设备密码、云端 API Key 以主密码派生密钥 Fernet 加密存储，
    明文只在服务端内存会话中短暂存在；服务只监听 127.0.0.1；
-   建议设备侧再开只读账号，形成第四层。
+   建议设备侧再开只读账号，形成第五层。
 
-每次命令执行与拦截、登录、巡检、备份、设置变更都写 `audit_logs`。
+每次命令执行与拦截、审批提案/批准/拒绝/过期、登录、巡检、备份、设置变更都写 `audit_logs`。
 
 ## LLM 双协议适配
 
@@ -173,11 +272,13 @@ diff 由 `difflib` 生成，前端高亮增删行。
 3. 前端台账表单的厂商下拉加选项（`app/static/index.html`）。
 4. `tests/test_core.py` 加解析用例，跑通全部测试再提交。
 
-### 新增只读工具
+### 新增 Agent 工具
 
 在 `app/agent.py` 里：写工具实现函数 → 注册进 `TOOLS_IMPL` →
 在 `TOOLS_SCHEMA` 加 schema（名称、描述、参数）。
-工具内若要下发设备命令，必须先过 `validate_readonly_command` 并写审计。
+工具内若要下发设备命令，只读命令必须先过 `validate_readonly_command` 并写审计；
+变更命令不得直接执行，只能经 `approvals.submit_command` 建审批单。
+新增工具还要在前端 `TOOL_LABEL` 加中文名，工具卡片才能正确显示。
 
 ### 调巡检规则/阈值
 
@@ -190,8 +291,10 @@ diff 由 `difflib` 生成，前端高亮增删行。
 python -m unittest discover -s tests -v
 ```
 
-覆盖（142 个用例）：回显解析器、白名单、加密、巡检规则与模板、
+覆盖（160 个用例）：回显解析器、白名单、加密、巡检规则与模板、
 调度计算、扫描/导入/探活、告警去重与通知格式、合规判定、下发+回滚全流程、
 6 剧本判定、知识库导入检索、报表汇总、流量差值、光功率告警、
-Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，以及 socat 虚拟串口对上的真实 pyserial 通道。改解析器、白名单、协议适配、
-下发/合规/剧本判定逻辑时必须同步补/改用例。
+Anthropic 协议转换与 tool_use 解析；Console 四厂商登录状态机、提示符/分页、波特率探测、串口独占锁、开局命令、开机日志规则、Console API/终端权限，socat 虚拟串口对上的真实 pyserial 通道；以及命令分级与审批全流程
+（`tests/test_approvals.py` 18 个：三级分级、建单/批准执行/拒绝/过期、只读角色 403、
+危险拦截、审计、Agent propose_command 与 tool_calls 明细）。改解析器、白名单、协议适配、
+下发/合规/剧本/审批分级判定逻辑时必须同步补/改用例。

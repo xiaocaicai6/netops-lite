@@ -22,7 +22,8 @@ from fastapi import (FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from . import __version__, agent, console_service, crypto, db, inspection, llm
+from . import (__version__, agent, approvals, console_service, crypto, db,
+               inspection, llm)
 from .devices import mock_data as mock_data_module
 from .devices.mock_data import MOCK_DEVICES
 from .devices.templates import ITEM_LABELS, VENDORS, vendor_commands
@@ -1375,6 +1376,87 @@ def chat(body: ChatBody, request: Request):
     return agent.run_agent(ctx, body.history, body.message)
 
 
+# ------------------------------------------------------------------ 命令审批与工作台
+# 分级口径见 app/approvals.py：只读直达执行、变更建 pending 单待管理员批准、
+# 危险直接拦截。只读角色可执行只读命令与查看队列，变更提案/批准/拒绝需管理员。
+
+class ApprovalSubmitBody(BaseModel):
+    device_id: int
+    command: str
+    source: str = "manual"          # agent | manual
+    context: str = ""               # Agent 理由 / 手动备注
+
+
+class ApprovalRejectBody(BaseModel):
+    reason: str = ""
+
+
+def _approval_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except approvals.ApprovalError as e:
+        raise HTTPException(e.status, e.detail) from e
+
+
+def _submit_command(body: ApprovalSubmitBody, request: Request):
+    sess = current_session(request)
+    return _approval_call(
+        approvals.submit_command, body.device_id, body.command,
+        source=body.source, context=body.context,
+        username=sess["username"], role=sess.get("role") or "readonly",
+        fernet_key=sess.get("fernet_key"))
+
+
+@app.post("/api/approvals")
+def create_approval(body: ApprovalSubmitBody, request: Request):
+    """命令统一入口：只读直接执行返回 output（不建单）；变更建 pending 单；
+    危险拦截。返回 kind=executed/pending/blocked/failed（见 approvals）。"""
+    return _submit_command(body, request)
+
+
+@app.post("/api/workbench/exec")
+def workbench_exec(body: ApprovalSubmitBody, request: Request):
+    """工作台手动命令入口，与 POST /api/approvals 同一分级逻辑与返回结构。"""
+    return _submit_command(body, request)
+
+
+@app.get("/api/approvals")
+def list_approvals(request: Request, status: str | None = None,
+                   device_id: int | None = None, limit: int = 100):
+    current_session(request)
+    return _approval_call(approvals.list_approvals, status=status,
+                          device_id=device_id, limit=limit)
+
+
+@app.get("/api/approvals/{approval_id}")
+def get_approval(approval_id: int, request: Request):
+    current_session(request)
+    return _approval_call(approvals.get_approval, approval_id)
+
+
+@app.post("/api/approvals/{approval_id}/approve")
+def approve_approval(approval_id: int, request: Request):
+    sess = require_admin(request)
+    return _approval_call(approvals.approve, approval_id,
+                          username=sess["username"],
+                          fernet_key=sess.get("fernet_key"))
+
+
+@app.post("/api/approvals/{approval_id}/reject")
+def reject_approval(approval_id: int, request: Request,
+                    body: ApprovalRejectBody | None = None):
+    sess = require_admin(request)
+    return _approval_call(approvals.reject, approval_id,
+                          username=sess["username"],
+                          reason=(body.reason if body else ""))
+
+
+@app.get("/api/workbench/device-status/{device_id}")
+def workbench_device_status(device_id: int, request: Request):
+    current_session(request)
+    return _approval_call(approvals.device_status, device_id)
+
+
 @app.get("/api/llm/status")
 def llm_status(request: Request):
     sess = current_session(request)
@@ -1453,6 +1535,7 @@ class SettingsBody(BaseModel):
     opt_rx_crit: float | None = None
     kb_embedding_model: str | None = None
     console_idle_timeout_min: int | None = None
+    approval_expire_minutes: int | None = None
 
 
 def _console_idle_setting(settings: dict) -> int:
@@ -1497,6 +1580,8 @@ def get_settings(request: Request):
             "opt_rx_crit": float(s.get("opt_rx_crit") or -28),
             "kb_embedding_model": s.get("kb_embedding_model", "nomic-embed-text"),
             "console_idle_timeout_min": _console_idle_setting(s),
+            "approval_expire_minutes": int(
+                float(s.get("approval_expire_minutes") or 30)),
         },
     }
 

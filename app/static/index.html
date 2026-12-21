@@ -107,6 +107,86 @@
   .console-step { border: 1px solid #f0f0f0; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
   .console-step .step-warning { color: #cf1322; background: #fff1f0; border: 1px solid #ffa39e;
     border-radius: 6px; padding: 8px 10px; margin: 8px 0; font-size: 13.5px; line-height: 1.6; }
+  /* ===== 导航分组 + 子页签 ===== */
+  .nav-group { padding: 11px 20px; cursor: pointer; font-size: 14.5px; color: #c9d4e0;
+    display: flex; justify-content: space-between; align-items: center; border-left: 3px solid transparent; }
+  .nav-group:hover { background: rgba(255,255,255,.08); }
+  .nav-group.active { background: #1668dc; color: #fff; border-left-color: #69b1ff; font-weight: 600; }
+  .nav-group .badge { background: #f5222d; }
+  .nav-group .badge.badge-pending { background: #d48806; }
+  .subtabs { display: none; gap: 4px; flex-wrap: wrap; margin-bottom: 16px;
+    border-bottom: 2px solid #e4e7ec; padding-bottom: 0; }
+  .subtabs.show { display: flex; }
+  .subtab { padding: 8px 16px; cursor: pointer; font-size: 14px; color: #555;
+    border-bottom: 2px solid transparent; margin-bottom: -2px; display: flex; gap: 6px; align-items: center; }
+  .subtab:hover { color: #1668dc; }
+  .subtab.active { color: #1668dc; border-bottom-color: #1668dc; font-weight: 600; }
+  .subtab .badge { display: none; }
+  /* ===== 状态色（统一口径：成功绿/警告橙/危险红/待审批黄/信息蓝） ===== */
+  .tag-pending { background: #fffbe6; color: #ad6800; border: 1px solid #ffe58f; }
+  .tag-info { background: #f0f5ff; color: #1668dc; border: 1px solid #adc6ff; }
+  .tag-change { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; }
+  /* ===== 智能运维工作台 ===== */
+  .wb-topbar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .wb-topbar select { width: 320px; max-width: 100%; }
+  .wb-status-summary { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; font-size: 13.5px; }
+  .wb-status-summary b { font-size: 15px; }
+  .wb-grid { display: grid; grid-template-columns: minmax(360px, 5fr) minmax(420px, 7fr);
+    gap: 16px; align-items: start; }
+  .wb-right { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .wb-right .card, .wb-pane-chat.card { margin-bottom: 0; }
+  .wb-tabs { display: none; }
+  .wb-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  #view-workbench #chat-box { height: 54vh; min-height: 320px; }
+  .msg.assistant { flex-direction: column; align-items: flex-start; }
+  .tool-card { width: 100%; max-width: 96%; background: #fff; border: 1px solid #e4e7ec;
+    border-left: 4px solid #1668dc; border-radius: 8px; padding: 10px 12px; margin: 6px 0 2px; font-size: 13.5px; }
+  .tool-card.st-pending { border-left-color: #faad14; }
+  .tool-card.st-blocked, .tool-card.st-error, .tool-card.st-forbidden { border-left-color: #f5222d; }
+  .tool-card.st-ok, .tool-card.st-executed { border-left-color: #52c41a; }
+  .tool-card code { font-family: Consolas, monospace; background: #f5f5f5; padding: 1px 6px;
+    border-radius: 4px; word-break: break-all; }
+  .tool-card details { margin-top: 6px; }
+  .tool-card summary { cursor: pointer; color: #666; font-size: 12.5px; }
+  .tool-card pre { margin-top: 6px; max-height: 260px; overflow: auto; }
+  .term-box { background: #0c0c0c; color: #d6deeb; border-radius: 8px; padding: 12px 14px;
+    overflow-y: auto; font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+    font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; outline: none; }
+  #wb-transcript { height: 340px; }
+  #wb-console-term { height: 340px; cursor: text; }
+  #wb-console-term:focus { box-shadow: 0 0 0 2px #1668dc inset; }
+  #wb-console-term .term-cursor { display: inline-block; width: 8px; height: 15px; background: #d6deeb;
+    vertical-align: text-bottom; animation: term-blink 1.1s steps(1) infinite; }
+  .wb-cmd-row { display: flex; gap: 8px; margin-top: 10px; }
+  .wb-cmd-row input { flex: 1; font-family: Consolas, monospace; }
+  .approval-card { border: 1px solid #ffe58f; border-left: 4px solid #faad14; background: #fffdf5;
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; font-size: 13.5px; line-height: 1.7; }
+  .approval-card.highlight { box-shadow: 0 0 0 3px #faad14; }
+  .approval-card code { font-family: Consolas, monospace; background: #f5f5f5; padding: 1px 6px;
+    border-radius: 4px; word-break: break-all; }
+  .approval-history-item { border-bottom: 1px solid #f0f0f0; padding: 8px 2px; font-size: 13.5px; line-height: 1.7; }
+  .approval-history-item code { font-family: Consolas, monospace; background: #f5f5f5;
+    padding: 1px 6px; border-radius: 4px; word-break: break-all; }
+  /* 窄屏（<1100px）：分栏放不下对话+终端，改为页签切换三区 */
+  @media (max-width: 1099px) {
+    .wb-tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 2px solid #e4e7ec; }
+    .wb-tab { padding: 8px 16px; cursor: pointer; font-size: 14px; color: #555;
+      border-bottom: 2px solid transparent; margin-bottom: -2px; }
+    .wb-tab.active { color: #1668dc; border-bottom-color: #1668dc; font-weight: 600; }
+    .wb-grid { grid-template-columns: 1fr; }
+    .wb-right { display: contents; }
+    .wb-grid[data-wb-tab="chat"] .wb-pane-term,
+    .wb-grid[data-wb-tab="chat"] .wb-pane-status,
+    .wb-grid[data-wb-tab="term"] .wb-pane-chat,
+    .wb-grid[data-wb-tab="term"] .wb-pane-status,
+    .wb-grid[data-wb-tab="status"] .wb-pane-chat,
+    .wb-grid[data-wb-tab="status"] .wb-pane-term { display: none; }
+  }
+  @media (max-width: 760px) {
+    .sidebar { width: 150px; }
+    .main { padding: 14px; }
+    .wb-topbar select { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -130,23 +210,17 @@
     <div class="sidebar">
       <div class="logo">网络智能运维助手<small>单机版 · 只读优先 · 下发需确认</small></div>
       <div class="who" id="who-box">—</div>
-      <div class="nav-item active" data-view="dashboard">总览看板</div>
-      <div class="nav-item" data-view="devices">设备纳管</div>
-      <div class="nav-item" data-view="console">Console 直连</div>
-      <div class="nav-item" data-view="inspection">巡检中心</div>
-      <div class="nav-item" data-view="config">配置管理</div>
-      <div class="nav-item" data-view="topology">拓扑图</div>
-      <div class="nav-item" data-view="monitor">性能监控</div>
-      <div class="nav-item" data-view="chat">对话助手</div>
-      <div class="nav-item" data-view="playbooks">故障剧本</div>
-      <div class="nav-item" data-view="kb">知识库</div>
-      <div class="nav-item" data-view="alerts"><span>告警中心</span><span class="badge" id="alert-badge">0</span></div>
-      <div class="nav-item" data-view="reports">报表中心</div>
-      <div class="nav-item" data-view="audit">审计日志</div>
-      <div class="nav-item" data-view="settings">系统设置</div>
+      <div class="nav-group active" data-group="overview"><span>总览</span></div>
+      <div class="nav-group" data-group="workbench"><span>智能运维</span><span class="badge badge-pending" id="wb-pending-badge" title="待审批单">0</span></div>
+      <div class="nav-group" data-group="devices"><span>设备</span></div>
+      <div class="nav-group" data-group="inspect"><span>巡检监控</span></div>
+      <div class="nav-group" data-group="config"><span>配置拓扑</span></div>
+      <div class="nav-group" data-group="alerts"><span>告警报表</span><span class="badge" id="alert-badge">0</span></div>
+      <div class="nav-group" data-group="system"><span>系统</span></div>
       <div class="nav-item" onclick="doLogout()">退出登录</div>
     </div>
     <div class="main">
+      <div class="subtabs" id="subtabs"></div>
 
       <!-- ===== 总览看板 ===== -->
       <div class="view active" id="view-dashboard">
@@ -159,7 +233,7 @@
             <button class="btn-ghost write-only" onclick="loadDemo(this)">载入演示设备（3 台模拟设备）</button>
             <button class="btn-ghost write-only" onclick="healthCheck(this)">手动探活</button>
             <button class="btn-ghost" onclick="switchView('alerts')">查看告警中心</button>
-            <button class="btn-ghost" onclick="switchView('chat')">问问对话助手</button>
+            <button class="btn" onclick="switchView('workbench')">进入智能运维工作台</button>
           </div>
           <p class="muted" style="margin-top:10px">没接真设备也能先用演示模式体验完整流程：载入演示设备 → 一键巡检 → 看报告与拓扑 → 配置备份两次后看 diff。</p>
         </div>
@@ -501,18 +575,99 @@
         </div>
       </div>
 
-      <!-- ===== 对话助手 ===== -->
-      <div class="view" id="view-chat">
-        <h2>对话助手（只读工具 · 引用真实回显）</h2>
+      <!-- ===== 智能运维工作台（对话助手并入此处） ===== -->
+      <div class="view" id="view-workbench">
+        <h2>智能运维工作台</h2>
         <div class="card">
-          <div id="chat-box"></div>
-          <div class="row" style="margin-top:10px">
-            <input id="chat-input" placeholder="例如：核心交换机现在健康吗？/ 哪台设备错包最严重？/ 拓扑是什么样的？" style="flex:1"
-                   onkeydown="if(event.key==='Enter')sendChat()">
-            <button class="btn" onclick="sendChat()" id="btn-chat">发送</button>
-            <button class="btn-ghost" onclick="clearChat()">清空对话</button>
+          <div class="wb-topbar">
+            <label style="margin:0">当前设备</label>
+            <select id="wb-device" onchange="onWorkbenchDeviceChange()"></select>
+            <span id="wb-conn-state"><span class="dot dot-unknown"></span>未选择设备</span>
+            <span style="flex:1"></span>
+            <button class="btn-ghost btn-sm" onclick="switchView('playbooks')">故障剧本</button>
+            <button class="btn-ghost btn-sm" onclick="switchView('kb')">知识库</button>
+            <button class="btn-ghost btn-sm" onclick="loadWorkbench(this)">刷新状态</button>
           </div>
-          <p class="muted" style="margin-top:8px">助手只能执行 display/show/ping 等只读命令，变更命令会被服务端拦截并记入审计日志；回答引用知识库时会标注来源文档。</p>
+          <div id="wb-no-device" style="display:none;margin-top:12px">
+            <div class="info-banner" style="margin:0">暂无设备。先载入演示设备（3 台模拟设备，含模拟 Console）体验完整审批流，或到设备纳管添加真实设备。
+              <div class="row" style="margin-top:8px">
+                <button class="btn btn-sm write-only" onclick="loadDemo(this)">载入演示设备</button>
+                <button class="btn-ghost btn-sm" onclick="switchView('devices')">去设备纳管</button>
+              </div>
+            </div>
+          </div>
+          <div class="wb-status-summary" id="wb-status-summary"><span class="muted">选择设备后显示状态摘要…</span></div>
+        </div>
+
+        <div class="wb-tabs" id="wb-tabs">
+          <div class="wb-tab active" data-wb-tab="chat" onclick="switchWbTab('chat')">对话</div>
+          <div class="wb-tab" data-wb-tab="term" onclick="switchWbTab('term')">终端</div>
+          <div class="wb-tab" data-wb-tab="status" onclick="switchWbTab('status')">状态与审批 <span class="badge badge-pending" id="wb-tab-pending-badge" style="background:#d48806">0</span></div>
+        </div>
+
+        <div class="wb-grid" id="wb-grid" data-wb-tab="chat">
+          <!-- 左：对话区（原对话助手，id 保留 view-chat） -->
+          <div class="card wb-pane-chat" id="view-chat">
+            <div class="row"><h3 style="margin:0;flex:1">Agent 对话</h3>
+              <button class="btn-ghost btn-sm" onclick="clearChat()">清空对话</button></div>
+            <div id="wb-llm-hint" style="display:none;margin:10px 0"></div>
+            <div class="wb-quick">
+              <button class="btn-ghost btn-sm" onclick="quickChat('当前设备现在健康吗？请查真实状态并引用证据。')">当前设备健康吗</button>
+              <button class="btn-ghost btn-sm" onclick="quickChat('最近一次巡检有哪些异常？哪台最严重？')">最近巡检异常</button>
+              <button class="btn-ghost btn-sm" onclick="quickChat('当前网络拓扑是什么样的？')">看拓扑</button>
+            </div>
+            <div id="chat-box"></div>
+            <div class="row" style="margin-top:10px">
+              <input id="chat-input" placeholder="例如：核心交换机健康吗？/ 给当前设备新建 vlan 100（变更会走审批）" style="flex:1"
+                     onkeydown="if(event.key==='Enter')sendChat()">
+              <button class="btn" onclick="sendChat()" id="btn-chat">发送</button>
+            </div>
+            <p class="muted" style="margin-top:8px">提问会自动带上当前设备上下文。Agent 只读命令直接执行并在右侧终端留痕；变更命令只能提交审批（右侧队列批准后才执行）；危险命令被服务端拦截。回答引用知识库时会标注来源。</p>
+          </div>
+
+          <div class="wb-right">
+            <!-- 右上：终端区 -->
+            <div class="card wb-pane-term">
+              <div class="row"><h3 style="margin:0;flex:1" id="wb-term-title">终端</h3>
+                <span id="wb-term-status"><span class="dot dot-unknown"></span>—</span>
+                <span id="wb-console-btns" style="display:none">
+                  <button class="btn btn-sm write-only" id="btn-wb-console-connect" onclick="connectWorkbenchConsole()">连接终端</button>
+                  <button class="btn-danger btn-sm write-only" id="btn-wb-console-disconnect" onclick="disconnectConsoleTerm()" disabled>断开</button>
+                </span>
+                <button class="btn-ghost btn-sm" onclick="clearWorkbenchTerm()">清屏</button>
+              </div>
+              <div id="wb-term-conflict" style="display:none;margin:10px 0"></div>
+              <div id="wb-transcript" class="term-box" style="margin-top:10px"></div>
+              <div id="wb-console-term" class="term-box" tabindex="0" title="点击后直接键盘输入" style="display:none;margin-top:10px"><span id="wb-console-term-output"></span><span class="term-cursor"></span></div>
+              <div class="row write-only" id="wb-console-keys" style="display:none;margin-top:10px">
+                <span class="muted">特殊键：</span>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\r','wb-console-term')">Enter</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x03','wb-console-term')">Ctrl-C</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1a','wb-console-term')">Ctrl-Z</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\t','wb-console-term')">Tab 补全</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('\x1b[A','wb-console-term')">↑ 历史</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey(' ','wb-console-term')">空格（翻页）</button>
+                <button class="btn-ghost btn-sm" onclick="sendConsoleKey('q','wb-console-term')">q（退出翻页）</button>
+              </div>
+              <div class="wb-cmd-row">
+                <input id="wb-cmd-input" placeholder="手动命令（回车执行）：只读直接执行 / 变更进审批 / 危险拦截" onkeydown="if(event.key==='Enter')execWorkbenchCommand()">
+                <button class="btn" id="btn-wb-exec" onclick="execWorkbenchCommand()">执行</button>
+              </div>
+              <p class="muted" style="margin-top:8px" id="wb-term-hint">手动命令经服务端分级：display/show/ping 等只读直接执行；变更命令生成审批单、批准后才下发；reload/format 等危险命令直接拦截。只读角色可执行只读命令，变更提案会被拒绝。</p>
+            </div>
+
+            <!-- 右下：状态与审批区 -->
+            <div class="card wb-pane-status" id="wb-approval-card">
+              <div class="row"><h3 style="margin:0;flex:1">待审批队列 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
+                <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 显示全部设备</label>
+                <button class="btn-ghost btn-sm" onclick="loadApprovals(this)">刷新</button>
+              </div>
+              <p class="muted" style="margin:6px 0" id="wb-approval-hint"></p>
+              <div id="wb-approval-list"><p class="muted">加载中…</p></div>
+              <h3 style="margin-top:16px">最近已处理</h3>
+              <div id="wb-approval-history"><p class="muted">加载中…</p></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -699,6 +854,7 @@
             <div><label>光功率收光警告阈值 dBm（低于触发）</label><input id="set-opt-warn" type="number" step="0.1"></div>
             <div><label>光功率收光严重阈值 dBm（低于触发）</label><input id="set-opt-crit" type="number" step="0.1"></div>
             <div><label>知识库 Embedding 模型（Ollama）</label><input id="set-kb-embedding" placeholder="nomic-embed-text"></div>
+            <div><label>审批单过期时间（分钟，默认 30）</label><input id="set-approval-expire" type="number" min="1" max="1440"></div>
           </div>
         </div>
         <button class="btn write-only" onclick="saveSettings(this)">保存以上设置</button>
@@ -970,6 +1126,15 @@ let recoveryStepCache = [];
 let termAnsiLeftover = '';
 let termPendingCr = false;
 let pendingConsoleDeviceId = null;
+let consoleTermState = 'disconnected';  // disconnected | connecting | connected
+let consoleTermOwner = null;            // 'console' | 'workbench'（共享同一 WebSocket）
+let currentView = 'dashboard';
+let lastViewByGroup = {};
+let lastAlertCount = 0;
+let wbDeviceId = null;
+let wbStatusCache = null;
+let wbPollTimer = null;
+let wbTickTimer = null;
 const isAdmin = () => me.role === 'admin';
 
 function toast(msg) {
@@ -1079,6 +1244,7 @@ function refreshDeviceWidgets() {
   fillDeviceSelect('mon-device', true);
   fillDeviceSelect('playbook-device', true);
   if (typeof fillConsoleDeviceSelect === 'function') fillConsoleDeviceSelect();
+  if (typeof fillWorkbenchDevices === 'function') fillWorkbenchDevices();
 }
 
 /* ===== 鉴权 ===== */
@@ -1121,20 +1287,63 @@ function enterApp() {
   loadCompliance(); loadDeployJobs(); loadPlaybooks(); loadKbDocs();
   loadAlerts(); loadReports(); loadAudit(); loadSettings();
   refreshAlertBadge();
+  refreshApprovalBadge();
   clearInterval(alertTimer);
-  alertTimer = setInterval(refreshAlertBadge, 30000);
+  alertTimer = setInterval(() => { refreshAlertBadge(); refreshApprovalBadge(); }, 30000);
 }
-document.querySelectorAll('.nav-item[data-view]').forEach(el => {
-  el.onclick = () => switchView(el.dataset.view);
+/* 导航分组：顶层 7 组，组内子页签切换原视图；chat 为兼容别名，跳工作台对话区 */
+const NAV_GROUPS = [
+  {key: 'overview', label: '总览', views: [['dashboard', '总览看板']]},
+  {key: 'workbench', label: '智能运维', views: [['workbench', '智能运维工作台']]},
+  {key: 'devices', label: '设备', views: [['devices', '设备纳管'], ['console', 'Console 直连']]},
+  {key: 'inspect', label: '巡检监控', views: [['inspection', '巡检中心'], ['monitor', '性能监控'], ['playbooks', '故障剧本']]},
+  {key: 'config', label: '配置拓扑', views: [['config', '配置管理'], ['topology', '拓扑图']]},
+  {key: 'alerts', label: '告警报表', views: [['alerts', '告警中心'], ['reports', '报表中心'], ['kb', '知识库']]},
+  {key: 'system', label: '系统', views: [['audit', '审计日志'], ['settings', '系统设置']]},
+];
+const VIEW_GROUP = {};
+NAV_GROUPS.forEach(g => g.views.forEach(([v]) => { VIEW_GROUP[v] = g.key; }));
+VIEW_GROUP.chat = 'workbench';
+function renderSubtabs(groupKey, activeView) {
+  const group = NAV_GROUPS.find(g => g.key === groupKey);
+  const bar = $('subtabs');
+  if (!group || group.views.length <= 1) { bar.className = 'subtabs'; bar.innerHTML = ''; return; }
+  bar.className = 'subtabs show';
+  bar.innerHTML = group.views.map(([v, label]) =>
+    `<div class="subtab ${v === activeView ? 'active' : ''}" data-subtab="${v}" onclick="switchView('${v}')"><span>${label}</span>`
+    + (v === 'alerts'
+        ? `<span class="badge" id="alert-tab-badge" style="display:${lastAlertCount > 0 ? 'inline-block' : 'none'}">${lastAlertCount > 99 ? '99+' : lastAlertCount}</span>`
+        : '')
+    + '</div>').join('');
+}
+function switchGroup(groupKey) {
+  const group = NAV_GROUPS.find(g => g.key === groupKey);
+  if (!group) return;
+  switchView(lastViewByGroup[groupKey] || group.views[0][0]);
+}
+document.querySelectorAll('.nav-group[data-group]').forEach(el => {
+  el.onclick = () => switchGroup(el.dataset.group);
 });
 function switchView(name) {
-  document.querySelectorAll('.nav-item[data-view]').forEach(el =>
-    el.classList.toggle('active', el.dataset.view === name));
+  if (name === 'chat') {  // 兼容旧调用：对话助手已并入工作台
+    switchView('workbench');
+    switchWbTab('chat');
+    const input = $('chat-input'); if (input) input.focus();
+    return;
+  }
+  const groupKey = VIEW_GROUP[name];
+  if (!groupKey) { toast('未知视图：' + name); return; }
+  currentView = name;
+  lastViewByGroup[groupKey] = name;
+  document.querySelectorAll('.nav-group[data-group]').forEach(el =>
+    el.classList.toggle('active', el.dataset.group === groupKey));
+  renderSubtabs(groupKey, name);
   document.querySelectorAll('.view').forEach(el =>
     el.classList.toggle('active', el.id === 'view-' + name));
-  const loaders = {dashboard: loadDashboard, devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
+  if (name !== 'workbench') stopWorkbenchPolling();
+  const loaders = {dashboard: loadDashboard, workbench: () => loadWorkbench(), devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
     config: () => { loadBackups(); loadCompliance(); loadDeployJobs(); }, topology: () => { loadTopology(); loadOverrides(); },
-    playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
+    monitor: () => {}, playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
     audit: loadAudit, settings: () => { loadSettings(); renderSettingsSchedules(); }};
   if (loaders[name]) loaders[name]();
 }
@@ -1181,6 +1390,7 @@ async function loadDemo(btn) {
     const r = await postJson('/api/demo/load', {});
     toast(r.created ? `已载入 ${r.created} 台演示设备` : '演示设备已存在');
     await loadDevices(); loadBackups(); loadDashboard(); loadTopology();
+    if (currentView === 'workbench') loadWorkbench();
   }, '载入中…');
 }
 
@@ -1219,6 +1429,7 @@ function renderDevices() {
     <td>${String(d.tags || '').split(/[,，]/).filter(t => t.trim()).map(t => `<span class="tag tag-gray">${esc(t.trim())}</span>`).join('') || '<span class="muted">—</span>'}</td>
     <td>${esc(d.last_seen || '—')}${d.last_check ? `<div class="muted">探活 ${esc(d.last_check)}</div>` : ''}</td>
     <td><div class="row">
+      <button class="btn-ghost btn-sm" onclick="gotoWorkbench(${d.id})">工作台</button>
       ${d.connection_type === 'console' ? `<button class="btn-ghost btn-sm" onclick="gotoConsole(${d.id})">去 Console</button>` : ''}
       <button class="btn-ghost btn-sm write-only" onclick="testDevice(${d.id},this)">连通性测试</button>
       <button class="btn-ghost btn-sm write-only" onclick="backupDevice(${d.id},this)">备份</button>
@@ -2344,15 +2555,59 @@ async function loadMonitorCurves() {
   } catch (e) { toast(e.message); }
 }
 
-/* ===== 对话助手 ===== */
-function appendChat(role, text, trace, citations) {
+/* ===== Agent 对话（原对话助手，并入智能运维工作台） ===== */
+const TOOL_LABEL = {list_devices: '查询设备台账', get_device_status: '查询设备状态',
+  run_readonly_command: '执行只读命令', get_config: '读取配置备份', diff_config: '对比配置版本',
+  get_topology: '查询拓扑', search_inspection: '搜索巡检异常', search_kb: '检索知识库',
+  propose_command: '变更命令提案'};
+const TOOL_STATUS = {ok: ['已完成', 'tag-ok'], executed: ['已执行', 'tag-ok'],
+  pending: ['待审批', 'tag-pending'], blocked: ['已拦截', 'tag-crit'],
+  forbidden: ['已拒绝（无权）', 'tag-crit'], rejected: ['已拒绝', 'tag-crit'],
+  error: ['失败', 'tag-crit'], failed: ['失败', 'tag-crit'], expired: ['已过期', 'tag-gray'],
+  running: ['执行中', 'tag-info']};
+function toolClassification(t) {
+  const name = t.name || t.tool;
+  if (name === 'run_readonly_command') return ['只读', 'tag-ok'];
+  if (name === 'propose_command') {
+    let cls = '';
+    try { cls = (JSON.parse(t.result_preview || '{}') || {}).classification || ''; } catch (e) { /* 非 JSON 摘要忽略 */ }
+    if (cls === 'dangerous' || t.status === 'blocked') return ['危险', 'tag-crit'];
+    if (cls === 'readonly') return ['只读', 'tag-ok'];
+    return ['变更', 'tag-change'];
+  }
+  return ['只读查询', 'tag-info'];
+}
+function toolCardHtml(t) {
+  const name = t.name || t.tool || '工具';
+  const args = t.args || {};
+  const [clsLabel, clsTag] = toolClassification(t);
+  const [stLabel, stTag] = TOOL_STATUS[t.status] || [t.status || '已完成', 'tag-gray'];
+  const dev = args.device_id != null
+    ? (deviceCache.find(d => String(d.id) === String(args.device_id)) || {}) : null;
+  const summary = t.output_summary || t.result_preview || '';
+  return `<div class="tool-card st-${esc(t.status || 'ok')}"${t.approval_id ? ` data-approval-card="${esc(t.approval_id)}"` : ''}>
+    <div class="row" style="gap:6px">
+      <b>${esc(TOOL_LABEL[name] || name)}</b>
+      <span class="tag ${clsTag}">${esc(clsLabel)}</span>
+      <span class="tag ${stTag}" data-tool-status>${esc(stLabel)}</span>
+      ${dev ? `<span class="muted">目标：${esc(dev.name || ('设备 #' + args.device_id))}</span>` : ''}
+      ${t.approval_id ? `<span class="muted">审批单 #${esc(t.approval_id)}</span>` : ''}
+    </div>
+    ${args.command ? `<div style="margin-top:4px">命令：<code>${esc(args.command)}</code></div>` : ''}
+    ${args.reason ? `<div class="muted" style="margin-top:2px">理由：${esc(args.reason)}</div>` : ''}
+    ${summary ? `<details><summary>输出摘要（展开/收起）</summary><pre>${esc(summary)}</pre></details>` : ''}
+    ${t.status === 'pending' && t.approval_id
+      ? `<div style="margin-top:8px"><button class="btn btn-sm" data-go-approval onclick="focusApproval(${Number(t.approval_id)})">去审批</button></div>` : ''}
+  </div>`;
+}
+function appendChat(role, text, trace, citations, toolCalls, llmAvailable) {
   const box = $('chat-box');
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   let extra = '';
-  if (trace && trace.length) {
-    extra += `<div class="tool-trace">工具调用：${trace.map(t =>
-      esc(t.tool) + '(' + esc(JSON.stringify(t.args || {})) + ')').join(' → ')}</div>`;
+  const calls = (toolCalls && toolCalls.length) ? toolCalls : (trace || []);
+  if (role === 'assistant' && calls.length) {
+    extra += calls.map(toolCardHtml).join('');
   }
   if (citations && citations.length) {
     extra += `<div class="citations"><b>知识库引用来源：</b>${citations.map(c => {
@@ -2363,14 +2618,22 @@ function appendChat(role, text, trace, citations) {
         snippet ? `<div class="muted">${esc(String(snippet).slice(0, 200))}${String(snippet).length > 200 ? '…' : ''}</div>` : ''}</div>`;
     }).join('')}</div>`;
   }
-  div.innerHTML = `<div class="bubble">${esc(text)}${extra}</div>`;
+  if (role === 'assistant' && llmAvailable === false) {
+    extra += `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div>`;
+  }
+  div.innerHTML = `<div class="bubble">${esc(text)}${role === 'user' ? extra : ''}</div>${role === 'assistant' ? extra : ''}`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
+  return div;
 }
 function clearChat() {
   chatHistory = [];
   $('chat-box').innerHTML = '';
   toast('对话已清空');
+}
+function quickChat(text) {
+  $('chat-input').value = text;
+  sendChat();
 }
 async function sendChat() {
   const input = $('chat-input');
@@ -2378,13 +2641,426 @@ async function sendChat() {
   if (!message) return;
   input.value = '';
   appendChat('user', message);
+  const thinking = appendChat('assistant', '思考中…');
+  thinking.id = 'chat-thinking';
+  const bubble = thinking.querySelector('.bubble');
+  if (bubble) bubble.innerHTML = '思考中… <span class="tag tag-info">执行中</span>';
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
+  const dev = wbDevice();
+  const wireMessage = dev
+    ? `（工作台当前设备：${dev.name}，device_id=${dev.id}，连接方式=${dev.connection_type || 'ssh'}）\n${message}`
+    : message;
   try {
-    const r = await postJson('/api/chat', {message, history: chatHistory});
-    appendChat('assistant', r.reply || '', r.tool_trace, r.citations);
+    const r = await postJson('/api/chat', {message: wireMessage, history: chatHistory});
+    thinking.remove();
+    const calls = r.tool_calls || r.tool_trace || [];
+    appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls, r.llm_available);
     chatHistory.push({role: 'user', content: message}, {role: 'assistant', content: r.reply || ''});
-  } catch (e) { appendChat('assistant', '请求失败：' + e.message); }
+    /* Agent 命令在终端区留痕（只读输出摘要 / 提案 / 拦截） */
+    calls.filter(t => t.args && t.args.command).forEach(t => {
+      const targetId = t.args.device_id != null ? t.args.device_id : wbDeviceId;
+      let summary = t.output_summary || t.result_preview || '';
+      try {
+        const parsed = JSON.parse(summary);
+        if (parsed && typeof parsed === 'object' && parsed.message) {
+          summary = parsed.message + (parsed.output ? '\n' + parsed.output : '');
+        }
+      } catch (e) { /* 原始回显摘要直接展示 */ }
+      const [stLabel] = TOOL_STATUS[t.status] || [t.status || ''];
+      wbTranscriptAppend(targetId,
+        `[Agent·${TOOL_LABEL[t.name || t.tool] || t.name || t.tool}·${stLabel}${t.approval_id ? '·审批单 #' + t.approval_id : ''}] $ ${t.args.command}\n${summary}\n`);
+    });
+    if (r.llm_available === false) showWbLlmHint('大模型未就绪，对话暂不可用；右侧手动命令与审批流不受影响。');
+    if (calls.some(t => t.status === 'pending')) { loadApprovals(true); loadWorkbenchStatus(true); }
+    refreshApprovalBadge();
+  } catch (e) {
+    thinking.remove();
+    appendChat('assistant', '请求失败：' + e.message);
+  }
   $('btn-chat').disabled = false; $('btn-chat').textContent = '发送';
+}
+function updateToolCardForApproval(approvalId, status, note) {
+  document.querySelectorAll(`[data-approval-card="${approvalId}"]`).forEach(card => {
+    card.className = 'tool-card st-' + status;
+    const badge = card.querySelector('[data-tool-status]');
+    const [label, tag] = TOOL_STATUS[status] || [status, 'tag-gray'];
+    if (badge) { badge.textContent = label; badge.className = 'tag ' + tag; }
+    const go = card.querySelector('[data-go-approval]');
+    if (go) go.remove();
+    let result = card.querySelector('[data-tool-result]');
+    if (!result) {
+      result = document.createElement('div');
+      result.setAttribute('data-tool-result', '');
+      result.className = 'muted';
+      result.style.marginTop = '6px';
+      card.appendChild(result);
+    }
+    result.textContent = note || '';
+  });
+}
+
+/* ===== 智能运维工作台 ===== */
+let wbTranscripts = {};       // device_id -> SSH 命令转录文本（切设备不丢）
+let wbPendingCache = [];
+function wbDevice() {
+  return deviceCache.find(d => String(d.id) === String(wbDeviceId)) || null;
+}
+function gotoWorkbench(deviceId) {
+  if (deviceId != null) wbDeviceId = deviceId;
+  switchView('workbench');
+}
+function switchWbTab(name) {
+  $('wb-grid').dataset.wbTab = name;
+  document.querySelectorAll('.wb-tab').forEach(el =>
+    el.classList.toggle('active', el.dataset.wbTab === name));
+}
+function fillWorkbenchDevices() {
+  const sel = $('wb-device'); if (!sel) return;
+  sel.innerHTML = deviceCache.map(d => {
+    const kind = d.connection_type === 'console' ? 'Console' : 'SSH';
+    const addr = d.connection_type === 'console' ? (d.serial_port || '未填串口') : (d.ip || '—');
+    return `<option value="${d.id}">${esc(d.name)}［${kind}${d.is_mock ? ' · 演示' : ''}］（${esc(addr)}）</option>`;
+  }).join('') || '<option value="">暂无设备</option>';
+  if (wbDeviceId != null && deviceCache.some(d => String(d.id) === String(wbDeviceId))) {
+    sel.value = String(wbDeviceId);
+  } else if (deviceCache.length) {
+    wbDeviceId = deviceCache[0].id;
+    sel.value = String(wbDeviceId);
+  } else {
+    wbDeviceId = null;
+  }
+  $('wb-no-device').style.display = deviceCache.length ? 'none' : 'block';
+  sel.disabled = !deviceCache.length;
+  $('btn-wb-exec').disabled = !deviceCache.length;
+  $('wb-cmd-input').disabled = !deviceCache.length;
+}
+async function loadWorkbench(btn) {
+  const run = async () => {
+    bindWorkbenchTerm();
+    await loadDevices();
+    fillWorkbenchDevices();
+    renderWbTermMode();
+    await Promise.all([loadWorkbenchStatus(true), loadApprovals(true), checkWbLlm()]);
+    if (currentView === 'workbench') startWorkbenchPolling();
+  };
+  if (btn) await busy(btn, run, '刷新中…'); else await run();
+}
+function onWorkbenchDeviceChange() {
+  wbDeviceId = $('wb-device').value ? Number($('wb-device').value) : null;
+  renderWbTermMode();
+  loadWorkbenchStatus(true);
+  loadApprovals(true);
+}
+async function loadWorkbenchStatus(silent) {
+  const dev = wbDevice();
+  if (!dev) {
+    $('wb-conn-state').innerHTML = '<span class="dot dot-unknown"></span>未选择设备';
+    $('wb-status-summary').innerHTML = '<span class="muted">暂无设备，先载入演示设备或添加真实设备。</span>';
+    return;
+  }
+  try {
+    const s = await api('/api/workbench/device-status/' + encodeURIComponent(dev.id));
+    wbStatusCache = s;
+    renderWbStatus(s);
+  } catch (e) {
+    if (!silent) toast(e.message);
+    $('wb-status-summary').innerHTML = '<span class="muted">设备状态加载失败：' + esc(e.message) + '</span>';
+  }
+}
+function renderWbStatus(s) {
+  const isConsole = s.connection_type === 'console';
+  const wsHere = consoleWs && String(consoleTermDeviceId) === String(s.device_id);
+  const connText = isConsole && wsHere
+    ? (consoleTermState === 'connecting' ? '终端连接中' : '终端已连接')
+    : ({online: '在线', offline: '离线'}[s.online_status] || '状态未知');
+  const dotCls = (isConsole && wsHere && consoleTermState === 'connecting') ? 'dot-unknown'
+    : (connText === '在线' || connText === '终端已连接') ? 'dot-online'
+    : connText === '离线' ? 'dot-offline' : 'dot-unknown';
+  $('wb-conn-state').innerHTML = `<span class="dot ${dotCls}"></span>${esc(connText)}`
+    + ` · ${isConsole ? 'Console 串口 ' + esc(s.serial_port || '—') : 'SSH ' + esc(s.ip || '—')}`
+    + (s.is_mock ? ' <span class="tag tag-mock">演示</span>' : '');
+  const noInsp = !s.latest_inspection;
+  const pct = v => (v == null ? (noInsp ? '暂无巡检数据' : '—') : Number(v).toFixed(1) + '%');
+  $('wb-status-summary').innerHTML = `
+    <span>${esc(VENDOR_LABEL[s.vendor] || s.vendor || '未知')} ${esc(s.model || '')}</span>
+    <span>CPU <b>${esc(pct(s.cpu_percent))}</b></span>
+    <span>内存 <b>${esc(pct(s.memory_percent))}</b></span>
+    <span>异常 <b style="color:${s.anomaly_count ? '#cf1322' : 'inherit'}">${s.anomaly_count ?? '—'}</b> 条</span>
+    <span>待审批 <b style="color:${s.pending_approvals ? '#ad6800' : 'inherit'}">${s.pending_approvals ?? 0}</b> 单</span>
+    <span class="muted">最后在线 ${esc(s.last_seen || '—')}${noInsp ? ' · 暂无巡检数据（先到巡检中心跑一次巡检）' : ''}</span>`;
+  renderWbTermMode();
+}
+function showWbLlmHint(reason) {
+  const el = $('wb-llm-hint'); if (!el) return;
+  el.style.display = 'block';
+  el.innerHTML = `<div class="info-banner" style="margin:0"><b>大模型未就绪：</b>${esc(reason || '')}`
+    + `可到系统设置配置 Ollama 本地模型或云端 API；无 LLM 时右侧手动命令与审批流完整可用。`
+    + `<div style="margin-top:8px"><button class="btn-ghost btn-sm" onclick="switchView('settings')">去系统设置配置大模型</button></div></div>`;
+}
+async function checkWbLlm() {
+  try {
+    const llm = await api('/api/llm/status');
+    if (llm.available) { $('wb-llm-hint').style.display = 'none'; }
+    else showWbLlmHint(llm.reason || '');
+  } catch (e) { /* 状态检测失败不打扰，发送对话时会如实报错 */ }
+}
+/* 终端区：Console 设备接共享 WebSocket 终端，SSH 设备显示命令转录流 */
+function renderWbTermMode() {
+  const dev = wbDevice();
+  const isConsole = !!(dev && dev.connection_type === 'console');
+  $('wb-transcript').style.display = isConsole ? 'none' : 'block';
+  $('wb-console-term').style.display = isConsole ? 'block' : 'none';
+  $('wb-console-btns').style.display = isConsole ? 'inline' : 'none';
+  $('wb-console-keys').style.display = isConsole ? 'flex' : 'none';
+  $('wb-term-title').textContent = !dev ? '终端'
+    : isConsole ? `终端（Console 串口 ${dev.serial_port || '—'}）` : '命令转录（SSH）';
+  const wsHere = consoleWs && dev && String(consoleTermDeviceId) === String(dev.id);
+  const wsOther = consoleWs && dev && String(consoleTermDeviceId) !== String(dev.id);
+  const otherDev = wsOther ? deviceCache.find(d => String(d.id) === String(consoleTermDeviceId)) : null;
+  const conflict = $('wb-term-conflict');
+  if (wsOther) {
+    conflict.style.display = 'block';
+    conflict.innerHTML = `<div class="danger-banner" style="margin:0">串口会话冲突：终端当前连接的是「${esc(otherDev ? otherDev.name : ('设备 #' + consoleTermDeviceId))}」，同一时间只能占用一个串口会话。请先断开原连接，再连接当前设备。`
+      + `<div style="margin-top:8px"><button class="btn-danger btn-sm write-only" onclick="disconnectConsoleTerm()">断开原终端连接</button></div></div>`;
+  } else if (isConsole && wsHere) {
+    conflict.style.display = 'block';
+    conflict.innerHTML = `<div class="info-banner" style="margin:0">终端已连接，与「设备 → Console 直连」页共享同一串口会话，两处输出同步。终端直连为管理员交互会话；下方手动命令框仍走分级审批，但串口被占用期间不能同时执行，需先断开终端。</div>`;
+  } else {
+    conflict.style.display = 'none';
+    conflict.innerHTML = '';
+  }
+  if (!isConsole) {
+    const online = wbStatusCache && String(wbStatusCache.device_id) === String(wbDeviceId)
+      ? wbStatusCache.online_status : (dev && dev.status);
+    $('wb-term-status').innerHTML = dev ? statusDot(online) : '<span class="dot dot-unknown"></span>—';
+    renderWbTranscript();
+  }
+  $('wb-term-hint').textContent = isConsole
+    ? 'Console 终端直连仅管理员可用（点击终端区键盘输入）；下方手动命令经服务端分级（只读直达 / 变更审批 / 危险拦截），执行时不能与终端同时占用串口。开局向导、密码恢复、开机日志在「设备 → Console 直连」页。'
+    : '手动命令经服务端分级：display/show/ping 等只读直接执行；变更命令生成审批单、批准后才下发；reload/format 等危险命令直接拦截。只读角色可执行只读命令，变更提案会被拒绝。';
+  updateConsoleTermButtons();
+}
+function wbTranscriptAppend(deviceId, text) {
+  if (deviceId == null) return;
+  const dev = deviceCache.find(d => String(d.id) === String(deviceId));
+  if (dev && dev.connection_type === 'console') { appendConsoleTerm('\n' + text); return; }
+  const key = String(deviceId);
+  wbTranscripts[key] = ((wbTranscripts[key] || '') + text).slice(-200000);
+  if (String(wbDeviceId) === key) renderWbTranscript();
+}
+function renderWbTranscript() {
+  const el = $('wb-transcript'); if (!el) return;
+  const dev = wbDevice();
+  el.textContent = (dev && wbTranscripts[String(dev.id)])
+    || (dev ? `[${dev.name} 命令转录：手动命令与 Agent 只读命令的输入/输出会按时间追加到这里]\n` : '[暂无设备]\n');
+  el.scrollTop = el.scrollHeight;
+}
+function clearWorkbenchTerm() {
+  const dev = wbDevice();
+  if (dev && dev.connection_type === 'console') clearConsoleTerm();
+  else if (dev) { wbTranscripts[String(dev.id)] = ''; renderWbTranscript(); }
+}
+function connectWorkbenchConsole() {
+  const dev = wbDevice();
+  if (!dev) { toast('请先选择设备'); return; }
+  if (dev.connection_type !== 'console') { toast('当前设备是 SSH 方式，无串口终端；请用下方手动命令框'); return; }
+  connectConsoleTermFor(dev, 'workbench');
+}
+function bindWorkbenchTerm() { bindTermElement($('wb-console-term')); }
+async function execWorkbenchCommand() {
+  const dev = wbDevice();
+  const input = $('wb-cmd-input');
+  const command = input.value.trim();
+  if (!dev) { toast('请先选择设备'); return; }
+  if (!command) return;
+  if (consoleWs && String(consoleTermDeviceId) === String(dev.id)) {
+    toast('串口正被终端会话占用：请先断开终端，再用手动命令框走分级审批执行');
+    appendConsoleTerm('\n[手动命令未执行：串口被终端会话占用，请先断开终端再走分级审批]\n');
+    return;
+  }
+  input.value = '';
+  const isConsole = dev.connection_type === 'console';
+  const log = text => isConsole ? appendConsoleTerm(text) : wbTranscriptAppend(dev.id, text);
+  log(`$ ${command}\n`);
+  $('btn-wb-exec').disabled = true;
+  try {
+    const r = await postJson('/api/workbench/exec',
+      {device_id: dev.id, command, source: 'manual', context: ''});
+    if (r.kind === 'executed') {
+      log((r.output || '（无输出）') + '\n');
+      toast('只读命令已执行');
+    } else if (r.kind === 'pending') {
+      log(`[待审批] 变更命令已生成审批单 #${r.approval_id}，管理员批准后才执行。\n`);
+      toast(`已提交审批单 #${r.approval_id}，请在右侧队列批准`);
+      loadApprovals(true); loadWorkbenchStatus(true);
+      if (window.innerWidth < 1100) switchWbTab('status');
+    } else if (r.kind === 'blocked') {
+      log(`[已拦截] ${r.reason || '危险命令已被安全策略拦截'}\n`);
+      toast('危险命令已被拦截：' + (r.reason || ''));
+    } else {
+      log(`[执行失败] ${r.reason || '未知错误'}\n`);
+      toast('执行失败：' + (r.reason || ''));
+    }
+  } catch (e) {
+    log(`[被拒绝] ${e.message}\n`);
+    toast(e.message);
+  } finally {
+    $('btn-wb-exec').disabled = !deviceCache.length;
+    refreshApprovalBadge();
+  }
+}
+/* 待审批队列 */
+function approvalCountdown(expiresAt) {
+  if (!expiresAt) return '';
+  const end = new Date(String(expiresAt).replace(' ', 'T')).getTime();
+  if (Number.isNaN(end)) return '';
+  const sec = Math.round((end - Date.now()) / 1000);
+  if (sec <= 0) return '已到期（刷新后自动过期）';
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m >= 60 ? `剩余 ${Math.floor(m / 60)} 小时 ${m % 60} 分` : `剩余 ${m} 分 ${s} 秒`;
+}
+function approvalMetaHtml(a) {
+  const sourceLabel = a.source === 'agent' ? 'Agent 提案' : '手动命令';
+  return `<div class="row" style="gap:6px">
+      <b>审批单 #${a.id}</b><span class="tag tag-pending">待审批</span>
+      <span class="tag tag-change">变更</span>
+      <span class="tag ${a.source === 'agent' ? 'tag-info' : 'tag-gray'}">${sourceLabel}</span>
+      <span class="muted">${esc(a.device_name || ('设备 #' + a.device_id))}</span>
+    </div>
+    <div style="margin-top:4px">命令：<code>${esc(a.command)}</code></div>
+    <div class="muted">提出者 ${esc(a.username || '—')} · 创建 ${esc(a.created_at || '—')}`
+    + `${a.expires_at ? ` · 过期 ${esc(a.expires_at)}（<span data-expires="${esc(a.expires_at)}">${esc(approvalCountdown(a.expires_at))}</span>）` : ''}</div>`
+    + (a.context ? `<div>理由：${esc(a.context)}</div>` : '');
+}
+async function loadApprovals(btn) {
+  const silent = btn === true;
+  const run = async () => {
+    const showAll = $('wb-approval-all') && $('wb-approval-all').checked;
+    const qs = new URLSearchParams({status: 'pending', limit: '100'});
+    if (!showAll && wbDeviceId != null) qs.set('device_id', wbDeviceId);
+    const [pending, all] = await Promise.all([
+      api('/api/approvals?' + qs),
+      api('/api/approvals?limit=30'),
+    ]);
+    wbPendingCache = pending.items || [];
+    const globalPending = pending.pending_count ?? wbPendingCache.length;
+    $('wb-pending-count').textContent = globalPending;
+    setApprovalBadges(globalPending);
+    $('wb-approval-hint').textContent = isAdmin()
+      ? (showAll ? '显示全部设备的待审批单；批准后立即经传输层执行，输出同步进终端区。'
+                 : '只显示当前设备的待审批单；勾选「显示全部设备」可看全部。批准后立即执行。')
+      : '只读角色：可查看队列，批准/拒绝仅管理员可用（按钮已禁用）。';
+    $('wb-approval-list').innerHTML = wbPendingCache.length
+      ? wbPendingCache.map(a => `<div class="approval-card" id="approval-card-${a.id}">
+          ${approvalMetaHtml(a)}
+          <div class="row" style="margin-top:8px">
+            <button class="btn btn-sm" ${isAdmin() ? '' : 'disabled title="仅管理员可批准"'}
+              onclick="approveApproval(${a.id},this)">批准执行</button>
+            <button class="btn-danger btn-sm" ${isAdmin() ? '' : 'disabled title="仅管理员可拒绝"'}
+              onclick="rejectApproval(${a.id},this)">拒绝</button>
+            ${isAdmin() ? '' : '<span class="muted">仅管理员可审批</span>'}
+          </div>
+        </div>`).join('')
+      : `<p class="muted">${showAll ? '暂无待审批单' : '当前设备暂无待审批单（Agent 变更提案与手动变更命令会出现在这里）'}</p>`;
+    const history = (all.items || []).filter(a => a.status !== 'pending').slice(0, 10);
+    const histStatus = {executed: ['已执行', 'tag-ok'], approved: ['已批准', 'tag-ok'],
+      rejected: ['已拒绝', 'tag-crit'], failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray']};
+    $('wb-approval-history').innerHTML = history.length ? history.map(a => {
+      const [label, tag] = histStatus[a.status] || [a.status, 'tag-gray'];
+      return `<div class="approval-history-item">
+        <div class="row" style="gap:6px"><b>#${a.id}</b><span class="tag ${tag}">${esc(label)}</span>
+          <span class="tag ${a.source === 'agent' ? 'tag-info' : 'tag-gray'}">${a.source === 'agent' ? 'Agent' : '手动'}</span>
+          <span class="muted">${esc(a.device_name || '')} · ${esc(a.username || '—')} · ${esc(a.decided_at || a.executed_at || a.created_at || '')}</span></div>
+        <div>命令：<code>${esc(a.command)}</code></div>
+        ${a.reject_reason ? `<div class="muted">拒绝理由：${esc(a.reject_reason)}</div>` : ''}
+        ${a.error ? `<div class="muted">错误：${esc(a.error)}</div>` : ''}
+        ${a.output ? `<details><summary class="muted" style="cursor:pointer">执行输出</summary><pre>${esc(a.output)}</pre></details>` : ''}
+      </div>`;
+    }).join('') : '<p class="muted">暂无已处理记录</p>';
+  };
+  if (btn && btn !== true) await busy(btn, run, '刷新中…');
+  else { try { await run(); } catch (e) { if (!silent) toast(e.message); } }
+}
+function setApprovalBadges(count) {
+  ['wb-pending-badge', 'wb-tab-pending-badge'].forEach(id => {
+    const el = $(id); if (!el) return;
+    el.textContent = count > 99 ? '99+' : count;
+    el.style.display = count > 0 ? 'inline-block' : 'none';
+  });
+}
+async function refreshApprovalBadge() {
+  try {
+    const r = await api('/api/approvals?status=pending&limit=1');
+    setApprovalBadges(r.pending_count ?? 0);
+  } catch (e) { /* 角标失败静默 */ }
+}
+async function focusApproval(approvalId) {
+  switchWbTab('status');
+  await loadApprovals(true);
+  let card = $('approval-card-' + approvalId);
+  if (!card && $('wb-approval-all') && !$('wb-approval-all').checked) {
+    $('wb-approval-all').checked = true;
+    await loadApprovals(true);
+    card = $('approval-card-' + approvalId);
+  }
+  if (!card) { toast(`审批单 #${approvalId} 已不在待审批队列（可能已处理或已过期）`); return; }
+  card.scrollIntoView({behavior: 'smooth', block: 'center'});
+  card.classList.add('highlight');
+  setTimeout(() => card.classList.remove('highlight'), 2600);
+}
+async function approveApproval(id, btn) {
+  const a = wbPendingCache.find(x => x.id === id);
+  if (a && consoleWs && String(consoleTermDeviceId) === String(a.device_id)) {
+    toast('该设备串口正被终端会话占用：请先断开终端，再批准执行');
+    return;
+  }
+  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}\n命令：${a ? a.command : ''}\n批准后立即下发到设备执行。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/approvals/${id}/approve`, {});
+    const approval = r.approval || a || {};
+    const deviceId = approval.device_id;
+    const dev = deviceCache.find(d => String(d.id) === String(deviceId));
+    const text = `[审批 #${id} ${r.kind === 'executed' ? '已批准执行' : '执行失败'}] $ ${approval.command || ''}\n`
+      + `${r.output || approval.output || r.reason || approval.error || '（无输出）'}\n`;
+    if (dev && dev.connection_type === 'console') appendConsoleTerm('\n' + text);
+    else wbTranscriptAppend(deviceId, text);
+    updateToolCardForApproval(id, r.kind === 'executed' ? 'executed' : 'failed',
+      r.kind === 'executed' ? '管理员已批准并执行，输出已同步到终端区。' : ('执行失败：' + (r.reason || '')));
+    toast(r.kind === 'executed' ? `审批单 #${id} 已执行，输出已进终端区` : `审批单 #${id} 执行失败：${r.reason || ''}`);
+    await loadApprovals(true);
+    loadWorkbenchStatus(true);
+  }, '执行中…');
+  refreshApprovalBadge();
+}
+async function rejectApproval(id, btn) {
+  const reason = prompt(`拒绝审批单 #${id}，可填写拒绝理由（可留空）：`, '');
+  if (reason === null) return;
+  await busy(btn, async () => {
+    await postJson(`/api/approvals/${id}/reject`, {reason: reason.trim()});
+    updateToolCardForApproval(id, 'rejected', '管理员已拒绝该提案，命令未执行。' + (reason.trim() ? `理由：${reason.trim()}` : ''));
+    toast(`审批单 #${id} 已拒绝`);
+    await loadApprovals(true);
+    loadWorkbenchStatus(true);
+  }, '处理中…');
+  refreshApprovalBadge();
+}
+function startWorkbenchPolling() {
+  stopWorkbenchPolling();
+  wbPollTimer = setInterval(() => {
+    if (currentView !== 'workbench') return;
+    loadApprovals(true);
+    loadWorkbenchStatus(true);
+  }, 15000);
+  wbTickTimer = setInterval(() => {
+    document.querySelectorAll('[data-expires]').forEach(el => {
+      el.textContent = approvalCountdown(el.dataset.expires);
+    });
+  }, 1000);
+}
+function stopWorkbenchPolling() {
+  if (wbPollTimer) clearInterval(wbPollTimer);
+  if (wbTickTimer) clearInterval(wbTickTimer);
+  wbPollTimer = wbTickTimer = null;
 }
 
 /* ===== 故障剧本 ===== */
@@ -2506,9 +3182,12 @@ async function refreshAlertBadge() {
   try {
     const r = await api('/api/alerts/unread-count');
     const count = r.count ?? 0;
-    const badge = $('alert-badge');
-    badge.textContent = count > 99 ? '99+' : count;
-    badge.style.display = count > 0 ? 'inline-block' : 'none';
+    lastAlertCount = count;
+    ['alert-badge', 'alert-tab-badge'].forEach(id => {
+      const badge = $(id); if (!badge) return;
+      badge.textContent = count > 99 ? '99+' : count;
+      badge.style.display = count > 0 ? 'inline-block' : 'none';
+    });
     $('alert-count-hint').textContent = count > 0 ? `当前未读告警 ${count} 条` : '当前无未读告警';
   } catch (e) { /* 角标失败静默 */ }
 }
@@ -2773,6 +3452,7 @@ async function loadSettings() {
     $('set-opt-warn').value = sys.opt_rx_warn ?? '';
     $('set-opt-crit').value = sys.opt_rx_crit ?? '';
     $('set-kb-embedding').value = sys.kb_embedding_model || '';
+    $('set-approval-expire').value = sys.approval_expire_minutes ?? 30;
     if (!isAdmin()) {
       document.querySelectorAll('#view-settings input, #view-settings select, #view-settings textarea')
         .forEach(el => { el.disabled = true; });
@@ -2812,6 +3492,7 @@ async function saveSettings(btn) {
     opt_rx_warn: parseFloat($('set-opt-warn').value),
     opt_rx_crit: parseFloat($('set-opt-crit').value),
     kb_embedding_model: $('set-kb-embedding').value.trim(),
+    approval_expire_minutes: parseInt($('set-approval-expire').value) || 30,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
   const body = {
@@ -2838,6 +3519,7 @@ async function saveSettings(btn) {
     opt_rx_warn: system.opt_rx_warn,
     opt_rx_crit: system.opt_rx_crit,
     kb_embedding_model: system.kb_embedding_model,
+    approval_expire_minutes: system.approval_expire_minutes,
   };
   const llmKey = $('set-llm_api_key').value;
   if (llmKey) body.llm_api_key = llmKey;
@@ -3014,8 +3696,12 @@ async function loadConsole() {
 }
 function onConsoleDeviceChange() {
   if (consoleWs && String(consoleTermDeviceId) !== String($('console-device').value)) {
-    disconnectConsoleTerm();
-    toast('已切换设备，原终端连接已断开');
+    if (consoleTermOwner === 'workbench') {
+      toast('终端正在智能运维工作台连接另一台设备；如需在此连接，请先在工作台断开');
+    } else {
+      disconnectConsoleTerm();
+      toast('已切换设备，原终端连接已断开');
+    }
   }
   renderConsoleDeviceInfo();
   const d = selectedConsoleDevice();
@@ -3101,15 +3787,26 @@ async function detectConsoleBaud(btn) {
    处理 \r\n / 单独 \r 回行首覆盖、退格、响铃忽略；跨帧截断的转义序列留到下一帧拼接。
    输入逐键经 WebSocket 文本帧发送，特殊键发控制字符；不做本地回显（以设备回显为准）。 */
 function setConsoleTermStatus(state, text) {
+  consoleTermState = state;
   const dot = {connected: 'dot-online', connecting: 'dot-unknown', disconnected: 'dot-offline'}[state] || 'dot-unknown';
-  $('console-term-status').innerHTML = `<span class="dot ${dot}"></span>${esc(text)}`;
+  const html = `<span class="dot ${dot}"></span>${esc(text)}`;
+  if ($('console-term-status')) $('console-term-status').innerHTML = html;
+  const wbDev = typeof wbDevice === 'function' ? wbDevice() : null;
+  if (wbDev && wbDev.connection_type === 'console' && $('wb-term-status')) {
+    $('wb-term-status').innerHTML = html;
+  }
   updateConsoleTermButtons();
+  if (wbStatusCache && typeof renderWbStatus === 'function') renderWbStatus(wbStatusCache);
+  else if (typeof renderWbTermMode === 'function') renderWbTermMode();
 }
 function updateConsoleTermButtons() {
   const c = $('btn-console-connect'), dc = $('btn-console-disconnect');
-  if (!c || !dc) return;
-  c.disabled = !!consoleWs;
-  dc.disabled = !consoleWs;
+  if (c) c.disabled = !!consoleWs;
+  if (dc) dc.disabled = !consoleWs;
+  const wc = $('btn-wb-console-connect'), wdc = $('btn-wb-console-disconnect');
+  const wsHere = consoleWs && String(consoleTermDeviceId) === String(wbDeviceId);
+  if (wc) wc.disabled = !!consoleWs;
+  if (wdc) wdc.disabled = !wsHere;
 }
 function stripAnsiChunk(chunk) {
   let s = termAnsiLeftover + chunk;
@@ -3127,6 +3824,7 @@ function stripAnsiChunk(chunk) {
 }
 function appendConsoleTerm(raw) {
   const out = $('console-term-output');
+  if (!out) return;
   let text = out.textContent;
   let clean = stripAnsiChunk(String(raw ?? ''));
   if (termPendingCr) { clean = '\r' + clean; termPendingCr = false; }
@@ -3144,11 +3842,15 @@ function appendConsoleTerm(raw) {
   }
   if (text.length > 200000) text = text.slice(text.length - 200000);
   out.textContent = text;
-  const term = $('console-term');
-  term.scrollTop = term.scrollHeight;
+  const wbOut = $('wb-console-term-output');
+  if (wbOut) wbOut.textContent = text;
+  ['console-term', 'wb-console-term'].forEach(id => {
+    const term = $(id); if (term) term.scrollTop = term.scrollHeight;
+  });
 }
 function clearConsoleTerm() {
-  $('console-term-output').textContent = '';
+  if ($('console-term-output')) $('console-term-output').textContent = '';
+  if ($('wb-console-term-output')) $('wb-console-term-output').textContent = '';
   termAnsiLeftover = '';
   termPendingCr = false;
 }
@@ -3160,20 +3862,37 @@ function sendConsoleRaw(data) {
   consoleWs.send(data);
   return true;
 }
-function sendConsoleKey(data) {
+function sendConsoleKey(data, focusId) {
   if (!requireConsoleAdmin()) return;
-  if (sendConsoleRaw(data)) $('console-term').focus();
+  if (sendConsoleRaw(data)) { const el = $(focusId || 'console-term'); if (el) el.focus(); }
 }
 function connectConsoleTerm(btn) {
   if (!requireConsoleAdmin()) return;
   const d = requireConsoleDevice(); if (!d) return;
-  if (consoleWs) { toast('终端已连接'); return; }
+  connectConsoleTermFor(d, 'console');
+}
+/* 工作台与 Console 直连页共享同一 WebSocket 会话（同一串口不能双占） */
+function connectConsoleTermFor(d, owner) {
+  if (!requireConsoleAdmin()) return;
+  if (consoleWs) {
+    const cur = deviceCache.find(x => String(x.id) === String(consoleTermDeviceId));
+    toast(`终端已连接「${cur ? cur.name : ('设备 #' + consoleTermDeviceId)}」`
+      + (consoleTermOwner === 'workbench' ? '（在智能运维工作台）' : '（在 Console 直连页）')
+      + '，请先断开再连接其它设备');
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   const url = proto + location.host + '/ws/console/' + encodeURIComponent(d.id);
+  if ($('console-device') && consoleDevices().some(x => String(x.id) === String(d.id))) {
+    $('console-device').value = String(d.id);
+    renderConsoleDeviceInfo();
+  }
+  consoleTermOwner = owner || 'console';
   setConsoleTermStatus('connecting', '连接中…');
   appendConsoleTerm(`\n[正在连接 ${d.name} · ${d.serial_port || ''} @ ${d.baudrate || 9600} …]\n`);
   let ws;
   try { ws = new WebSocket(url); } catch (e) {
+    consoleTermOwner = null;
     setConsoleTermStatus('disconnected', '连接失败');
     toast('终端连接失败：' + e.message);
     return;
@@ -3181,10 +3900,12 @@ function connectConsoleTerm(btn) {
   consoleWs = ws;
   consoleTermDeviceId = d.id;
   updateConsoleTermButtons();
+  if (typeof renderWbTermMode === 'function') renderWbTermMode();
   ws.onopen = () => {
     setConsoleTermStatus('connected', `已连接 · ${d.name}（${d.serial_port || ''}）`);
     appendConsoleTerm('[已连接，按 Enter 唤醒提示符；Ctrl-C 中断、Ctrl-Z 回特权模式]\n');
-    $('console-term').focus();
+    const termEl = $(consoleTermOwner === 'workbench' ? 'wb-console-term' : 'console-term');
+    if (termEl) termEl.focus();
     loadConsoleStatus();
   };
   ws.onmessage = ev => {
@@ -3194,7 +3915,7 @@ function connectConsoleTerm(btn) {
   };
   ws.onerror = () => appendConsoleTerm('\n[终端连接出错：请核对串口、波特率与占用情况]\n');
   ws.onclose = ev => {
-    if (consoleWs === ws) { consoleWs = null; consoleTermDeviceId = null; }
+    if (consoleWs === ws) { consoleWs = null; consoleTermDeviceId = null; consoleTermOwner = null; }
     setConsoleTermStatus('disconnected', '已断开');
     appendConsoleTerm(`\n[连接已断开${ev && ev.code ? '（code ' + ev.code + '）' : ''}]\n`);
     loadConsoleStatus();
@@ -3204,12 +3925,15 @@ function connectConsoleTerm(btn) {
 function disconnectConsoleTerm() {
   if (!consoleWs) { updateConsoleTermButtons(); return; }
   const ws = consoleWs;
-  consoleWs = null; consoleTermDeviceId = null;
+  consoleWs = null; consoleTermDeviceId = null; consoleTermOwner = null;
   try { ws.close(); } catch (e) { /* 已断开则忽略 */ }
   setConsoleTermStatus('disconnected', '已断开');
 }
 function bindConsoleTerm() {
-  const term = $('console-term');
+  bindTermElement($('console-term'));
+  bindTermElement($('wb-console-term'));
+}
+function bindTermElement(term) {
   if (!term || term._bound) return;
   term._bound = true;
   term.addEventListener('keydown', ev => {

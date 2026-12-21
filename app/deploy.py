@@ -35,6 +35,21 @@ _DANGEROUS = [
 _DANGEROUS_RE = [(re.compile(r"(?:^|[;&|]\s*)" + pat, re.IGNORECASE), label)
                  for pat, label in _DANGEROUS]
 
+
+def dangerous_command_label(command) -> str | None:
+    """单条命令危险判定（共享清单，供配置下发校验与命令审批分级共用）。
+
+    命中返回中文标签（如「format（格式化存储）」），未命中返回 None。
+    description 描述文字里出现危险词不算命令，与 validate_config 口径一致。
+    """
+    line = (command or "").strip()
+    if not line or line.lower().startswith("description"):
+        return None
+    for pattern, label in _DANGEROUS_RE:
+        if pattern.search(line):
+            return label
+    return None
+
 # 下发后不会出现在 running-config 里的导航/进出视图命令，校验时跳过
 _NAV_LINES = {
     "system-view", "configure terminal", "config terminal", "configure",
@@ -57,12 +72,9 @@ def validate_config(config_text) -> dict:
             continue
         lines.append(line)
         low = line.lower()
-        # description 描述文字里出现危险词不算命令
-        if not low.startswith("description"):
-            for pattern, label in _DANGEROUS_RE:
-                if pattern.search(line):
-                    errors.append(f"第 {lineno} 行含危险命令 {label}，已拦截：{line}")
-                    break
+        label = dangerous_command_label(line)
+        if label:
+            errors.append(f"第 {lineno} 行含危险命令 {label}，已拦截：{line}")
         if re.search(r"\bshutdown\b", low) and not low.startswith(("undo", "no ")):
             warnings.append(f"第 {lineno} 行含 shutdown，可能中断接口业务：{line}")
         if low.startswith(("undo ", "no ")):

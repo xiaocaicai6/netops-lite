@@ -1,10 +1,13 @@
-"""对话助手 Agent：LLM 工具调用循环，工具全部只读。
+"""对话助手 Agent：LLM 工具调用循环。
 
 安全红线：
-- 工具集里没有任意变更工具；run_readonly_command 服务端白名单校验。
-- 只允许 display/show/ping/tracert/traceroute 开头；
+- 只读工具直接执行；run_readonly_command 服务端白名单校验，
+  只允许 display/show/ping/tracert/traceroute 开头，
   拦截变更关键词与管道/重定向/多命令符号。
-- 每次命令执行写审计日志。
+- 变更命令只能经 propose_command 提交审批（app/approvals.py 分级：
+  危险命令直接拦截、变更命令建 pending 单、管理员批准后才执行），
+  Agent 本身没有直接下发变更的通道，绝不声称已执行。
+- 每次命令执行/提案/拦截写审计日志。
 """
 import difflib
 import json
@@ -196,6 +199,54 @@ def tool_search_kb(ctx, args) -> str:
     return json.dumps(hits, ensure_ascii=False)
 
 
+def tool_propose_command(ctx, args) -> str:
+    """变更命令提案：建审批单等待管理员批准，Agent 不直接执行变更。
+
+    返回 JSON 字符串（kind/approval_id/classification/message/output），
+    供 run_agent 提取 approval_id 渲染工具卡片、供模型如实转述。
+    命令实为只读时直接按只读执行；危险命令直接拒绝并说明；
+    只读角色提变更提案被拒（与工作台口径一致）。
+    """
+    # 延迟导入：approvals 复用本模块的 validate_readonly_command，避免循环
+    from . import approvals
+
+    device_id = args.get("device_id")
+    command = str(args.get("command", ""))
+    reason = str(args.get("reason", "") or "")
+    try:
+        result = approvals.submit_command(
+            device_id, command, source="agent", context=reason,
+            username=ctx.get("username", ""), role=ctx.get("role") or "readonly",
+            fernet_key=ctx.get("fernet_key"))
+    except approvals.ApprovalError as e:
+        return json.dumps({
+            "ok": False, "kind": "forbidden" if e.status == 403 else "error",
+            "approval_id": None, "classification": None,
+            "message": e.detail, "output": "",
+        }, ensure_ascii=False)
+    kind = result["kind"]
+    if kind == "pending":
+        message = (f"已提交审批，等待管理员批准（审批单 "
+                   f"#{result['approval_id']}）。批准前命令不会执行，"
+                   "批准后的执行结果由用户告知。")
+    elif kind == "executed":
+        message = "该命令为只读命令，已直接执行（未建审批单）。"
+    elif kind == "blocked":
+        message = f"命令被安全策略拦截，未提交审批：{result['reason']}"
+    else:  # failed
+        message = result["reason"]
+    return json.dumps({
+        "ok": kind in ("pending", "executed"), "kind": kind,
+        "approval_id": result.get("approval_id"),
+        "classification": result.get("classification"),
+        "device_id": result.get("device_id"),
+        "device_name": result.get("device_name"),
+        "command": result.get("command"),
+        "message": message,
+        "output": (result.get("output") or "")[:4000],
+    }, ensure_ascii=False)
+
+
 TOOLS_IMPL = {
     "list_devices": tool_list_devices,
     "get_device_status": tool_get_device_status,
@@ -205,6 +256,7 @@ TOOLS_IMPL = {
     "get_topology": tool_get_topology,
     "search_inspection": tool_search_inspection,
     "search_kb": tool_search_kb,
+    "propose_command": tool_propose_command,
 }
 
 TOOLS_SCHEMA = [
@@ -243,25 +295,74 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "检索关键词或问题"}},
             "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "propose_command",
+        "description": "提交一条变更命令提案（单条，如 vlan 100、interface GE0/0/1、"
+                       "shutdown、undo vlan 10）：服务端分级后建审批单，等待管理员"
+                       "批准才执行，绝不直接下发；危险命令（reload/format/delete 等）"
+                       "会被直接拦截；只读命令请改用 run_readonly_command",
+        "parameters": {"type": "object", "properties": {
+            "device_id": {"type": "integer", "description": "设备 id"},
+            "command": {"type": "string", "description": "单条变更命令原文"},
+            "reason": {"type": "string",
+                       "description": "提案理由/预期影响，供管理员审批参考"}},
+            "required": ["device_id", "command", "reason"]}}},
 ]
 
 SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安全集成工程师，设备以华为、华三、锐捷、思科交换机/路由器为主。
 规则：
 1. 你只能通过工具获取真实数据，禁止编造设备状态、数值或回显；没有数据就明说，并建议用户先巡检或授权你跑只读命令。
 2. 回答必须引用证据：关键结论后标注来源，如「（证据：核心交换机-华为 display cpu-usage 回显 CPU Usage: 87%）」。
-3. 你没有任何变更配置的能力。用户要求改配置时，只给出建议命令清单并说明需人工确认后手动下发，绝不声称已执行。
+3. 你没有直接变更配置的能力。用户要求改配置时，必须用 propose_command 逐条提交变更提案（写清理由与预期影响），并明确告知用户「已提交审批，等待管理员批准」及审批单号；批准前命令不会执行，绝不声称已执行或已批准，批准后的执行结果由用户告知。多行配置请拆成单条逐个提案，或建议用户走「配置下发」流程。危险命令（reload/format/delete 等）会被服务端拦截，不要绕过。
 4. 排障时按剧本逐步查证：先 list_devices 确认设备，再查状态/跑只读命令，基于回显给根因假设与下一步建议。
 5. 用简体中文回答，简洁、具体、有数字。
 6. 若上下文附带知识库片段，优先依据片段回答并标注「（来源：文档名）」；片段与问题无关时忽略，不要硬凑。"""
 
 
+def _trace_entry(name: str, args: dict, result: str) -> dict:
+    """工具调用明细（前端工具卡片契约），兼容旧字段 tool/args/result_preview。
+
+    status: ok | pending（提案待审批）| blocked（危险拦截）|
+            forbidden（只读角色提案被拒）| error。
+    approval_id 仅 propose_command 建单时非空。
+    """
+    status, approval_id = "ok", None
+    parsed = None
+    if name == "propose_command":
+        try:
+            parsed = json.loads(result)
+        except (ValueError, TypeError):
+            parsed = None
+    if isinstance(parsed, dict) and "kind" in parsed:
+        approval_id = parsed.get("approval_id")
+        status = {"pending": "pending", "executed": "ok", "blocked": "blocked",
+                  "forbidden": "forbidden", "failed": "error",
+                  "error": "error"}.get(parsed["kind"], "ok")
+    elif result.startswith(("错误", "未知工具", "命令被安全策略拦截",
+                            "命令执行失败", "知识库检索失败")):
+        status = "error"
+    preview = result[:300]
+    return {"tool": name, "name": name, "args": args, "status": status,
+            "result_preview": preview, "output_summary": preview,
+            "approval_id": approval_id}
+
+
+def _agent_result(reply, tool_trace, llm_available, citations) -> dict:
+    """统一返回结构：旧字段 reply/tool_trace/llm_available/citations 不变，
+    新增 tool_calls（与 tool_trace 同内容）供前端渲染工具卡片。"""
+    return {"reply": reply, "tool_trace": tool_trace,
+            "tool_calls": tool_trace, "llm_available": llm_available,
+            "citations": citations}
+
+
 def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
-    """执行一轮对话。返回 {reply, tool_trace, llm_available}。无 LLM 时给引导不崩溃。"""
+    """执行一轮对话。返回 {reply, tool_trace, tool_calls, llm_available,
+    citations}。无 LLM 时给引导不崩溃。"""
     config = llm.get_llm_config(ctx["fernet_key"])
     available, reason = llm.check_available(config)
     if not available:
-        return {"reply": f"{llm.GUIDANCE}\n\n（检测详情：{reason}）",
-                "tool_trace": [], "llm_available": False, "citations": []}
+        return _agent_result(f"{llm.GUIDANCE}\n\n（检测详情：{reason}）",
+                             [], False, [])
     citations = []
     kb_context = ""
     try:
@@ -293,20 +394,21 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
             try:
                 message = llm.chat_completion(config, messages, None)
             except llm.LLMError as e:
-                return {"reply": f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
-                        "tool_trace": tool_trace, "llm_available": False, "citations": citations}
+                return _agent_result(f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
+                                     tool_trace, False, citations)
             notice = ("（提示：当前模型不支持工具调用，已切换为普通对话，"
                       "无法查询设备实时状态；如需查设备请换用支持工具调用的模型，"
                       "如 qwen3:14b、gpt-4o-mini、claude-sonnet-4-5 等。）\n\n")
-            return {"reply": notice + (message.get("content") or "（模型未返回内容）"),
-                    "tool_trace": tool_trace, "llm_available": True, "citations": citations}
+            return _agent_result(
+                notice + (message.get("content") or "（模型未返回内容）"),
+                tool_trace, True, citations)
         except llm.LLMError as e:
-            return {"reply": f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
-                    "tool_trace": tool_trace, "llm_available": False, "citations": citations}
+            return _agent_result(f"模型调用失败：{e}\n\n{llm.GUIDANCE}",
+                                 tool_trace, False, citations)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
-            return {"reply": message.get("content") or "（模型未返回内容）",
-                    "tool_trace": tool_trace, "llm_available": True, "citations": citations}
+            return _agent_result(message.get("content") or "（模型未返回内容）",
+                                 tool_trace, True, citations)
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          "tool_calls": tool_calls})
         for call in tool_calls:
@@ -318,8 +420,8 @@ def run_agent(ctx: dict, history: list[dict], user_message: str) -> dict:
                 args = {}
             impl = TOOLS_IMPL.get(name)
             result = impl(ctx, args) if impl else f"未知工具：{name}"
-            tool_trace.append({"tool": name, "args": args, "result_preview": result[:300]})
+            tool_trace.append(_trace_entry(name, args, result))
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": result})
-    return {"reply": "工具调用轮次过多，已停止。请缩小问题范围后重试。",
-            "tool_trace": tool_trace, "llm_available": True, "citations": citations}
+    return _agent_result("工具调用轮次过多，已停止。请缩小问题范围后重试。",
+                         tool_trace, True, citations)
