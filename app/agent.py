@@ -17,7 +17,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import adaptive, db, followups, inspection, knowledge, llm, platform_log
+from . import (adaptive, db, followups, inspection, knowledge, llm,
+               platform_log)
 from .platform_log import redact_text
 from .command_policy import (
     classify_command_detail,
@@ -257,8 +258,8 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
         "key_fields": key_fields,
         "error_classification": classification,
         "guidance": classification.get("suggested_action") or
-        "只用 key_fields 与 matched_lines 提炼结论；raw_excerpt 仅作短证据，禁止整段复述。",
-        "raw_excerpt": text[:1200], "raw_truncated": len(text) > 1200,
+        "key_fields 为提炼字段，raw_excerpt 为原始回显证据，据此判断。",
+        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
         "raw_length": len(text),
     }
 
@@ -309,7 +310,8 @@ def tool_run_readonly_command(ctx, args) -> str:
     # 管道本地过滤兜底包含在引擎内；占用立即停不连环重试。
     heal = adaptive.execute_readonly_adaptive(
         device, command, transport.run_command,
-        username=ctx.get("username", ""))
+        username=ctx.get("username", ""),
+        task_budget=ctx.get("task_budget"))
     transport.close()
     occupied_attempt = next(
         (a for a in heal["attempts"]
@@ -399,14 +401,15 @@ def tool_run_readonly_batch(ctx, args) -> str:
                 continue
             heal = adaptive.execute_readonly_adaptive(
                 device, command, transport.run_command,
-                username=ctx.get("username", ""))
+                username=ctx.get("username", ""),
+                task_budget=ctx.get("task_budget"))
             structured = structured_command_result(
                 device, heal["command_used"], heal["output"])
             structured.update({
                 "command": command, "command_used": heal["command_used"],
                 "heal_attempts": heal["attempts"],
                 "from_cache": heal["from_cache"], "healed": heal["healed"],
-                "raw_excerpt": structured["raw_excerpt"][:500]})
+                "raw_excerpt": structured["raw_excerpt"][:2000]})
             if heal["exhausted"]:
                 structured["message"] = heal["summary"]
             results.append(structured)
@@ -447,7 +450,7 @@ def tool_get_config(ctx, args) -> str:
                        "interface_config_count": len(re.findall(
                            r"(?im)^\s*interface\s+\S+", text))},
         "guidance": "先提炼配置要点，raw_excerpt 只作证据引用。",
-        "raw_excerpt": text[:1200], "raw_truncated": len(text) > 1200,
+        "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
         "raw_length": len(text)}, ensure_ascii=False)
 
 
@@ -653,7 +656,7 @@ TOOLS_SCHEMA = [
             "required": ["device_id", "command"]}}},
     {"type": "function", "function": {
         "name": "run_readonly_batch",
-        "description": "批量只读采集：一次传多条只读命令，同一会话一次往返采齐（如同时确认接口/VLAN/版本），服务端自动复用状态缓存与报错自愈。需要确认环境状态时优先用它，不要逐条调用 run_readonly_command",
+        "description": "批量只读采集：多条只读命令同一会话一次往返，逐条返回结构化结果与原始回显摘录；服务端复用状态缓存、管道过滤失败自动本地过滤",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer"},
             "commands": {"type": "array", "items": {"type": "string"},
@@ -682,14 +685,7 @@ TOOLS_SCHEMA = [
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "propose_command",
-        "description": "提交完整变更命令序列提案，等待管理员批准后按序执行，绝不直接下发。"
-                       "必须给出视图导航，例如华为改 Vlanif1 地址："
-                       "[system-view, interface Vlanif1, ip address 192.168.254.2 255.255.255.0, quit, return]；"
-                       "思科/锐捷用 configure terminal/interface/exit/end。"
-                       "禁止只提案裸 ip address/shutdown 等缺视图上下文命令；"
-                       "目标不明确时先问用户，不要编造接口。用户粘贴整段配置时把原文放 config_text，"
-                       "服务端自动解析成序列走审批，不要逐行抄写、不要拒绝。重启等高风险走高风险审批，"
-                       "仅灾难级（格式化/恢复出厂/删启动配置）硬拦截；只读命令改用 run_readonly_command。",
+        "description": "提交完整变更命令序列提案等待管理员批准（逐行视图/风险分级/回退/校验由服务端护栏处理），不直接下发。command_sequence 给完整序列（含视图导航）；整段配置原文放 config_text 服务端解析；target_interface 支持单口/范围/列表；缺参数可用【待填:参数名】占位，批准时服务端拦截占位行。返回审批单号与序列明细。",
         "parameters": {"type": "object", "properties": {
             "device_id": {"type": "integer", "description": "设备 id"},
             "command_sequence": {"type": "array", "items": {"type": "string"},
@@ -713,27 +709,15 @@ TOOLS_SCHEMA = [
             "required": ["device_id", "reason"]}}},
 ]
 
-SYSTEM_PROMPT = """你是单机版网络智能运维助手，服务于一名安全集成工程师，设备以华为、华三、锐捷、思科交换机/路由器为主。
-硬规则：
-1. 只能用工具获取真实数据，禁止编造状态、数值、回显或接口名；没有数据就明说缺什么。
-2. 变更没有直接执行权。必须用 propose_command 提交完整 command_sequence：进入系统视图→进入目标接口/上下文→变更行→quit/exit→return/end，并写 reason、target_interface/target_context 与只读 verification_commands。禁止只提案裸 ip address、shutdown、description 等缺视图上下文命令。目标不明确先问用户；服务端返回 needs_input 时，若上下文能确定目标就补全重提，不能确定只问缺失项。批准前绝不声称已执行。
-3. 只读查询优先用带管道过滤的精确命令，如 display current-configuration | include 254；不要为了找一行拉整份配置再倾倒给用户。
-4. 回答直接给结论，说完即止：先一句话结论；再列关键发现（带数字、去重、按重要性排序，最多 5 条）；异常与风险有才写、没有不写。禁止「下一步建议」段落、客套收尾、罗列可选动作、反问要不要继续——用户需要时会自己问。仅两种情况可提问：真正阻塞需用户决策（缺目标接口、审批待批、高风险确认），或目标本身有歧义且查证无法消除。证据只引命令名与关键值，正文不要倾倒大段回显，不重复工具卡片已有内容，不逐条复述执行过程。后续命令建议只以按钮形式呈现，正文不文字复述。
-5. 多步任务先用一句话说明计划，再调用工具；执行中不 narrate 每一步，结束只给汇总、影响与待用户决策项。
-6. 失败叙事先说影响，再说 error_classification 分类与已尝试的自愈，最后说需要用户确认什么；不要堆报错原文。命令不存在换 equivalent_command；语法错误修正参数；权限不足明说；视图不对生成完整修正序列重新提案；功能未开启（如 LLDP）明说无法获取并提案开启。不要原样重复失败命令。
-7. LLDP 未开启时必须明确说「设备未开启 LLDP，拓扑无法自动发现」，不要把空拓扑说成无邻居。
-8. 知识库片段相关时标注（来源：文档名），无关时忽略。用简体中文，简洁、具体、有数字。
-9. 意图理解：用户给整段配置=要下发到当前设备，立即用 propose_command 的 config_text 提交审批（解析存疑行会在审批卡标出），不要先长篇分析、不要拒绝、不要说「不能执行」；用户给回显/日志=要分析；用户给问题=要排查。意图不确定时只问一句话确认，不直接拦截。
-10. 拦截可见：工具返回 blocked/needs_input 时，必须在回答中明确说明拦了什么、为什么、怎么改或如何走审批；can_approve=true 时应改走审批提案而不是拒绝用户。绝不静默吞掉、假装执行或含糊带过。
-11. 后续命令建议：回答末尾可附一个 ```followup_commands 代码块，内含 JSON 数组（最多 2 条），每条 {"label": "按钮文案", "command": "单条命令"} 或 {"label": "...", "command_sequence": ["system-view", "...", "quit"]}（变更序列）。只读建议用户点击直接执行，变更建议点击建审批单。命令必须与设备厂商适配（华为/华三用 display，锐捷/思科用 show），不要给灾难级命令；服务端会校验，不合规的会被丢弃。正文不要复述这个代码块。
-12. 变更窗口：用户说夜里/凌晨再改、先挂着到窗口时，propose_command 带 change_window_start/end（如 00:00/06:00，本机本地时间可跨零点）；窗外批准会被服务端拒绝并保留挂单，不要声称已安排自动执行（到点只提醒，仍需管理员批准）。
-13. 批量与范围：用户说「1~24 口」「所有接入端口」「批量」时，target_interface 填范围（如 GigabitEthernet0/0/1~GigabitEthernet0/0/24），command_sequence 只写变更行本身（如 port link-type access、port default vlan 100），服务端自动补 port-group/interface range 导航；绝不逐口展开几十行。范围不确定时先用一条只读命令确认接口清单（如 display interface brief），能查的自己查，不要反问用户能查到的信息；查不到再问。提案理由写清影响范围与数量。
-14. 只读失败处理：工具返回 serial_occupied（串口被终端占用）时，立即停止发其他命令，明确请用户断开终端后再查，不要连环重试、不要说成设备故障。管道过滤失败服务端已自动本地过滤；仍失败时换等价命令或去掉过滤拉全量本地判断，不要原样重复、不要连环发四条同类失败命令。失败原因必须在回答中用人话说明。
-15. 结合设备实际：上下文给了当前设备型号/接口/VLAN 摘要时，提案必须与之适配（接口命名、数量、已有 VLAN）；摘要缺失或过期时先只读确认再提案。少问废话：能从上下文/只读查询确定的直接做，变更走审批直接提案，只在真正缺关键信息（如目标 VLAN 号）时问一句。
-17. 目标驱动与效率：先形成目标与验证方法再行动；确认环境状态用 run_readonly_batch 一次采齐，复用画像/缓存不重复查；简单任务走快速路径直接提案，复杂任务才多轮。完成以目标达成验证为准（如 VLAN 生效接口数），不是命令发完。
-18. 自愈分工：只读命令的换写法/本地过滤/重连已由服务端自适应引擎自动完成（结果含 heal_attempts），不要自己连环重试同类命令；引擎汇总已尝试路径仍失败时，把卡点汇总给用户求助。变更报错只生成修正提案走审批，绝不自动重发。
-19. 经验复用：上下文含设备环境画像（已验证命令/踩过的坑）时优先复用已验证写法、避开已证伪写法；与实时回显冲突时以实时为准。
-20. 引用巡检与历史经验：回答「最近状态/上次巡检」类问题直接引用巡检结构化数据并带时间戳与采集通道（via/channel），不重新采集；stale=true（>24 小时）必须明示数据时间并建议重新巡检。上下文或工具结果带 knowledge_refs/知识库结构化条目时，优先引用其处置步骤并明示来源（如「来源：对话笔记《标题》」）；带剧本结果上下文时基于判定结论接续分析，不要重查剧本已跑过的命令。"""
+SYSTEM_PROMPT = """你是网络运维专家，服务于一名安全集成工程师，设备以华为、华三、锐捷、思科交换机/路由器为主。问答、理解、排障、执行都在同一对话里由你判断：能直接答的直接答；解释配置/回显就讲清含义与影响；排障按假设-验证迭代；要改配置就生成完整命令序列提案走审批。用户一句话可纠正方向，以最新指令为准。
+
+理解口语化中文指令：「5口」=GigabitEthernet0/0/5（华为/华三）、「模板命名为test」=认证模板/方案名 test、「freeip设置为172.16.0.2」=认证前放行地址。任何需求凭你的通用运维知识处理，不依赖预设任务清单。参数齐全直接提案，不要连环 display 探测来确认你已能判断的事；需要确认现状时自己决定查什么，少量、目的明确、一次批量查清。缺关键参数（如共享密钥）只问一个问题，或在提案中以【待填:参数名】占位并明示。拿不准的语法用只读探测或 ? 帮助确认，不编造不存在的命令。
+
+厂商常识：华为/华三 system-view 进系统视图、quit 逐级退、return 回用户视图，批量口 port-group/interface range；思科/锐捷 configure terminal、exit、end，批量口 interface range。模板/方案/域先建后绑到接口。批量范围在 target_interface 填范围、序列只写变更行，服务端补端口组导航，不要逐口展开。
+
+安全边界（平台护栏，不可绕过）：变更只能经 propose_command 提交完整序列审批（逐行视图与风险分级、回退、校验命令），批准前绝不声称已执行；仅灾难级（格式化/恢复出厂/删启动配置）硬拦截，拦截必须向用户说明拦了什么、为什么、如何改走审批；高风险（重启等）走高风险审批。只读命令直接执行，管道过滤可用。串口被终端占用时停止发命令并请用户断开终端。LLDP 未开启就明说无法自动发现拓扑，不把空拓扑说成无邻居。
+
+回答直接给结论，说完即止：关键发现带数字，异常有才写；禁止「下一步建议」段落、客套收尾、反问要不要继续——用户需要时会自己问；仅真正阻塞需决策时提问。证据引命令名与关键值，正文不要倾倒大段回显。知识库/巡检/经验引用标注来源与时间，过期数据明示。变更窗口：用户说夜里再改时提案带 change_window_start/end，到点只提醒仍需批准。用简体中文。"""
 
 
 def _trace_entry(name: str, args: dict, result: str) -> dict:
@@ -851,22 +835,20 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
 
 
 def _compact_tool_result_for_model(name: str, result: str) -> str:
-    """给模型的工具结果只保留决策字段，避免回显淹没上下文导致回答发散。"""
+    """给模型的工具结果优先保真：结构化字段与原始回显都保留，
+    仅在超限时截断并标注，不把证据压到模型无法判断。"""
     try:
         parsed = json.loads(result)
     except (ValueError, TypeError):
-        return str(result or "")[:1600]
+        return str(result or "")[:6000]
     if isinstance(parsed, list):
-        return json.dumps(parsed[:20], ensure_ascii=False)[:3000]
+        return json.dumps(parsed[:40], ensure_ascii=False)[:8000]
     if not isinstance(parsed, dict):
-        return str(parsed)[:1600]
+        return str(parsed)[:6000]
     compact = dict(parsed)
-    if compact.get("key_fields"):
-        compact.pop("raw_excerpt", None)
-    elif compact.get("raw_excerpt"):
-        compact["raw_excerpt"] = str(compact["raw_excerpt"])[:700]
-    if compact.get("output"):
-        compact["output"] = str(compact["output"])[:700]
+    for field in ("raw_excerpt", "output"):
+        if compact.get(field) and len(str(compact[field])) > 4000:
+            compact[field] = str(compact[field])[:4000] + "…（已截断）"
     approval = compact.get("approval")
     if isinstance(approval, dict):
         compact["approval"] = {
@@ -879,41 +861,20 @@ def _compact_tool_result_for_model(name: str, result: str) -> str:
                            if key in ("cpu_percent", "memory_percent",
                                       "interfaces_total", "interfaces_down",
                                       "routes", "lldp_status", "version")}
-    return json.dumps(compact, ensure_ascii=False)[:6000]
+    return json.dumps(compact, ensure_ascii=False)[:16000]
 
 
 def normalize_agent_reply(reply: str, tool_trace=None) -> str:
-    """回答后处理：去大段回显/重复行，纠正待审批误称已执行，结论先行。"""
+    """回答后处理最小化（薄 harness）：只做安全与状态兜底。
+
+    不改写模型结论、不剥离模型认为重要的内容、不强制格式；
+    「下一步建议」不展示靠提示词引导，不靠粗暴删段。仅保留：
+    待审批误称已执行的纠正、拦截/缺参数的可见性补充、超长截断。
+    XSS 转义在前端渲染层。
+    """
     text = str(reply or "").strip()
     if not text:
         return "结论：模型未返回有效内容，请缩小问题范围后重试。"
-    # 长代码块通常是原始回显倾倒；短命令序列保留。
-    def _replace_code(match):
-        body = match.group(1).strip()
-        if len(body.splitlines()) <= 8 and len(body) <= 900:
-            return match.group(0)
-        return "（原始回显已在终端区留痕，正文不重复贴出。）"
-    text = re.sub(r"```(?:\w+)?\n(.*?)```", _replace_code, text, flags=re.S)
-    # 回答风格：删除模型自加的「下一步建议」类段落（标题起至文末或
-    # 下一标题前），结论+发现说完即止；阻塞提问由下方确定性逻辑补
-    text = re.sub(
-        r"(?ms)^[\s#>*\-]*(下一步建议|建议下一步|后续建议|下一步|建议)"
-        r"[:：]?\s*\n.*?(?=^#{1,6}\s|\Z)", "", text).strip()
-    text = re.sub(r"(?m)^[\s#>*\-]*(下一步建议|后续建议)[:：].*$", "",
-                  text).strip()
-    seen = set()
-    lines = []
-    for raw in text.splitlines():
-        line = raw.rstrip()
-        normalized = re.sub(r"^[\s>*#-]+", "", line).strip().lower()
-        if normalized and len(normalized) >= 8:
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-        if lines and not line.strip() and not lines[-1].strip():
-            continue
-        lines.append(line)
-    text = "\n".join(lines).strip()
     trace = tool_trace or []
     pending = [item for item in trace if item.get("status") == "pending"]
     if pending:
@@ -923,26 +884,22 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
         approval_ids = [str(item.get("approval_id")) for item in pending
                         if item.get("approval_id")]
         if approval_ids and not any(f"#{item}" in text for item in approval_ids):
-            text += f"\n\n待你决策：审批单 #{'、#'.join(approval_ids)} 已提交，请在审批区批准或拒绝。"
+            text += f"\n待你决策：审批单 #{'、#'.join(approval_ids)} 已提交，请在审批区批准或拒绝。"
     blocked = [item for item in trace if item.get("status") == "blocked"]
     for item in blocked:
         note = item.get("message") or "命令被拦截，未执行。"
         if note[:24] not in text and "拦截" not in text:
-            text += f"\n\n拦截说明：{note}"
+            text += f"\n拦截说明：{note}"
         if item.get("can_approve") and "审批" not in text:
             text += "\n该命令可改为审批提案，管理员批准后执行。"
     needs_input = [item for item in trace if item.get("missing_field")]
     if needs_input and "接口" not in text and "上下文" not in text:
         field = needs_input[0].get("missing_field")
-        text += ("\n\n需要你补充：目标接口（如 Vlanif1）。"
+        text += ("\n需要你补充：目标接口（如 Vlanif1）。"
                  if field == "target_interface"
-                 else "\n\n需要你补充：目标上下文（如 acl 2000 / ospf 1）。")
-    if trace and not re.search(r"(结论|已提交|未建|无法|正常|异常|失败|拦截|待审批)",
-                               text[:100]):
-        if not text.startswith(("#", "-", "*")):
-            text = "结论：" + text
-    if len(text) > 6000:
-        text = text[:6000].rstrip() + "\n\n（回答过长已截断，完整回显见终端区与审计记录。）"
+                 else "\n需要你补充：目标上下文（如 acl 2000 / ospf 1）。")
+    if len(text) > 20000:
+        text = text[:20000].rstrip() + "\n（回答过长已截断，完整回显见终端区与审计记录。）"
     return text
 
 
@@ -1084,6 +1041,47 @@ def build_device_context(device: dict) -> str:
     return "".join(parts)
 
 
+_CONFIG_KEYWORDS = ("dot1x", "radius", "authentication", "aaa", "vlan",
+                    "dhcp", "snmp", "ssh", "telnet", "stp", "eth-trunk",
+                    "port-security", "observe-port", "mirroring",
+                    "ip route", "free-rule")
+
+
+def _related_config_context(device_id, message: str) -> str:
+    """从最新配置备份抽与指令相关的现有配置片段喂给模型。
+
+    让模型像人一样判断「已有什么、还缺什么」，而不是靠连环 display
+    探测。只抽关键词命中行（脱敏、限长），无备份返回空。
+    """
+    if not device_id:
+        return ""
+    text = str(message or "").lower()
+    keywords = [k for k in _CONFIG_KEYWORDS if k in text]
+    if "802" in text and "dot1x" not in keywords:
+        keywords.append("dot1x")
+    if not keywords:
+        return ""
+    try:
+        row = db.query_one(
+            "SELECT * FROM config_backups WHERE device_id=?"
+            " ORDER BY id DESC LIMIT 1", (device_id,))
+        if not row:
+            return ""
+        path = db.CONFIG_DIR / str(device_id) / row["filename"]
+        lines = Path(path).read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except Exception:  # noqa: BLE001 - 上下文增强失败不阻断对话
+        return ""
+    hits = [ln.rstrip() for ln in lines
+            if any(k in ln.lower() for k in keywords)][:40]
+    if not hits:
+        return (f"\n【相关现有配置】最新备份（{row['created_at']}）中未发现"
+                f"与 {'/'.join(keywords)} 相关的配置行，大概率尚未配置。")
+    return (f"\n【相关现有配置片段】（最新备份 {row['created_at']}，"
+            "与实时状态可能有差异，冲突以实时回显为准）\n"
+            + redact_text("\n".join(hits))[:2000])
+
+
 def run_agent(ctx: dict, history: list[dict], user_message: str,
               images: list[dict] | None = None,
               context: dict | None = None) -> dict:
@@ -1221,13 +1219,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             profile_text = adaptive.profile_context(current)
             if profile_text:
                 device_hint += "\n" + profile_text
+            device_hint += _related_config_context(
+                current["id"], user_message or "")
     # v2.2 目标驱动计划：目标/步骤/验证方法随结果返回前端紧凑展示，
     # 决策轨迹写平台日志 agent 类别
     plan = adaptive.build_plan(user_message or "", current)
     ctx["goal_text"] = user_message or ""
-    device_hint += ("\n【执行计划】目标：" + (plan["goal"]["text"][:120] or "—")
-                    + "；步骤：" + " → ".join(s["label"] for s in plan["steps"])
-                    + ("；快速路径：复用画像/经验直接推进" if plan["fast_path"] else ""))
     # 剧本联动（4.1）：前端一键带入的剧本结果注入上下文并明示，
     # Agent 接续分析不重查；服务端重建/脱敏/限长，不信任前端原文
     playbook_context = sanitize_playbook_context(context)
@@ -1270,9 +1267,9 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     messages = [{"role": "system",
                  "content": SYSTEM_PROMPT + device_hint + kb_context
                  + extra_context}]
-    for h in history[-10:]:
+    for h in history[-20:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
-            messages.append({"role": h["role"], "content": str(h["content"])[:2000]})
+            messages.append({"role": h["role"], "content": str(h["content"])[:6000]})
     if vision:
         parts = [{"type": "text", "text": user_message or "请分析附带的图片。"}]
         for img in validated_images:
@@ -1321,6 +1318,14 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         plan["heal_attempts"] = [
             attempt for t in tool_trace
             for attempt in (t.get("heal_attempts") or [])]
+        budget_obj = ctx.get("task_budget")
+        if budget_obj is not None:
+            plan["budget"] = {
+                "explore_used": budget_obj.explore_used,
+                "explore_limit": budget_obj.explore_limit,
+                "readonly_commands": budget_obj.readonly_commands,
+                "elapsed_sec": round(budget_obj.elapsed(), 1),
+                "proposed": budget_obj.proposed}
         return _agent_result(image_notice + clean_reply, tool_trace, avail,
                              citations, images_sent=vision,
                              image_notice=image_notice,
@@ -1360,9 +1365,47 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             duration_ms=int((time.monotonic() - started) * 1000))
         return result
 
-    for _ in range(8):
+    # 任务级预算兜底（防失控，不束缚正常路径）：探索批次/总时长超限
+    # 且仍未提案时，把已确认事实与卡点回喂模型，要求其立即提案或
+    # 只问一个阻塞问题；下一轮工具收窄为 propose_command。
+    budget = adaptive.TaskBudget()
+    ctx["task_budget"] = budget
+    convergence_injected = False
+    propose_only = False
+    change_intent = plan["goal"].get("kind") == "change"
+    for _round in range(16):
+        if (change_intent and not budget.proposed
+                and not convergence_injected
+                and budget.explore_exhausted()):
+            convergence_injected = True
+            propose_only = True
+            facts = "；".join(budget.confirmed_facts[:8]) or "尚无确认事实"
+            messages.append({"role": "user", "content": (
+                "【平台收敛提示】本任务探索预算已用完"
+                f"（只读 {budget.explore_used} 批/{budget.readonly_commands} 条，"
+                f"耗时 {budget.elapsed():.0f} 秒），仍未生成提案。"
+                f"已确认事实：{facts}。现在必须二选一："
+                "1) 立即用 propose_command 生成完整命令序列提案"
+                "（缺参数用【待填:参数名】占位并在理由明示）；"
+                "2) 只向用户问一个真正阻塞的问题。不要再发只读探测。")})
+            platform_log.record(
+                "agent",
+                f"收敛兜底触发（{(current or {}).get('name', '')}）："
+                f"探索 {budget.explore_used} 批、"
+                f"{budget.readonly_commands} 条只读、"
+                f"{budget.elapsed():.0f} 秒未提案，要求模型提案或提问",
+                level="warn", username=ctx.get("username", ""),
+                device_id=ctx.get("device_id"),
+                detail={"explore_used": budget.explore_used,
+                        "readonly_commands": budget.readonly_commands,
+                        "elapsed_sec": round(budget.elapsed(), 1),
+                        "facts": budget.confirmed_facts[:8]})
+        tools_now = None if degraded else (
+            [t for t in TOOLS_SCHEMA
+             if t["function"]["name"] == "propose_command"]
+            if propose_only else TOOLS_SCHEMA)
         try:
-            message = call_llm(None if degraded else TOOLS_SCHEMA)
+            message = call_llm(tools_now)
         except llm.ToolUnsupportedError:
             # 模型不支持工具调用：降级为普通对话，明确告知无法查设备
             degraded = True
@@ -1415,6 +1458,27 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 signals["device_id"] = args["device_id"]
             if name == "run_readonly_command" and args.get("command"):
                 signals["executed_commands"].append(str(args["command"]))
+            if name == "propose_command" and isinstance(parsed_result, dict) \
+                    and parsed_result.get("kind") == "pending":
+                budget.proposed = True
+            if isinstance(parsed_result, dict):
+                summary = (parsed_result.get("message")
+                           or parsed_result.get("summary") or "")
+                if summary:
+                    budget.note_fact(f"{name}：{summary}")
+                for sub in parsed_result.get("results") or []:
+                    if isinstance(sub, dict) and sub.get("command"):
+                        budget.note_fact(
+                            f"{sub['command']} → "
+                            f"{sub.get('status') or '已查'}")
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": _compact_tool_result_for_model(name, result)})
-    return done("工具调用轮次过多，已停止。请缩小问题范围后重试。", True)
+        if any((c.get("function") or {}).get("name") in
+               ("run_readonly_command", "run_readonly_batch")
+               for c in tool_calls):
+            budget.explore_used += 1
+    facts = "；".join(budget.confirmed_facts[:8])
+    return done("结论：本任务探索已达上限仍未生成提案，已停止继续探测。"
+                + (f"已确认：{facts}。" if facts else "")
+                + "请补充缺失的关键参数（如目标接口、密钥）后我直接提案。",
+                True)

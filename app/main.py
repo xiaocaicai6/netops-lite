@@ -2364,6 +2364,8 @@ class SettingsBody(BaseModel):
     snapshot_keep_daily: int | None = None
     # v2.2 Agent 自适应
     agent_heal_budget: int | None = None
+    agent_explore_batches: int | None = None
+    agent_task_budget_sec: int | None = None
     agent_state_cache_sec: int | None = None
     agent_probe_enabled: bool | None = None
 
@@ -2428,6 +2430,10 @@ def get_settings(request: Request):
             "snapshot_last_at": s.get("snapshot_last_at") or "",
             "snapshot_last_error": s.get("snapshot_last_error") or "",
             "agent_heal_budget": int(float(s.get("agent_heal_budget") or 4)),
+            "agent_explore_batches": int(
+                float(s.get("agent_explore_batches") or 4)),
+            "agent_task_budget_sec": int(
+                float(s.get("agent_task_budget_sec") or 180)),
             "agent_state_cache_sec": int(
                 float(s.get("agent_state_cache_sec") or 120)),
             "agent_probe_enabled": s.get("agent_probe_enabled", "1") == "1",
@@ -2449,6 +2455,12 @@ def update_settings(body: SettingsBody, request: Request):
             0, min(int(data["topology_refresh_min"]), 1440))
     if "agent_heal_budget" in data:
         data["agent_heal_budget"] = max(0, min(int(data["agent_heal_budget"]), 12))
+    if "agent_explore_batches" in data:
+        data["agent_explore_batches"] = max(
+            0, min(int(data["agent_explore_batches"]), 12))
+    if "agent_task_budget_sec" in data:
+        data["agent_task_budget_sec"] = max(
+            10, min(int(data["agent_task_budget_sec"]), 900))
     if "agent_state_cache_sec" in data:
         data["agent_state_cache_sec"] = max(
             0, min(int(data["agent_state_cache_sec"]), 3600))

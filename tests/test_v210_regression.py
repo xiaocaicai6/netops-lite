@@ -254,7 +254,7 @@ class TestAgentContextAndFrontend(unittest.TestCase):
         self.assertIn("COM4", text)
         self.assertIn("批量", agent.SYSTEM_PROMPT)
         self.assertIn("port-group", agent.SYSTEM_PROMPT)
-        self.assertIn("serial_occupied", agent.SYSTEM_PROMPT)
+        self.assertIn("串口被终端占用", agent.SYSTEM_PROMPT)
 
     def test_logout_not_in_nav(self):
         self.assertNotIn('<div class="nav-item" onclick="doLogout()">', HTML)

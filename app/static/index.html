@@ -1278,6 +1278,8 @@
           <div class="grid">
             <div><label>自愈预算（同一目标最多策略切换次数）</label><input id="set-agent-heal-budget" type="number" min="0" max="12"></div>
             <div><label>状态缓存时长（秒，0=关闭）</label><input id="set-agent-cache-sec" type="number" min="0" max="3600"></div>
+            <div><label>探索预算（只读批次上限，兜底防失控）</label><input id="set-agent-explore-batches" type="number" min="0" max="12"></div>
+            <div><label>任务时长预算（秒，兜底防失控）</label><input id="set-agent-task-budget-sec" type="number" min="10" max="900"></div>
             <div><label style="margin-top:22px"><input type="checkbox" id="set-agent-probe"> 能力探测（? 帮助类只读试探）</label></div>
           </div>
           <div class="row" style="margin-top:12px">
@@ -1403,7 +1405,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.4.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -7063,6 +7065,8 @@ async function loadSettings() {
     $('set-snapshot-enabled').checked = sys.snapshot_enabled !== false;
     $('set-agent-heal-budget').value = sys.agent_heal_budget ?? 4;
     $('set-agent-cache-sec').value = sys.agent_state_cache_sec ?? 120;
+    $('set-agent-explore-batches').value = sys.agent_explore_batches ?? 4;
+    $('set-agent-task-budget-sec').value = sys.agent_task_budget_sec ?? 180;
     $('set-agent-probe').checked = sys.agent_probe_enabled !== false;
     restoreDirtySettingsFields(dirtySnapshot);
     if (!isAdmin()) {
@@ -7119,6 +7123,8 @@ async function saveSettings(btn) {
     snapshot_enabled: $('set-snapshot-enabled').checked ? 1 : 0,
     agent_heal_budget: parseInt($('set-agent-heal-budget').value) || 0,
     agent_state_cache_sec: parseInt($('set-agent-cache-sec').value) || 0,
+    agent_explore_batches: parseInt($('set-agent-explore-batches').value) || 0,
+    agent_task_budget_sec: parseInt($('set-agent-task-budget-sec').value) || 180,
     agent_probe_enabled: $('set-agent-probe').checked ? 1 : 0,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
@@ -7155,6 +7161,8 @@ async function saveSettings(btn) {
     snapshot_enabled: system.snapshot_enabled,
     agent_heal_budget: system.agent_heal_budget,
     agent_state_cache_sec: system.agent_state_cache_sec,
+    agent_explore_batches: system.agent_explore_batches,
+    agent_task_budget_sec: system.agent_task_budget_sec,
     agent_probe_enabled: system.agent_probe_enabled,
   };
   if (alerts.smtp.password) body.alert_smtp_password = alerts.smtp.password;

@@ -56,6 +56,50 @@ def probe_enabled() -> bool:
     return str(db.get_settings().get("agent_probe_enabled", "1")) != "0"
 
 
+def explore_batches() -> int:
+    """任务级探索预算：最多几批只读确认后必须提案或只问一个问题。"""
+    return _setting_int("agent_explore_batches", 4, 0, 12)
+
+
+def task_budget_sec() -> int:
+    """任务级总时长预算（秒）：超限强制收敛，不无限探索。"""
+    return _setting_int("agent_task_budget_sec", 180, 10, 900)
+
+
+class TaskBudget:
+    """单轮对话的任务级预算：探索批次、总时长、自愈次数累计。
+
+    v2.5 真机原案：自愈预算按单命令计、探索无上限，Agent 22 条
+    只读探测、6 次模型调用始终不提案。预算按任务累计后，超限由
+    agent 层强制收敛（提案或只问一个阻塞问题）。
+    """
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.explore_limit = explore_batches()
+        self.time_limit = task_budget_sec()
+        self.explore_used = 0
+        self.heal_used = 0
+        self.readonly_commands = 0
+        self.proposed = False
+        self.confirmed_facts: list[str] = []
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def explore_exhausted(self) -> bool:
+        return (self.explore_used >= self.explore_limit
+                or self.elapsed() >= self.time_limit)
+
+    def heal_remaining(self) -> int:
+        return max(0, heal_budget() - self.heal_used)
+
+    def note_fact(self, fact: str) -> None:
+        fact = " ".join(str(fact or "").split())[:200]
+        if fact and fact not in self.confirmed_facts:
+            self.confirmed_facts.append(fact)
+
+
 # ------------------------------------------------------------------ 状态缓存
 _cache: dict = {}
 _cache_lock = threading.Lock()
@@ -250,10 +294,29 @@ def profile_context(device: dict) -> str:
 
 # ------------------------------------------------------------------ 经验记忆
 
+def _normalize_pattern(command: str) -> str:
+    """经验签名归一：只归一参数型数字，不破坏命令词内数字。
+
+    v2.5 真机原案：旧实现把 dot1x 归一成 dot#x、vlan100 变 vlan#，
+    经验签名与命令词脱钩。规则：接口名/IP 先整体归一；其余仅把
+    独立数字 token（两侧非字母数字）换 #，dot1x/802.1x/vlan100/
+    eth-trunk1 等含数字命令词原样保留。
+    """
+    text = " ".join(str(command or "").split())
+    text = re.sub(r"(?i)\b(GigabitEthernet|XGigabitEthernet|"
+                  r"TenGigabitEthernet|Ethernet|GE|Vlanif|LoopBack|"
+                  r"Eth-Trunk|Bridge-Aggregation|Port-channel)"
+                  r"\d+(?:/\d+)*",
+                  lambda m: m.group(1) + "#", text)
+    text = re.sub(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
+                  "#.#.#.#", text)
+    text = re.sub(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", "#", text)
+    return text
+
+
 def command_signature(command: str) -> str:
-    """命令签名：数字归一（接口号/VLAN 号不区分），同类任务可复用。"""
-    normalized = " ".join(str(command or "").lower().split())
-    normalized = re.sub(r"\d+", "#", normalized)
+    """命令签名：参数数字归一（接口号/IP 不区分），命令词数字保留。"""
+    normalized = _normalize_pattern(command).lower()
     return hashlib.sha1(normalized.encode()).hexdigest()[:16]
 
 
@@ -268,7 +331,7 @@ def record_experience(device: dict, command: str, outcome: str,
     if outcome not in ("success", "failure", "pitfall", "capability"):
         return None
     signature = command_signature(command)
-    pattern = re.sub(r"\d+", "#", " ".join(str(command or "").split()))
+    pattern = _normalize_pattern(command)
     now = db.now_iso()
     try:
         existing = db.query_one(
@@ -332,12 +395,14 @@ def lookup_experience(device: dict, command: str) -> dict | None:
         return None
     if not row:
         return None
-    platform_log.record(
-        "agent", f"经验命中（{device.get('name')}）：{row['command_pattern']}"
-        f" 历史结论 {row['outcome']}",
-        device_id=device["id"], device_name=device.get("name") or "",
-        detail={"experience_id": row["id"], "outcome": row["outcome"],
-                "category": row["category"], "hits": row["hits"]})
+    # 只在经验真正改变行为（避坑）时记日志，常规命中不刷屏
+    if row["outcome"] == "failure":
+        platform_log.record(
+            "agent", f"经验避坑（{device.get('name')}）：{row['command_pattern']}"
+            " 历史失败，优先换已验证写法",
+            device_id=device["id"], device_name=device.get("name") or "",
+            detail={"experience_id": row["id"], "outcome": row["outcome"],
+                    "category": row["category"], "hits": row["hits"]})
     return dict(row)
 
 
@@ -911,16 +976,21 @@ def heal_candidates(command: str, category: str, vendor: str,
 
 
 def execute_readonly_adaptive(device: dict, command: str, runner,
-                              username: str = "") -> dict:
+                              username: str = "",
+                              task_budget: TaskBudget | None = None) -> dict:
     """只读自适应执行：缓存→经验避坑→执行→分类自愈（预算内）→沉淀。
 
     runner(command)->output 负责真实传输（可复用同一会话批量执行）；
     抛异常视为传输错误。返回 {output, command_used, attempts[],
     from_cache, healed, exhausted, summary}。变更命令不走这里。
+    task_budget 给定时自愈次数按任务累计扣减，不按单命令重置。
     """
     from .command_policy import run_readonly_with_fallback
 
     budget = heal_budget()
+    if task_budget is not None:
+        budget = min(budget, task_budget.heal_remaining())
+        task_budget.readonly_commands += 1
     attempts = []
     cached = cache_get(device["id"], command)
     if cached:
@@ -981,8 +1051,15 @@ def execute_readonly_adaptive(device: dict, command: str, runner,
                              "note": note, "filter_notes": notes})
             cache_put(device["id"], command, output)
             observe_output(device, cmd, output)
-            record_experience(device, cmd, "success", source="adaptive")
+            if task_budget is not None and len(attempts) > 1:
+                task_budget.heal_used += len(attempts) - 1
+            # 经验只记有信息量的：常规 display 成功不逐条沉淀刷日志；
+            # 自愈换写法成功才记已验证形态（capability）。
             if cmd != command:
+                record_experience(
+                    device, cmd, "capability",
+                    detail=f"替代「{command}」的已验证写法（{strategy}）",
+                    source="adaptive")
                 record_experience(
                     device, command, "failure", category=last_category,
                     detail=f"原写法失败，已用「{cmd}」替代成功（{strategy}）",
@@ -1008,11 +1085,20 @@ def execute_readonly_adaptive(device: dict, command: str, runner,
                          "error": " ".join(str(output).split())[:300]})
         if category in ("permission_denied", "feature_disabled"):
             break
-        for cand in heal_candidates(cmd, category,
-                                    device.get("vendor") or "",
-                                    get_profile(device)):
-            if cand["command"]:
-                queue.append((cand["command"], cand["strategy"], cand["note"]))
+        if category in ("command_not_found", "syntax_error") \
+                and len(attempts) >= 2:
+            break
+        candidates = [c for c in heal_candidates(
+            cmd, category, device.get("vendor") or "", get_profile(device))
+            if c["command"]]
+        if category in ("command_not_found", "syntax_error"):
+            # 不存在的查看语法：记经验并只换路一次，不连环试同类写法
+            # 烧满预算（v2.5 真机原案 display dot1x-access-profile name）
+            candidates = candidates[:1]
+        for cand in candidates:
+            queue.append((cand["command"], cand["strategy"], cand["note"]))
+    if task_budget is not None and len(attempts) > 1:
+        task_budget.heal_used += len(attempts) - 1
     record_experience(device, command, "failure", category=last_category,
                       detail="自愈预算内未成功：" + "；".join(
                           f"{a['strategy']}:{a['command']}" for a in attempts),

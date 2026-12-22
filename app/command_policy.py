@@ -826,13 +826,14 @@ def max_risk(items) -> str:
 
 # ------------------------------------------------------------------ 视图模型
 
-def _view(kind: str, target: str = "", prompt: str = "") -> dict:
+def _view(kind: str, target: str = "", prompt: str = "",
+          parent: str = "") -> dict:
     label = VIEW_LABELS.get(kind, VIEW_LABELS["unknown"])
     if target and kind in ("interface", "vlan", "ospf", "bgp", "acl",
                            "user-interface", "line", "other-config"):
         label = f"{label}（{target}）"
     return {"kind": kind, "target": target or "", "label": label,
-            "prompt": prompt or ""}
+            "prompt": prompt or "", "parent": parent or ""}
 
 
 def view_from_prompt(prompt: str, vendor: str | None = None) -> dict:
@@ -932,7 +933,8 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
         if current.get("kind") in ("interface", "vlan", "ospf", "bgp", "acl",
                                    "aaa", "user-interface", "line",
                                    "route-policy", "other-config"):
-            return _view("system")
+            # AAA 内方案/域子视图 quit 回 AAA，不直接回系统视图
+            return _view(current.get("parent") or "system")
         return _view("privileged" if family == "ios" else "user")
     if low in ("enable", "super") or low.startswith(("enable ", "super ")):
         return _view("privileged")
@@ -973,11 +975,23 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
     match = re.match(r"(?i)route-policy\s+(\S+)", cmd)
     if match:
         return _view("route-policy", match.group(1))
+    # AAA 内子视图：方案/域在 aaa 视图内进入，quit 回 aaa；域视图内的
+    # authentication-scheme <名> 是绑定行，不是导航。
+    if current.get("kind") == "aaa" and re.match(
+            r"(?i)(authentication-scheme|authorization-scheme|"
+            r"accounting-scheme|service-scheme|domain)\s+\S+\s*$", cmd):
+        return _view("other-config", cmd, parent="aaa")
+    # 模板类子视图（v2.5 dot1x 配方真机原案）：进入后内行在子视图执行。
+    # 注意 authentication-profile <name>（无 name 关键字）是接口绑定行，
+    # 不是导航；只有 authentication-profile name <name> 才进子视图。
     if re.match(r"(?i)(dhcp\s+server\s+ip-pool|ip\s+pool|isis\s+\S+|"
-                r"authentication-profile\s+\S+|"
+                r"authentication-profile\s+name\s+\S+|"
+                r"dot1x-access-profile\s+name\s+\S+|"
+                r"free-rule-template\s+name\s+\S+|"
                 r"(radius-server|hwtacacs-server)\s+template\s+\S+|"
+                r"radius\s+scheme\s+\S+|"
                 r"traffic\s+(classifier|behavior|policy)\s+\S+|"
-                r"qos-profile\s+\S+|domain\s+\S+|ap-group\s+\S+|"
+                r"qos-profile\s+\S+|ap-group\s+\S+|"
                 r"wlan\s+\S+|security-profile\s+\S+)", cmd):
         return _view("other-config", cmd)
     return None
@@ -1007,6 +1021,40 @@ def required_views(command: str, vendor: str | None = None) -> tuple[set[str] | 
         return {"interface"}, "接口配置"
     if low.startswith("description") or low.startswith("alias "):
         return {"interface", "vlan", "other-config"}, "描述配置"
+    # v2.5 模板/AAA 子视图内行（须在系统视图规则之前判定，否则
+    # radius-server authentication 等会被拽回系统视图拆乱序列）
+    if re.match(r"(radius-server|hwtacacs-server)\s+"
+                r"(authentication|accounting|shared-key|retransmit|"
+                r"timeout|dead-time|called-station-id|source-ip|"
+                r"traffic-unit|nas-ip)\b", low):
+        return {"other-config"}, "RADIUS 模板配置"
+    if re.match(r"(primary|secondary)\s+(authentication|accounting)\b|"
+                r"key\s+(authentication|accounting)\b", low):
+        return {"other-config"}, "RADIUS 方案配置（华三）"
+    if re.match(r"(authentication-mode|accounting-mode|"
+                r"authorization-mode)\s+(radius|local|none|hwtacacs)\b", low):
+        return {"aaa", "other-config"}, "AAA 方案配置"
+    if re.match(r"(authentication|authorization|accounting)\s+"
+                r"(lan-access|login|ppp)\b", low):
+        return {"other-config"}, "AAA 域配置（华三）"
+    if re.match(r"radius-server\s+\S+\s*$", low):
+        return {"aaa", "other-config"}, "AAA 域绑定 RADIUS 模板"
+    if re.match(r"(authentication-scheme|authorization-scheme|"
+                r"accounting-scheme|service-scheme)\s+\S+\s*$", low):
+        return {"aaa", "other-config"}, "AAA 方案/域绑定"
+    if re.match(r"(dot1x\s+authentication-method|"
+                r"dot1x-access-profile\s+\S+\s*$|"
+                r"free-rule-template\s+\S+\s*$|"
+                r"free-rule\s+\d+\b|access-domain\b)", low):
+        return {"other-config"}, "dot1x/认证模板配置"
+    if re.match(r"authentication-profile\s+(?!name\b)\S+\s*$", low):
+        return {"interface"}, "接口绑定认证模板"
+    if re.match(r"(authentication-profile|dot1x-access-profile|"
+                r"free-rule-template)\s+name\s+\S+\s*$", low):
+        return {"system"}, "进入认证模板子视图"
+    if re.match(r"(authentication-scheme|authorization-scheme|"
+                r"accounting-scheme|service-scheme|domain)\s+\S+\s*$", low):
+        return {"aaa"}, "AAA 方案/域配置"
     if re.match(r"(vlan\s+batch|undo\s+vlan|sysname|hostname|"
                 r"ip\s+route-static|ip\s+route\b|ipv6\s+route-static|"
                 r"dhcp\s+enable|stp\s+(mode|root|priority|enable|disable)|"
@@ -1445,7 +1493,8 @@ def normalize_sequence(commands, vendor: str | None = None,
             if transition["kind"] in ("interface", "vlan", "ospf", "bgp", "acl",
                                       "aaa", "user-interface", "line",
                                       "route-policy", "other-config") \
-                    and current["kind"] not in ("system", "other-config"):
+                    and current["kind"] not in ("system", "other-config") \
+                    and transition.get("parent") != current["kind"]:
                 if current["kind"] in ("user", "privileged"):
                     add_navigation(_enter_system_command(family))
                 else:
@@ -1682,7 +1731,10 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
         if re.match(r"(?i)^(display|show)\s+", command):
             skipped.append({"line": stripped, "reason": "查看命令（回显来源），非配置"})
             continue
-        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", command))
+        # 【待填:…】占位行是合法提案行（批准时拦截），不按中文文本行跳过
+        has_cjk = bool(re.search(
+            r"[\u4e00-\u9fff]",
+            re.sub(r"【待填:[^】]+】", "", command)))
         if has_cjk and not low.startswith(
                 ("description", "remark", "sysname", "hostname", "banner",
                  "header", "alias ", "local-user", "username")):

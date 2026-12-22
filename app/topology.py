@@ -26,6 +26,7 @@ stale）。定时刷新由调度线程按设置 topology_refresh_min（默认
 单台失败留痕平台日志、其余设备照常，失败设备旧链路保持原样。
 巡检采到的 LLDP 也同步进 topology_links（同一套跃迁/事件逻辑）。
 """
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -38,6 +39,35 @@ from .devices.transport import make_transport
 
 STALE_RETENTION_DAYS = 30
 EVENT_COOLDOWN_MINUTES = 60
+
+
+def _log_state_changed(key: str, state: str) -> bool:
+    """拓扑日志降噪：同一原因连续跳过/失败只记首次，状态变化才记。
+
+    v2.5 真机日志：未登录/LLDP 未开启每 30 分钟刷 warn+error。
+    状态存 settings，恢复（state 变 ok）时记一条恢复并清状态。
+    返回 True 表示本次应记日志。
+    """
+    try:
+        raw = db.get_settings().get("topology_log_state", "") or "{}"
+        states = json.loads(raw)
+        if not isinstance(states, dict):
+            states = {}
+    except Exception:  # noqa: BLE001
+        states = {}
+    previous = states.get(key, "")
+    if previous == state:
+        return False
+    if state:
+        states[key] = state
+    else:
+        states.pop(key, None)
+    try:
+        db.set_setting("topology_log_state",
+                       json.dumps(states, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 DEFAULT_REFRESH_MIN = 30
 
 _refresh_lock = threading.Lock()
@@ -444,16 +474,32 @@ def refresh_topology(fernet_key, username="", device_ids=None) -> dict:
                 details.append({"device_id": device["id"],
                                 "device_name": device["name"], "ok": False,
                                 "error": errors[device["id"]]})
+                # 同因连续失败只记首次（降噪），原因变化才再记
+                if _log_state_changed(f"device:{device['id']}",
+                                      errors[device["id"]]):
+                    try:
+                        from . import platform_log
+                        platform_log.record(
+                            "device",
+                            f"拓扑刷新失败：{device['name']}："
+                            f"{errors[device['id']]}"
+                            "（同因连续失败不再重复记录，恢复时另行提示）",
+                            level="warn", username=username or "",
+                            device_id=device["id"],
+                            device_name=device["name"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
+            if _log_state_changed(f"device:{device['id']}", ""):
                 try:
                     from . import platform_log
                     platform_log.record(
                         "device",
-                        f"拓扑刷新失败：{device['name']}：{errors[device['id']]}",
-                        level="warn", username=username or "",
-                        device_id=device["id"], device_name=device["name"])
+                        f"拓扑刷新恢复：{device['name']} 已可正常发现邻居",
+                        username=username or "", device_id=device["id"],
+                        device_name=device["name"])
                 except Exception:  # noqa: BLE001
                     pass
-                continue
             neighbors, via, note = collected[device["id"]]
             sync = sync_device_links(device, neighbors, via=via)
             all_events.extend(sync["events"])
@@ -530,14 +576,24 @@ def maybe_scheduled_refresh(get_fernet_key, now=None) -> bool:
         fernet_key = None
     if fernet_key is None and db.query_one(
             "SELECT id FROM devices WHERE is_mock=0 LIMIT 1"):
+        if _log_state_changed("scheduled_skip", "not_logged_in"):
+            try:
+                from . import platform_log
+                platform_log.record(
+                    "device",
+                    "拓扑定时刷新跳过：管理员未登录，无法解密设备凭证"
+                    "（连续跳过不再重复记录，登录恢复后另行提示）",
+                    level="warn")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+    if _log_state_changed("scheduled_skip", ""):
         try:
             from . import platform_log
             platform_log.record(
-                "device", "拓扑定时刷新跳过：管理员未登录，无法解密设备凭证",
-                level="warn")
+                "device", "拓扑定时刷新恢复：管理员已登录，恢复定时刷新")
         except Exception:  # noqa: BLE001
             pass
-        return False
     threading.Thread(target=_scheduled_refresh_run,
                      args=(fernet_key,), daemon=True,
                      name="netops-topology-refresh").start()

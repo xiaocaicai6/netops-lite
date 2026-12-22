@@ -449,8 +449,8 @@ class TestAgentSummaryContract(unittest.TestCase):
     def test_system_prompt_requires_conclusion_first_summary(self):
         from app import agent
         for phrase in ("直接给结论", "关键发现", "禁止「下一步建议」",
-                       "正文不要倾倒大段回显", "error_classification",
-                       "equivalent_command"):
+                       "正文不要倾倒大段回显", "不依赖预设任务清单",
+                       "口语化中文指令"):
             self.assertIn(phrase, agent.SYSTEM_PROMPT)
 
     def test_fake_llm_receives_summary_prompt(self):

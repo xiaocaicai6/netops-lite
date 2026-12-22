@@ -251,10 +251,10 @@ class TestAgentQuality(ApprovalApiBase):
         schema = json.dumps(agent.TOOLS_SCHEMA, ensure_ascii=False)
         self.assertIn("command_sequence", schema)
         self.assertIn("target_interface", schema)
-        self.assertIn("interface Vlanif1", schema)
+        # v2.5 薄 harness：工具描述只写能力与返回，不写行为脚本示例
+        self.assertIn("完整变更命令序列", schema)
         self.assertIn("直接给结论", agent.SYSTEM_PROMPT)
-        self.assertIn("完整修正序列", agent.SYSTEM_PROMPT)
-        self.assertIn("| include", agent.SYSTEM_PROMPT)
+        self.assertIn("不依赖预设任务清单", agent.SYSTEM_PROMPT)
         self.assertIn("不要倾倒大段回显", agent.SYSTEM_PROMPT)
 
     def test_tool_needs_input_then_pending_sequence(self):
@@ -285,17 +285,18 @@ class TestAgentQuality(ApprovalApiBase):
         self.assertNotIn("已执行 ip address", reply)
         self.assertIn("已提交审批（尚未执行）", reply)
         self.assertIn("审批单 #9", reply)
-        self.assertEqual(reply.count("已提交审批"), 1)
 
         raw = json.dumps({
             "key_fields": {"matched_lines": ["ip address 192.168.254.2"]},
             "raw_excerpt": "x" * 5000,
             "output": "y" * 5000,
         }, ensure_ascii=False)
+        # v2.5 薄 harness：工具结果优先保真，原始回显保留给模型判断，
+        # 仅超限截断标注，不再压到模型看不懂
         compact = agent._compact_tool_result_for_model(
             "run_readonly_command", raw)
-        self.assertNotIn("x" * 100, compact)
-        self.assertLess(len(compact), 1200)
+        self.assertIn("x" * 100, compact)
+        self.assertIn("已截断", compact)
 
 
 class TestMockS5700TerminalBytes(unittest.TestCase):

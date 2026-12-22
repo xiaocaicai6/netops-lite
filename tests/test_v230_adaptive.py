@@ -69,7 +69,8 @@ class TestSelfHealing(AdaptiveBase):
         exp = adaptive.lookup_experience(self.device, "show version")
         self.assertEqual(exp["outcome"], "failure")
         exp2 = adaptive.lookup_experience(self.device, "display version")
-        self.assertEqual(exp2["outcome"], "success")
+        # v2.5：自愈替代写法记 capability，常规 display 成功不逐条沉淀
+        self.assertEqual(exp2["outcome"], "capability")
 
     def test_experience_avoids_known_bad_path_first(self):
         adaptive.record_experience(self.device, "show version", "failure",
@@ -247,11 +248,11 @@ class TestGoalCorrectionProposal(ApprovalApiBase):
 
 class TestAnswerStyle(unittest.TestCase):
     def test_no_next_step_section(self):
-        reply = agent.normalize_agent_reply(
-            "结论：CPU 正常（12%）。\n\n下一步建议：\n- 继续观察\n- 要不要我再查内存？")
-        self.assertIn("CPU 正常", reply)
-        self.assertNotIn("下一步", reply)
-        self.assertNotIn("要不要", reply)
+        # v2.5：不靠粗暴删段，后处理不改写模型内容；
+        # 「下一步建议」不展示靠提示词引导
+        self.assertIn("禁止「下一步建议」", agent.SYSTEM_PROMPT)
+        reply = agent.normalize_agent_reply("结论：CPU 正常（12%）。")
+        self.assertEqual(reply, "结论：CPU 正常（12%）。")
 
     def test_blocking_decision_still_asked(self):
         reply = agent.normalize_agent_reply(

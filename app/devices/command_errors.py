@@ -36,9 +36,12 @@ _EQUIVALENTS = {
 }
 
 _RULES = [
+    # 只认明确的全局未开启表述；参数转储里的子功能 "is Disabled"
+    # （如 display dot1x 的 Mc-trigger ... is Disabled）是状态信息，
+    # 不是失败——v2.5 真机原案曾因此误判 feature_disabled。
     ("feature_disabled", "功能未开启", re.compile(
-        r"(?i)(not enabled|is disabled|disabled globally|未开启|未使能|"
-        r"lldp is not|cdp is not|功能未)")),
+        r"(?i)(is not enabled|not enabled globally|disabled globally|"
+        r"未开启|未使能|lldp is not|cdp is not|功能未开启)")),
     ("permission_denied", "权限不足", re.compile(
         r"(?i)(permission denied|access denied|not authorized|"
         r"insufficient privilege|privilege level|权限不足|无权|"
@@ -108,8 +111,17 @@ def classify_device_error(output: str, command: str = "",
                 "缺目标接口/上下文时先向用户确认。"),
             "approval_required": True})
         return result
+    # display/show 返回实质输出即成功：参数转储里子功能 Disabled、
+    # Not configed 等是状态信息不是失败（v2.5 真机 display dot1x 原案）。
+    # 仅当输出短且明确全局未开启时才判 feature_disabled（LLDP 已在上方处理）。
+    substantive = len([ln for ln in text.splitlines() if ln.strip()]) >= 4
+    has_error_marker = bool(re.search(
+        r"(?i)(error:|unrecognized|invalid input|found at '\^')", text))
     for category, label, pattern in _RULES:
         if not pattern.search(text):
+            continue
+        if category == "feature_disabled" and substantive \
+                and not has_error_marker:
             continue
         result["category"] = category
         result["label"] = label

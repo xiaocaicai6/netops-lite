@@ -641,6 +641,9 @@ DEFAULT_SETTINGS = {
     # v2.2 Agent 自适应：自愈预算（同一目标最多策略切换次数）/ 状态缓存
     # 时长（秒，0=关）/ 能力探测开关（? 帮助类只读探测）
     "agent_heal_budget": "4",
+    # v2.5 任务级预算兜底：探索批次/总时长上限（防失控，非流程束缚）
+    "agent_explore_batches": "4",
+    "agent_task_budget_sec": "180",
     "agent_state_cache_sec": "120",
     "agent_probe_enabled": "1",
 }

@@ -610,7 +610,10 @@ def submit_command(device_id, command="", source="manual", context="",
     skipped_lines = []
     joined = "\n".join(
         str(c.get("command") if isinstance(c, dict) else c) for c in commands)
-    if len(commands) >= 2 or "\n" in str(command or ""):
+    # 显式 command_sequence 已是结构化序列，不再按整段配置文本重解析
+    # （避免占位/模板行被当文本行吞掉）；只有 command 文本才走解析。
+    if not command_sequence and (len(commands) >= 2
+                                 or "\n" in str(command or "")):
         parsed = parse_config_text(joined, device.get("vendor"))
         if parsed["is_config"] and parsed["commands"]:
             commands = parsed["commands"]
@@ -780,6 +783,16 @@ def approve(approval_id, username="", fernet_key=None,
                           (current["device_id"],))
     if not device:
         raise ApprovalError(404, "设备已从台账删除，无法执行该审批单")
+    # 占位参数护栏：模型缺参数时以【待填:…】占位提案，批准前必须补齐，
+    # 绝不把占位字面量下发到设备（如共享密钥）。
+    placeholders = sorted({
+        m for item in current["command_sequence"]
+        for m in re.findall(r"【待填:[^】]+】", item.get("command") or "")})
+    if placeholders:
+        raise ApprovalError(
+            409, "审批单含未填参数占位：" + "、".join(placeholders)
+            + "。请在对话中把参数告诉 Agent 重新提案，或拒绝本单；"
+              "占位行不会被下发到设备。")
     # v2.0 变更窗口：窗外批准自动拒绝（审批单保留 pending，不执行、
     # 不删除），明确告知下个窗口时间；高风险二次确认逻辑不变（窗内
     # 仍须二次确认，窗外先告知窗口避免无谓弹确认）。

@@ -64,10 +64,10 @@ class TestSettingsTabsStatic(unittest.TestCase):
         self.assertIn('<div class="logo">网络智能运维助手</div>', HTML)
         self.assertNotIn(".sidebar .logo small", HTML)
 
-    def test_version_240(self):
+    def test_version_current(self):
         import app
-        self.assertEqual(app.__version__, "2.4.0")
-        self.assertIn('id="about-version">v2.4.0<', HTML)
+        self.assertEqual(app.__version__, "2.5.0")
+        self.assertIn('id="about-version">v2.5.0<', HTML)
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做前端 DOM 冒烟")
