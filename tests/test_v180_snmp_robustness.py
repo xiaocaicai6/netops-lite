@@ -861,7 +861,7 @@ class TestServiceScripts(unittest.TestCase):
 
     def test_version_and_requirements(self):
         import app
-        self.assertEqual(app.__version__, "2.5.0")
+        self.assertEqual(app.__version__, "2.5.1")
         requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertIn("pysnmp>=7.1,<8", requirements)
         self.assertIn("纯 Python", requirements)

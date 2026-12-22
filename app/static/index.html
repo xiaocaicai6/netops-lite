@@ -158,6 +158,21 @@
   .ollama-pull-track { height: 10px; background: #e8e8e8; border-radius: 5px; overflow: hidden; }
   .ollama-pull-fill { height: 100%; width: 0; background: #1668dc; transition: width .3s; }
   .ollama-pull-fill.success { background: #52c41a; }
+  .update-progress-track { height: 12px; background: #e8e8e8;
+    border-radius: 6px; overflow: hidden; margin: 6px 0; }
+  .update-progress-fill { height: 100%; width: 0; background: #1668dc;
+    transition: width .5s ease; }
+  .update-progress-fill.failed { background: #d4380d; }
+  .update-progress-fill.done { background: #52c41a; }
+  .update-steps { display: flex; flex-wrap: wrap; gap: 6px 14px;
+    font-size: 13px; margin: 4px 0; }
+  .update-step { color: #999; }
+  .update-step.done { color: #389e0d; }
+  .update-step.running { color: #1668dc; font-weight: 600; }
+  .update-step.failed { color: #d4380d; font-weight: 600; }
+  .update-spinner { display: inline-block; animation: update-spin 1s linear infinite; }
+  @keyframes update-spin { from { transform: rotate(0); }
+    to { transform: rotate(360deg); } }
   .ollama-pull-fill.error { background: #f5222d; }
   .ollama-pull-fill.cancelled { background: #faad14; }
   .step { border-left: 3px solid #d9d9d9; padding: 4px 0 12px 16px; position: relative; margin-left: 6px; }
@@ -1405,7 +1420,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.1</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -6827,7 +6842,9 @@ async function checkForUpdate(btn) {
       $('about-version').textContent = 'v' + r.current_version;
       $('update-status-text').textContent = r.message
         + (r.dirty_files && r.dirty_files.length
-           ? `；本地有未提交改动（${r.dirty_files.slice(0, 5).join('、')}），更新前请先提交/备份` : '')
+           ? `；本地有 ${r.dirty_files.length} 个实质改动文件（${r.dirty_files.slice(0, 5).join('、')}），更新时会自动备份到 data/update-backup-时间戳/ 后继续` : '')
+        + (r.eol_files && r.eol_files.length
+           ? `；另有 ${r.eol_files.length} 个文件仅行尾差异，更新时自动规范化，不影响内容` : '')
         + (r.pending_approvals ? `；待审批 ${r.pending_approvals} 张` : '');
       $('btn-do-update').style.display = r.has_update ? '' : 'none';
       $('update-summary').innerHTML = r.has_update && r.changelog_summary
@@ -6838,40 +6855,64 @@ async function checkForUpdate(btn) {
     }
   }, '检查中…');
 }
+/* UPDATE-PROGRESS-BEGIN */
+function updateProgressHtml(state) {
+  const steps = state.steps || [];
+  const doneCount = steps.filter(st => st.status === 'done').length;
+  const percent = state.status === 'done' ? 100
+    : (typeof state.percent === 'number' ? state.percent
+       : (steps.length ? Math.round(doneCount / steps.length * 100) : 0));
+  const failed = steps.some(st => st.status === 'failed')
+    || state.status === 'failed' || state.status === 'rolled_back';
+  const mark = {done: '✓', pending: '○', failed: '✗'};
+  const stepsHtml = steps.map(st => {
+    const icon = st.status === 'running'
+      ? '<span class="update-spinner">◐</span>'
+      : (mark[st.status] || '○');
+    return `<span class="update-step ${st.status || 'pending'}">${icon} ${esc(st.label)}</span>`;
+  }).join('');
+  return `<div class="update-progress-track"><div class="update-progress-fill`
+    + `${failed ? ' failed' : (state.status === 'done' ? ' done' : '')}"`
+    + ` style="width:${percent}%"></div></div>`
+    + `<div class="muted">更新进度 ${percent}%（${doneCount}/${steps.length} 步）</div>`
+    + `<div class="update-steps">${stepsHtml}</div>`;
+}
+/* UPDATE-PROGRESS-END */
 async function startUpdate(btn) {
   const r = updateCheckResult || {};
-  if (!confirm(`立即更新到 v${r.remote_version || '新版'}？更新前自动快照，服务将重启，`
-    + '进行中的终端会话会断开，审批单保留；任一步失败自动回滚。')) return;
+  if (!confirm(`立即更新到 v${r.remote_version || '新版'}？点确定后全自动完成：`
+    + '保存配置 → 备份（数据快照，本地改动自动备份）→ 拉取新版 → '
+    + '补装依赖 → 重启服务 → 健康自检。进行中的终端会话会断开，'
+    + '审批单保留；任一步失败自动回滚并在进度条标明。')) return;
   await busy(btn, async () => {
+    let started;
     try {
-      await postJson('/api/update/start', {confirm_pending: false});
+      started = await postJson('/api/update/start', {});
     } catch (e) {
       const detail = e.detail || {};
-      if (detail.need_confirm
-          && confirm(detail.message + '\n\n确认继续更新？')) {
-        await postJson('/api/update/start', {confirm_pending: true});
-      } else {
-        $('update-status-text').textContent = detail.message || e.message;
-        return;
-      }
+      $('update-status-text').textContent = detail.message || e.message;
+      return;
     }
-    $('update-status-text').textContent = '更新已启动，服务重启中，页面自动等待重连…';
+    if (started.state) {
+      $('update-progress').innerHTML = updateProgressHtml(started.state);
+    }
+    $('update-status-text').textContent = started.message
+      || '更新已启动，页面自动等待重连…';
     pollUpdateProgress();
   }, '启动更新…');
 }
 async function pollUpdateProgress() {
-  const mark = {done: '✓', running: '…', pending: '○', failed: '✗'};
-  for (let i = 0; i < 180; i++) {
+  for (let i = 0; i < 300; i++) {
     await new Promise(res => setTimeout(res, 2000));
     try {
       const r = await api('/api/update/status');
       const state = r.state || {};
-      $('update-progress').innerHTML = (state.steps || []).map(st =>
-        `<span class="plan-step">${mark[st.status] || '○'} ${esc(st.label)}</span>`).join(' ');
+      $('update-progress').innerHTML = updateProgressHtml(state);
       if (state.message) $('update-status-text').textContent = state.message;
       if (state.status === 'done') {
-        toast('更新完成：v' + (state.version || r.version));
-        setTimeout(() => location.reload(), 1200);
+        toast('更新完成：v' + (state.version || r.version)
+          + (state.backup_dir ? '，本地改动备份在 ' + state.backup_dir : ''));
+        setTimeout(() => location.reload(), 2500);
         return;
       }
       if (state.status === 'rolled_back' || state.status === 'failed') {
@@ -6879,7 +6920,7 @@ async function pollUpdateProgress() {
         return;
       }
     } catch (e) {
-      $('update-status-text').textContent = '服务重启中，等待重连…';
+      $('update-status-text').textContent = '服务重启中，页面等待重连…（进度条恢复后继续）';
     }
   }
   $('update-status-text').textContent = '等待超时，请手工刷新页面或双击 start.bat 后查看日志。';

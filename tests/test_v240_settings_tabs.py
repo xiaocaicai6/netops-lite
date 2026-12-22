@@ -66,8 +66,8 @@ class TestSettingsTabsStatic(unittest.TestCase):
 
     def test_version_current(self):
         import app
-        self.assertEqual(app.__version__, "2.5.0")
-        self.assertIn('id="about-version">v2.5.0<', HTML)
+        self.assertEqual(app.__version__, "2.5.1")
+        self.assertIn('id="about-version">v2.5.1<', HTML)
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做前端 DOM 冒烟")

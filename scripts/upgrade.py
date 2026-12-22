@@ -17,8 +17,11 @@
 
 安全口径：升级/回滚恢复数据前请先停服务（start.bat 窗口 Ctrl+C
 或 NSSM 停 NetOpsLite 服务）；检测到默认端口 8765 被占用时中止
-并提示。工作区有未提交改动时中止（回滚 git reset --hard 会丢弃
-本地改动），确认可丢弃才加 --force。
+并提示。本地改动先智能判定（v2.5.1）：仅行尾/模式差异自动规范化
+放行；实质改动默认中止并说明，加 --backup-local 先把差异补丁与
+文件副本备份到 data/update-backup-<时间戳>/ 再还原工作区升级，
+绝不静默丢弃；--force 为确认可丢弃时使用。一键更新按钮走同一
+口径（app/updater.py），本脚本自带实现不依赖 app 模块。
 """
 import argparse
 import json
@@ -59,8 +62,9 @@ def data_dir(root: Path = ROOT) -> Path:
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(root), *args],
-                          capture_output=True, text=True, timeout=300)
+    return subprocess.run(
+        ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
+        capture_output=True, text=True, timeout=300)
 
 
 def git_commit(root: Path = ROOT) -> str:
@@ -77,6 +81,170 @@ def git_dirty(root: Path = ROOT) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return bool(result.stdout.strip()) if result.returncode == 0 else False
+
+
+def classify_dirty(root: Path = ROOT) -> dict:
+    """本地改动三分类（与 app/updater.py 同口径，脚本自带实现）。
+
+    eol_only 仅行尾/模式差异；real 实质改动（含与上游同名的未
+    跟踪文件）；untracked_ok 与新版无关的未跟踪文件不拦截。
+    判定用 diff --ignore-cr-at-eol --numstat（--name-only 会把
+    仅 CRLF 差异也列出，不可用）。
+    """
+    try:
+        status = git(root, "status", "--porcelain=v1", "-z",
+                     "--untracked-files=all")
+    except (OSError, subprocess.TimeoutExpired):
+        return {"eol_only": [], "real": [], "untracked_ok": []}
+    entries = []
+    fields = status.stdout.split("\0")
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if len(field) < 4:
+            continue
+        if field[0] in "RC" or field[1] in "RC":
+            i += 1
+        entries.append((field[0], field[1], field[3:]))
+    substantive = set()
+    for extra in ([], ["--cached"]):
+        result = git(root, "diff", *extra, "--ignore-cr-at-eol",
+                     "--numstat")
+        if result.returncode != 0:
+            continue
+        for line in result.stdout.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            added, deleted, path = parts
+            if " => " in path:
+                path = path.split(" => ", 1)[1].strip("{}")
+            if added == "-" or deleted == "-" or int(added) or int(deleted):
+                substantive.add(path)
+    upstream_files = None
+    eol_only, real, untracked_ok = [], [], []
+    for x, y, path in entries:
+        if x == "?" and y == "?":
+            if upstream_files is None:
+                upstream_files = set()
+                listed = git(root, "ls-tree", "-r", "--name-only",
+                             "@{u}")
+                if listed.returncode == 0:
+                    upstream_files = set(listed.stdout.splitlines())
+            (real if path in upstream_files else untracked_ok).append(path)
+        elif path in substantive or "U" in (x, y):
+            real.append(path)
+        else:
+            eol_only.append(path)
+    return {"eol_only": eol_only, "real": real,
+            "untracked_ok": untracked_ok}
+
+
+def _chunked(seq: list, size: int = 100):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def normalize_eol_files(root: Path, files: list[str]) -> list[str]:
+    for chunk in _chunked(files):
+        git(root, "checkout", "HEAD", "--", *chunk)
+    remaining = set()
+    result = git(root, "status", "--porcelain=v1", "-z",
+                 "--untracked-files=all")
+    fields = result.stdout.split("\0")
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if len(field) >= 4:
+            if field[0] in "RC" or field[1] in "RC":
+                i += 1
+            remaining.add(field[3:])
+    return [f for f in files if f in remaining]
+
+
+def backup_local_changes(root: Path, files: list[str]) -> Path:
+    """备份实质改动到 data/update-backup-<时间戳>/（补丁+副本+说明）。"""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = data_dir(root) / f"update-backup-{stamp}"
+    suffix = 2
+    while target.exists():
+        target = data_dir(root) / f"update-backup-{stamp}-{suffix}"
+        suffix += 1
+    (target / "files").mkdir(parents=True)
+    patch = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "-C", str(root),
+         "diff", "HEAD", "--binary", "--", *files],
+        capture_output=True, timeout=300)
+    (target / "local-changes.patch").write_bytes(patch.stdout or b"")
+    copied, missing = [], []
+    for rel in files:
+        src = root / rel
+        if src.is_file():
+            dst = target / "files" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            copied.append(rel)
+        else:
+            missing.append(rel)
+    (target / "manifest.json").write_text(json.dumps(
+        {"created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+         "from_version": parse_version(root), "files": files,
+         "copied_files": copied, "deleted_files": missing,
+         "patch": "local-changes.patch"},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    (target / "恢复说明.txt").write_text(
+        "这是更新前自动备份的本地改动，更新不会删除本目录。\n\n"
+        "恢复方法（二选一）：\n"
+        "1. 把 files/ 目录里的文件按原相对路径复制回程序目录覆盖；\n"
+        "2. 在程序目录执行 git apply local-changes.patch\n"
+        "   （未跟踪的新文件不在补丁里，用方法 1 复制）。\n\n"
+        f"备份文件共 {len(files)} 个，清单见 manifest.json。\n",
+        encoding="utf-8")
+    return target
+
+
+def restore_worktree(root: Path, files: list[str]) -> None:
+    head_files = set()
+    listed = git(root, "ls-tree", "-r", "--name-only", "HEAD")
+    if listed.returncode == 0:
+        head_files = set(listed.stdout.splitlines())
+    for chunk in _chunked(files):
+        git(root, "restore", "--staged", "--", *chunk)
+    # 只还原 HEAD 里有的文件：混入未跟踪路径会让整批 checkout 失败
+    for chunk in _chunked([f for f in files if f in head_files]):
+        git(root, "checkout", "HEAD", "--", *chunk)
+    for rel in files:
+        if rel not in head_files:
+            try:
+                (root / rel).unlink()
+            except OSError:
+                pass
+
+
+def pull_or_reset(root: Path, allow_reset: bool) -> tuple[bool, str]:
+    """git pull --ff-only；因残留行尾差异被拒时兜底 reset 到上游。
+
+    兜底条件：调用方已授权（--force/已备份/仅行尾残留）且本地
+    没有领先上游的提交（reset 不会丢本地提交）。
+    """
+    result = git(root, "pull", "--ff-only")
+    output = (result.stdout or result.stderr).strip()
+    if result.returncode == 0:
+        return True, output
+    if not allow_reset:
+        return False, output
+    ahead = git(root, "rev-list", "--count", "@{u}..HEAD")
+    if ahead.returncode != 0 or ahead.stdout.strip() != "0":
+        return False, output
+    git(root, "fetch", "--quiet", "origin")
+    reset = git(root, "reset", "--hard", "@{u}")
+    if reset.returncode == 0:
+        return True, (output + "\n[兜底] pull 被本地行尾差异拒绝，"
+                      "已直接对齐到远程最新提交（本地无领先提交，"
+                      "实质改动已备份或不存在）。")
+    return False, output + "\n" + (reset.stderr or "").strip()
 
 
 def make_snapshot(root: Path = ROOT, now: datetime | None = None) -> dict:
@@ -233,7 +401,14 @@ def _venv_python(root: Path) -> str:
     return sys.executable
 
 
-def main(argv=None) -> int:
+def main(argv=None, on_step=None) -> int:
+    """on_step(key) 可选回调：snapshot/pull/deps 步开始时通知（进度条）。"""
+    def notify(key):
+        if on_step is not None:
+            try:
+                on_step(key)
+            except Exception:  # noqa: BLE001 - 进度回调失败不影响升级
+                pass
     parser = argparse.ArgumentParser(description="NetOps Lite 升级/回滚")
     parser.add_argument("--no-pull", action="store_true",
                         help="跳过 git pull（手工解压覆盖后用）")
@@ -243,6 +418,9 @@ def main(argv=None) -> int:
                         help="跳过启动自检（只做 import 冒烟）")
     parser.add_argument("--force", action="store_true",
                         help="工作区有未提交改动/服务运行中也继续（慎用）")
+    parser.add_argument("--backup-local", action="store_true",
+                        help="本地实质改动先备份到 data/update-backup-"
+                             "时间戳/ 再还原工作区升级")
     parser.add_argument("--check-only", action="store_true",
                         help="只检查当前版本/提交/服务状态，不做任何变更")
     args = parser.parse_args(argv)
@@ -263,11 +441,31 @@ def main(argv=None) -> int:
               "请先停服务（start.bat 窗口 Ctrl+C，或 NSSM 停 "
               "NetOpsLite 服务）再升级；确认无碍加 --force。")
         return 2
-    if git_dirty(root) and not args.force:
-        print("[中止] 工作区有未提交改动，回滚时 git reset --hard "
-              "会丢弃它们。请先提交/备份本地改动，确认可丢弃加 --force。")
-        return 2
+    dirty = classify_dirty(root)
+    eol_residual = []
+    if dirty["eol_only"]:
+        eol_residual = normalize_eol_files(root, dirty["eol_only"])
+        print(f"[规范化] {len(dirty['eol_only'])} 个文件仅行尾/模式差异"
+              "（内容无实质变化，常见于 Windows 行尾转换），"
+              "已自动规范化，不拦截升级。")
+    if dirty["real"] and not args.force:
+        if not args.backup_local:
+            print(f"[中止] 检测到 {len(dirty['real'])} 个文件与仓库版本"
+                  "有实质差异（不是行尾问题）："
+                  + "、".join(dirty["real"][:10])
+                  + ("…" if len(dirty["real"]) > 10 else "")
+                  + "。直接升级会覆盖它们。可加 --backup-local："
+                    "先把这些文件和差异补丁备份到 "
+                    "data/update-backup-时间戳/（含恢复说明，不自动"
+                    "删除）再升级；或在设置页点「立即更新」选择"
+                    "「备份本地改动并更新」。本地文件当前保持原样。")
+            return 2
+        backup_dir = backup_local_changes(root, dirty["real"])
+        restore_worktree(root, dirty["real"])
+        print(f"[备份] 本地实质改动已备份到 {backup_dir}，"
+              "工作区已还原，继续升级。")
 
+    notify("snapshot")
     print("正在做升级前快照（DB + configs）…")
     try:
         snapshot = make_snapshot(root)
@@ -316,15 +514,20 @@ def main(argv=None) -> int:
         return 1
 
     if not args.no_pull:
+        notify("pull")
         print("正在 git pull 更新代码…")
         try:
-            result = git(root, "pull", "--ff-only")
+            # 残留行尾差异/已备份/--force 时允许 reset 兜底对齐上游
+            ok, output = pull_or_reset(
+                root, allow_reset=bool(args.force or args.backup_local
+                                       or eol_residual))
         except (OSError, subprocess.TimeoutExpired) as e:
             return rollback(f"git pull 执行失败：{e}")
-        print((result.stdout or result.stderr).strip()[-1000:])
-        if result.returncode != 0:
+        print(output[-1000:])
+        if not ok:
             return rollback("git pull 失败（网络/冲突）")
     if not args.skip_pip:
+        notify("deps")
         print("正在安装/更新依赖…")
         result = subprocess.run(
             [python, "-m", "pip", "install", "-q", "-r",

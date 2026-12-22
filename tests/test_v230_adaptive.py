@@ -375,32 +375,36 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(result["behind_commits"], 1)
 
     def test_dirty_files_block_update(self):
+        # v2.5.1：一键全自动——实质改动自动备份后继续，不再中止
+        # 打断用户（备份细节见 test_v251_update_dirty）。
         with tempfile.TemporaryDirectory() as tmp:
             _remote, work, _branch = self._make_repos(tmp)
-            (work / "local.txt").write_text("改动", encoding="utf-8")
-            with self.assertRaises(updater.UpdateError) as ctx:
-                updater.start_update("admin", root=work,
-                                     _spawn=lambda *a: None,
-                                     _exit=lambda: None)
-            self.assertIn("local.txt", ctx.exception.detail)
+            (work / "CHANGELOG.md").write_text("本地实质改动\n",
+                                               encoding="utf-8")
+            spawned = []
+            result = updater.start_update(
+                "admin", root=work,
+                _spawn=lambda cmd, root: spawned.append(cmd),
+                _exit=lambda: None)
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["backup_dir"])
+            self.assertIn("self_update.py", spawned[0][1])
 
     def test_pending_approvals_need_confirm(self):
+        # v2.5.1：一键全自动，待审批单保留不拦截（仅记录），
+        # 点一次更新不再被中间问题打断。
         db.init_db()
         with tempfile.TemporaryDirectory() as tmp:
             _remote, work, _branch = self._make_repos(tmp)
             with mock.patch.object(updater, "pending_approvals",
                                    return_value=2):
-                with self.assertRaises(updater.UpdateError) as ctx:
-                    updater.start_update("admin", root=work,
-                                         _spawn=lambda *a: None,
-                                         _exit=lambda: None)
-                self.assertTrue(ctx.exception.extra["need_confirm"])
                 spawned = []
                 result = updater.start_update(
-                    "admin", confirm_pending=True, root=work,
+                    "admin", root=work,
                     _spawn=lambda cmd, root: spawned.append(cmd),
                     _exit=lambda: None)
                 self.assertTrue(result["ok"])
+                self.assertEqual(result["state"]["pending_approvals"], 2)
                 self.assertIn("self_update.py", spawned[0][1])
 
     def test_version_compare_and_changelog_parse(self):

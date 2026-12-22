@@ -2521,6 +2521,7 @@ def update_status(request: Request):
 
 class UpdateStartBody(BaseModel):
     confirm_pending: bool = False
+    backup_local: bool = False
 
 
 @app.post("/api/update/start")
@@ -2529,7 +2530,8 @@ def update_start(body: UpdateStartBody, request: Request):
     from . import updater
     try:
         return updater.start_update(
-            sess["username"], confirm_pending=body.confirm_pending)
+            sess["username"], confirm_pending=body.confirm_pending,
+            backup_local=body.backup_local)
     except updater.UpdateError as e:
         raise HTTPException(e.status, {"message": e.detail, **e.extra}) from e
 
