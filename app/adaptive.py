@@ -61,6 +61,11 @@ def explore_batches() -> int:
     return _setting_int("agent_explore_batches", 4, 0, 12)
 
 
+def empty_reply_retries() -> int:
+    """模型空回复（无 content 无工具调用）自动续跑次数上限。"""
+    return _setting_int("agent_empty_reply_retries", 3, 0, 6)
+
+
 def task_budget_sec() -> int:
     """任务级总时长预算（秒）：超限强制收敛，不无限探索。"""
     return _setting_int("agent_task_budget_sec", 180, 10, 900)

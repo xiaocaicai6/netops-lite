@@ -2368,6 +2368,7 @@ class SettingsBody(BaseModel):
     agent_task_budget_sec: int | None = None
     agent_state_cache_sec: int | None = None
     agent_probe_enabled: bool | None = None
+    agent_empty_reply_retries: int | None = None
 
 
 def _console_idle_setting(settings: dict) -> int:
@@ -2437,6 +2438,9 @@ def get_settings(request: Request):
             "agent_state_cache_sec": int(
                 float(s.get("agent_state_cache_sec") or 120)),
             "agent_probe_enabled": s.get("agent_probe_enabled", "1") == "1",
+            "agent_empty_reply_retries": int(float(
+                s["agent_empty_reply_retries"]))
+            if s.get("agent_empty_reply_retries") not in (None, "") else 3,
         },
     }
 
@@ -2461,6 +2465,9 @@ def update_settings(body: SettingsBody, request: Request):
     if "agent_task_budget_sec" in data:
         data["agent_task_budget_sec"] = max(
             10, min(int(data["agent_task_budget_sec"]), 900))
+    if "agent_empty_reply_retries" in data:
+        data["agent_empty_reply_retries"] = max(
+            0, min(int(data["agent_empty_reply_retries"]), 6))
     if "agent_state_cache_sec" in data:
         data["agent_state_cache_sec"] = max(
             0, min(int(data["agent_state_cache_sec"]), 3600))

@@ -1295,6 +1295,7 @@
             <div><label>状态缓存时长（秒，0=关闭）</label><input id="set-agent-cache-sec" type="number" min="0" max="3600"></div>
             <div><label>探索预算（只读批次上限，兜底防失控）</label><input id="set-agent-explore-batches" type="number" min="0" max="12"></div>
             <div><label>任务时长预算（秒，兜底防失控）</label><input id="set-agent-task-budget-sec" type="number" min="10" max="900"></div>
+            <div><label>空回复续跑次数（模型无输出时自动重试）</label><input id="set-agent-empty-retries" type="number" min="0" max="6"></div>
             <div><label style="margin-top:22px"><input type="checkbox" id="set-agent-probe"> 能力探测（? 帮助类只读试探）</label></div>
           </div>
           <div class="row" style="margin-top:12px">
@@ -1420,7 +1421,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.1</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.2</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -3590,7 +3591,7 @@ function toolDetailHtml(t) {
     ${parsed.parse_status && parsed.parse_status !== 'structured'
       ? `<div>解析状态：${esc(parsed.parse_status)}（未结构化）</div>` : ''}
     ${(parsed.filter_notes || []).map(n => `<div>${esc(n)}</div>`).join('')}
-    ${plainSummary ? `<div class="activity-error-reason">${esc(plainSummary)}</div>` : ''}
+    ${plainSummary ? `<div class="${['error', 'failed', 'blocked', 'forbidden', 'device_error'].includes(t.status) || (parsed.status === 'device_error') ? 'activity-error-reason' : 'muted'}">${esc(plainSummary)}</div>` : ''}
     ${parsed.raw_excerpt && ['error', 'failed', 'blocked'].includes(t.status)
       ? `<div class="muted">设备回显摘要：<code>${esc(String(parsed.raw_excerpt).slice(0, 300))}</code></div>` : ''}
     ${args.command ? '<div class="muted">完整回显见终端区与审计记录。</div>' : ''}`;
@@ -4726,16 +4727,6 @@ function appendChat(role, text, trace, citations, toolCalls, llmAvailable, image
   div.className = 'msg ' + role;
   let extra = '';
   const calls = (toolCalls && toolCalls.length) ? toolCalls : (trace || []);
-  if (role === 'assistant' && meta && meta.plan && (meta.plan.steps || []).length) {
-    const plan = meta.plan;
-    const mark = {done: '✓', pending: '○', running: '…'};
-    extra += `<div class="agent-plan"><span class="muted">计划</span> ${
-      plan.steps.map(st => `<span class="plan-step">${mark[st.status] || '○'} ${esc(st.label)}</span>`).join('')
-    }${plan.fast_path ? '<span class="muted">（复用画像/经验）</span>' : ''}${
-      (plan.heal_attempts || []).length > 1
-        ? `<div class="muted">自愈调整 ${plan.heal_attempts.length} 次：${esc(plan.heal_attempts.map(a => a.strategy).join(' → '))}</div>` : ''
-    }</div>`;
-  }
   if (role === 'assistant' && calls.length) {
     extra += toolActivityHtml(calls);
   }
@@ -4810,11 +4801,11 @@ function handleChatResponse(r, composed, historyBefore) {
   chatTurnStore[turnId] = {question: composed.display || '',
     answer: r.reply || '', followups: r.followup_commands || [],
     device_id: dev ? dev.id : null};
-  appendChat('assistant', r.reply || '', r.tool_trace, r.citations, calls,
+  appendChat('assistant', (r.reply || '').trim() ? r.reply : '结论：模型未返回内容，请重试或切换通道。', r.tool_trace, r.citations, calls,
              r.llm_available, null,
              {llm_error: r.llm_error, channels: r.channels,
               followup_commands: r.followup_commands || [],
-              context_used: r.context_used, plan: r.plan, turn_id: turnId});
+              context_used: r.context_used, turn_id: turnId});
   if (composed.images.length && r.images_sent === false) {
     toast('当前模型不支持视觉，图片未发送，本轮只按文字回答。');
   }
@@ -4972,6 +4963,13 @@ async function sendChat() {
   const thinking = appendChat('assistant', '思考中…');
   thinking.id = 'chat-thinking';
   const bubble = thinking.querySelector('.bubble');
+  const thinkStarted = Date.now();
+  const thinkTimer = setInterval(() => {
+    if (bubble && document.body.contains(thinking)) {
+      bubble.innerHTML = '<span class="activity-spinner"></span> 思考与执行中…（已用 '
+        + Math.round((Date.now() - thinkStarted) / 1000) + ' 秒）';
+    }
+  }, 1000);
   if (bubble) bubble.innerHTML = '<span class="activity-spinner"></span> 思考与执行中…';
   $('btn-chat').disabled = true; $('btn-chat').textContent = '思考中…';
   const dev = wbDevice();
@@ -4982,9 +4980,11 @@ async function sendChat() {
     const r = await postJson('/api/chat',
       {message: composed.wire, history: historyBefore, images: composed.images,
        device_id: dev ? dev.id : null, context: composed.context});
+    clearInterval(thinkTimer);
     thinking.remove();
     handleChatResponse(r, composed, historyBefore);
   } catch (e) {
+    clearInterval(thinkTimer);
     thinking.remove();
     appendChat('assistant', '请求失败：' + e.message);
     /* 发送失败恢复输入与附件，不丢用户粘贴的内容 */
@@ -7108,6 +7108,7 @@ async function loadSettings() {
     $('set-agent-cache-sec').value = sys.agent_state_cache_sec ?? 120;
     $('set-agent-explore-batches').value = sys.agent_explore_batches ?? 4;
     $('set-agent-task-budget-sec').value = sys.agent_task_budget_sec ?? 180;
+    $('set-agent-empty-retries').value = sys.agent_empty_reply_retries ?? 3;
     $('set-agent-probe').checked = sys.agent_probe_enabled !== false;
     restoreDirtySettingsFields(dirtySnapshot);
     if (!isAdmin()) {
@@ -7167,6 +7168,7 @@ async function saveSettings(btn) {
     agent_explore_batches: parseInt($('set-agent-explore-batches').value) || 0,
     agent_task_budget_sec: parseInt($('set-agent-task-budget-sec').value) || 180,
     agent_probe_enabled: $('set-agent-probe').checked ? 1 : 0,
+    agent_empty_reply_retries: parseInt($('set-agent-empty-retries').value) || 0,
   };
   /* 同时发送嵌套结构（契约 GET 形状）与扁平字段（兼容旧版 PUT 形状） */
   const body = {
@@ -7205,6 +7207,7 @@ async function saveSettings(btn) {
     agent_explore_batches: system.agent_explore_batches,
     agent_task_budget_sec: system.agent_task_budget_sec,
     agent_probe_enabled: system.agent_probe_enabled,
+    agent_empty_reply_retries: system.agent_empty_reply_retries,
   };
   if (alerts.smtp.password) body.alert_smtp_password = alerts.smtp.password;
   await busy(btn, async () => {

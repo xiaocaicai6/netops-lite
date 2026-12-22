@@ -164,6 +164,44 @@ def tool_get_device_status(ctx, args) -> str:
     }, ensure_ascii=False)
 
 
+def _config_key_fields(text: str) -> dict:
+    """配置文本关键字段：VLAN/接口计数按真实形态解析，喂模型的数据
+    必须可信——解析不出或文本明显不完整时标未知（None + 说明），
+    不给 vlan_count=0 这类假数字误导模型。
+    华为形态：vlan batch 10 100 / vlan 100 块；思科：vlan 100 块；
+    接口：interface GigabitEthernet0/0/1 等。"""
+    lines = [line for line in text.splitlines() if line.strip()]
+    fields = {"config_lines": len(lines)}
+    sysname = re.search(r"(?im)^\s*(?:sysname|hostname)\s+(\S+)", text)
+    if sysname:
+        fields["sysname"] = sysname.group(1)
+    vlans = set()
+    for m in re.finditer(r"(?im)^\s*vlan\s+batch\s+([0-9\s\-]+)$", text):
+        for token in m.group(1).split():
+            if "-" in token:
+                lo, _, hi = token.partition("-")
+                if lo.isdigit() and hi.isdigit() and int(hi) - int(lo) < 4096:
+                    vlans.update(range(int(lo), int(hi) + 1))
+            elif token.isdigit():
+                vlans.add(int(token))
+    for m in re.finditer(r"(?im)^\s*vlan\s+(\d+)\s*$", text):
+        vlans.add(int(m.group(1)))
+    interfaces = re.findall(
+        r"(?im)^\s*interface\s+(\S+)", text)
+    # 完整配置必然含接口段；行数过少或无任何接口/VLAN 标记时，
+    # 文本多半是截断/片段，计数不可信，标未知而非 0
+    if len(lines) < 50 and not interfaces and not vlans:
+        fields["vlan_count"] = None
+        fields["interface_config_count"] = None
+        fields["parse_note"] = ("配置文本仅 %d 行且无接口/VLAN 段，"
+                                "疑似片段或截断，VLAN/接口数量未知，"
+                                "不要据此判断设备无配置" % len(lines))
+        return fields
+    fields["vlan_count"] = len(vlans)
+    fields["interface_config_count"] = len(interfaces)
+    return fields
+
+
 def structured_command_result(device: dict, command: str, output: str) -> dict:
     """只读命令工具返回：关键字段 + 错误分类 + 截断原始回显。
 
@@ -216,15 +254,14 @@ def structured_command_result(device: dict, command: str, output: str) -> dict:
             key_fields["log_anomalies"] = logs[:10]
             key_fields["log_anomaly_count"] = len(logs)
         if "current-configuration" in low or "running-config" in low:
-            lines = [line for line in text.splitlines() if line.strip()]
-            key_fields["config_lines"] = len(lines)
-            sysname = re.search(r"(?im)^\s*(?:sysname|hostname)\s+(\S+)", text)
-            if sysname:
-                key_fields["sysname"] = sysname.group(1)
-            key_fields["vlan_count"] = len(re.findall(
-                r"(?im)^\s*vlan\s+\d+", text))
-            key_fields["interface_config_count"] = len(re.findall(
-                r"(?im)^\s*interface\s+\S+", text))
+            if len(split_pipe_segments(command)) > 1:
+                # 管道过滤后的片段不能推断全量 VLAN/接口数量
+                key_fields["config_lines"] = len(
+                    [line for line in text.splitlines() if line.strip()])
+                key_fields["parse_note"] = ("管道过滤片段，VLAN/接口"
+                                            "全量数量未知")
+            else:
+                key_fields.update(_config_key_fields(text))
         segments = split_pipe_segments(command)
         if len(segments) > 1:
             matched_lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -441,14 +478,10 @@ def tool_get_config(ctx, args) -> str:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return f"读取备份失败：{e}"
-    lines = [line for line in text.splitlines() if line.strip()]
     return json.dumps({
         "device": device["name"], "backup_time": row["created_at"],
         "parse_status": "structured",
-        "key_fields": {"config_lines": len(lines),
-                       "vlan_count": len(re.findall(r"(?im)^\s*vlan\s+\d+", text)),
-                       "interface_config_count": len(re.findall(
-                           r"(?im)^\s*interface\s+\S+", text))},
+        "key_fields": _config_key_fields(text),
         "guidance": "先提炼配置要点，raw_excerpt 只作证据引用。",
         "raw_excerpt": text[:4000], "raw_truncated": len(text) > 4000,
         "raw_length": len(text)}, ensure_ascii=False)
@@ -874,7 +907,9 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
     """
     text = str(reply or "").strip()
     if not text:
-        return "结论：模型未返回有效内容，请缩小问题范围后重试。"
+        # 空回复不在后处理层填套话掩盖：返回空，由 run_agent
+        # 空回复自恢复续跑，预算耗尽才如实汇总（v2.5.2 真机修复）
+        return ""
     trace = tool_trace or []
     pending = [item for item in trace if item.get("status") == "pending"]
     if pending:
@@ -1207,7 +1242,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                           "entry_id": h.get("entry_id")} for h in hits]
             kb_context = "\n\n【知识库参考片段】\n" + "\n---\n".join(
                 f"（来源：{h.get('source_label') or '手册'}《{h['doc_name']}》）"
-                f"{h['content'][:800]}" for h in hits)
+                f"{h['content'][:1500]}" for h in hits)
     except Exception:  # noqa: BLE001 - 知识库不可用不影响对话
         citations = []
     device_hint = ""
@@ -1361,7 +1396,14 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                     "channel_name": config.get("channel_name"),
                     "provider": config.get("provider"),
                     "model": config.get("model"), "tools": bool(tools),
-                    "tool_calls": len(result.get("tool_calls") or [])},
+                    "tool_calls": len(result.get("tool_calls") or []),
+                    "finish_reason": result.get("finish_reason") or "",
+                    "usage": result.get("usage") or {},
+                    "content_len": len(result.get("content") or ""),
+                    "reasoning_len": len(
+                        result.get("reasoning_content") or ""),
+                    "empty_reply": not (result.get("content") or "").strip()
+                    and not result.get("tool_calls")},
             duration_ms=int((time.monotonic() - started) * 1000))
         return result
 
@@ -1370,10 +1412,46 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     # 只问一个阻塞问题；下一轮工具收窄为 propose_command。
     budget = adaptive.TaskBudget()
     ctx["task_budget"] = budget
+    empty_reply_count = 0
+    empty_reply_limit = adaptive.empty_reply_retries()
+
+    def empty_reply_nudge(message):
+        """空回复续跑提示：把已确认事实回喂，要求模型直接给结论/提案。
+        reasoning 型模型思考烧完额度（finish_reason=length）时明确
+        要求缩短思考、直接输出。"""
+        facts = "；".join(budget.confirmed_facts[:8])
+        hint = ("【平台提示】你上一轮没有返回任何内容"
+                f"（finish_reason={message.get('finish_reason') or '未知'}）。"
+                "请基于以上对话与工具结果继续，不要重复已查过的内容："
+                "信息足够就直接给出结论，或用 propose_command 生成完整"
+                "命令序列提案（缺参数用【待填:参数名】占位）；"
+                "确实缺关键信息就只问一个阻塞问题。")
+        if (message.get("finish_reason") == "length"
+                or (message.get("reasoning_content") or "").strip()):
+            hint += "请缩短思考过程，直接输出正式回复，不要只思考不输出。"
+        if facts:
+            hint += f"已确认事实：{facts}。"
+        return hint
+
+    def empty_reply_exhausted():
+        facts = "；".join(budget.confirmed_facts[:8])
+        return done(
+            "结论：模型连续多次未返回内容（已自动续跑 "
+            f"{empty_reply_count} 次），本次未能生成结论或提案。"
+            + (f"已确认：{facts}。" if facts else "")
+            + "可在系统设置更换大模型通道后重试，"
+            "或把需求拆小后重新发送。", True)
     convergence_injected = False
     propose_only = False
     change_intent = plan["goal"].get("kind") == "change"
+    conclude_injected = False
     for _round in range(16):
+        if _round >= 12 and not conclude_injected:
+            conclude_injected = True
+            messages.append({"role": "user", "content": (
+                "【平台提示】已多轮工具调用。请基于已有信息收口："
+                "给出结论，或生成命令序列提案，或只问一个阻塞问题；"
+                "确需再查也请先说明还差什么证据。")})
         if (change_intent and not budget.proposed
                 and not convergence_injected
                 and budget.explore_exhausted()):
@@ -1409,24 +1487,63 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         except llm.ToolUnsupportedError:
             # 模型不支持工具调用：降级为普通对话，明确告知无法查设备
             degraded = True
-            try:
-                message = call_llm(None)
-            except llm.LLMError as e:
-                return failure(e)
             notice = ("（提示：当前模型不支持工具调用，已切换为普通对话，"
                       "无法查询设备实时状态；如需查设备请换用支持工具调用的模型，"
                       "如 qwen3:14b、gpt-4o-mini、claude-sonnet-4-5 等。）\n\n")
-            return done(
-                notice + finalize_reply(
-                    message.get("content") or "（模型未返回内容）"),
-                True)
+            while True:
+                try:
+                    message = call_llm(None)
+                except llm.LLMError as e:
+                    return failure(e)
+                reply = finalize_reply(message.get("content") or "")
+                if reply.strip():
+                    return done(notice + reply, True)
+                empty_reply_count += 1
+                platform_log.record(
+                    "agent",
+                    f"模型空回复（第 {empty_reply_count} 次，"
+                    f"finish_reason={message.get('finish_reason') or '未知'}，"
+                    f"reasoning {len(message.get('reasoning_content') or '')} 字），"
+                    "自动续跑" if empty_reply_count <= empty_reply_limit
+                    else "续跑预算耗尽",
+                    level="warn", username=ctx.get("username", ""),
+                    device_id=ctx.get("device_id"),
+                    detail={"empty_reply_count": empty_reply_count,
+                            "finish_reason": message.get("finish_reason") or "",
+                            "usage": message.get("usage") or {}})
+                if empty_reply_count > empty_reply_limit:
+                    return empty_reply_exhausted()
+                messages.append({"role": "user",
+                                 "content": empty_reply_nudge(message)})
         except llm.LLMError as e:
             return failure(e)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
-            return done(
-                finalize_reply(message.get("content") or "（模型未返回内容）"),
-                True)
+            reply = finalize_reply(message.get("content") or "")
+            if reply.strip():
+                return done(reply, True)
+            # 空回复自恢复（真机实证：reasoning 模型思考烧完额度/
+            # 工具后空转时 content 为空）：回喂已确认事实续跑，
+            # 预算内多次，仍空才如实汇总，绝不甩空气泡
+            empty_reply_count += 1
+            platform_log.record(
+                "agent",
+                f"模型空回复（第 {empty_reply_count} 次，"
+                f"finish_reason={message.get('finish_reason') or '未知'}，"
+                f"reasoning {len(message.get('reasoning_content') or '')} 字），"
+                + ("自动续跑" if empty_reply_count <= empty_reply_limit
+                   else "续跑预算耗尽"),
+                level="warn", username=ctx.get("username", ""),
+                device_id=ctx.get("device_id"),
+                detail={"empty_reply_count": empty_reply_count,
+                        "finish_reason": message.get("finish_reason") or "",
+                        "usage": message.get("usage") or {},
+                        "tool_trace_len": len(tool_trace)})
+            if empty_reply_count > empty_reply_limit:
+                return empty_reply_exhausted()
+            messages.append({"role": "user",
+                             "content": empty_reply_nudge(message)})
+            continue
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          "tool_calls": tool_calls})
         for call in tool_calls:
@@ -1434,10 +1551,28 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             name = fn.get("name", "")
             try:
                 args = json.loads(fn.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments 不是对象")
             except ValueError:
                 args = {}
+                result = json.dumps({
+                    "status": "error",
+                    "message": "工具参数不是合法 JSON 对象，未执行。"
+                               "请修正参数后重新调用该工具。",
+                    "guidance": "重新生成合法 JSON 参数再调用，"
+                                "不要放弃任务。"}, ensure_ascii=False)
+                tool_trace.append(_trace_entry(name, args, result))
+                messages.append({"role": "tool",
+                                 "tool_call_id": call.get("id", name),
+                                 "content": result})
+                continue
             impl = TOOLS_IMPL.get(name)
-            result = impl(ctx, args) if impl else f"未知工具：{name}"
+            result = impl(ctx, args) if impl else json.dumps({
+                "status": "error",
+                "message": f"未知工具：{name}。可用工具："
+                           + "、".join(sorted(TOOLS_IMPL)),
+                "guidance": "改用可用工具继续，不要放弃任务。"},
+                ensure_ascii=False)
             tool_trace.append(_trace_entry(name, args, result))
             # 收集后续建议信号：异常类别/关键字段/已执行命令/目标设备
             try:
@@ -1461,6 +1596,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             if name == "propose_command" and isinstance(parsed_result, dict) \
                     and parsed_result.get("kind") == "pending":
                 budget.proposed = True
+                propose_only = False  # 已提案，恢复全部工具供验证/补充
             if isinstance(parsed_result, dict):
                 summary = (parsed_result.get("message")
                            or parsed_result.get("summary") or "")

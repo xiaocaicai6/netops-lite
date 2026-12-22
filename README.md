@@ -1,6 +1,6 @@
 # 单机版网络智能运维助手（NetOps Lite）
 
-> 当前版本：**v2.5.1** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> 当前版本：**v2.5.2** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 装在自己电脑上用的网络设备运维平台：集中纳管交换机/路由器，定时巡检出报告，
 配置备份看差异、查合规、带门禁下发，LLDP 自动画拓扑，流量与光功率监控，
@@ -273,7 +273,7 @@ netops-lite/
 └── data/                # 运行时数据（自动创建，不进仓库）
 ```
 
-## 已知限制（v2.5.1）
+## 已知限制（v2.5.2）
 
 - 真设备 SSH 与真实串口 Console 未经真机验证（开发环境无真机）：SSH 驱动按 netmiko 官方类型配置，
   Console 登录状态机按四厂商常见提示符实现并以模拟回显/虚拟串口验证；USB 转串口驱动、

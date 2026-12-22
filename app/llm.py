@@ -1307,9 +1307,13 @@ def validate_chat_images(images) -> list[dict]:
 
 
 def chat_completion(config: dict, messages: list[dict], tools: list[dict] | None = None,
-                    max_tokens: int = 2048, timeout: float | None = None) -> dict:
-    """统一对话接口，返回规范化 {content, tool_calls}。失败抛 LLMError（中文）。
-    timeout 未指定时取通道配置 timeout_sec（默认 300 秒）。"""
+                    max_tokens: int = 8192, timeout: float | None = None) -> dict:
+    """统一对话接口，返回规范化 {content, tool_calls, finish_reason,
+    reasoning_content, usage}。失败抛 LLMError（中文）。
+    timeout 未指定时取通道配置 timeout_sec（默认 300 秒）。
+    max_tokens 默认 8192：reasoning 型模型（如 DeepSeek 系列）思考过程
+    也计入输出额度，2048 容易思考烧完额度导致 content 为空
+    （finish_reason=length），真机已实证。"""
     if timeout is None:
         try:
             timeout = float(config.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)
@@ -1340,11 +1344,31 @@ def _chat_openai(config, messages, tools, max_tokens, timeout) -> dict:
             raise ToolUnsupportedError("当前模型不支持工具调用")
         raise LLMError(friendly_http_error(resp.status_code, resp.text, config))
     try:
-        message = resp.json()["choices"][0]["message"]
+        data = resp.json()
+        choice = data["choices"][0]
+        message = choice["message"]
     except (KeyError, IndexError, TypeError, ValueError) as e:
         raise LLMError(f"模型响应格式异常：{resp.text[:300]}") from e
-    return {"content": message.get("content") or "",
-            "tool_calls": message.get("tool_calls") or []}
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        # 部分 OpenAI 兼容服务把 content 返回为 parts 数组
+        content = "".join(
+            str(part.get("text") or "") for part in content
+            if isinstance(part, dict) and part.get("type") in ("text", None))
+    tool_calls = []
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        fn = dict(call.get("function") or {})
+        if isinstance(fn.get("arguments"), (dict, list)):
+            fn["arguments"] = json.dumps(fn["arguments"],
+                                         ensure_ascii=False)
+        tool_calls.append({**call, "function": fn})
+    return {"content": content if isinstance(content, str) else str(content),
+            "tool_calls": tool_calls,
+            "finish_reason": choice.get("finish_reason") or "",
+            "reasoning_content": message.get("reasoning_content") or "",
+            "usage": data.get("usage") or {}}
 
 
 # ---- Anthropic Messages 协议转换（纯函数，便于单元测试） ----
@@ -1418,9 +1442,11 @@ def to_anthropic_request(messages: list[dict], tools: list[dict] | None,
 
 def parse_anthropic_response(data: dict) -> dict:
     """解析 Anthropic 响应 content 块 -> 规范化 {content, tool_calls}。"""
-    texts, tool_calls = [], []
+    texts, tool_calls, thinking = [], [], []
     for block in data.get("content") or []:
-        if block.get("type") == "text":
+        if block.get("type") == "thinking":
+            thinking.append(block.get("thinking", ""))
+        elif block.get("type") == "text":
             texts.append(block.get("text", ""))
         elif block.get("type") == "tool_use":
             tool_calls.append({
@@ -1429,7 +1455,10 @@ def parse_anthropic_response(data: dict) -> dict:
                 "function": {"name": block.get("name", ""),
                              "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False)},
             })
-    return {"content": "".join(texts), "tool_calls": tool_calls}
+    return {"content": "".join(texts), "tool_calls": tool_calls,
+            "finish_reason": data.get("stop_reason") or "",
+            "reasoning_content": "".join(thinking),
+            "usage": data.get("usage") or {}}
 
 
 def _chat_anthropic(config, messages, tools, max_tokens, timeout) -> dict:

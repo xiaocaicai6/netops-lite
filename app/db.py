@@ -644,6 +644,8 @@ DEFAULT_SETTINGS = {
     # v2.5 任务级预算兜底：探索批次/总时长上限（防失控，非流程束缚）
     "agent_explore_batches": "4",
     "agent_task_budget_sec": "180",
+    # v2.5.2 模型空回复自动续跑次数（reasoning 模型思考烧完额度等）
+    "agent_empty_reply_retries": "3",
     "agent_state_cache_sec": "120",
     "agent_probe_enabled": "1",
 }
