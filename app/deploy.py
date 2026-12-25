@@ -369,7 +369,7 @@ def draft_config(requirement: str, vendor: str, fernet_key) -> dict:
     if fence:
         draft = fence.group(1).strip()
     if not draft:
-        return {"ok": False, "draft": "", "message": "大模型未返回有效配置草案，请重试或手工编写"}
+        return {"ok": False, "draft": "", "message": "本轮没有生成配置草案。可执行方案：1) 补齐设备型号/接口/VLAN 等关键参数后重试；2) 在工作台对话里把需求发给 Agent，它会生成命令序列提案走审批；3) 手工编写后粘贴整段配置，平台解析建单。"}
     validation = validate_config(draft)
     db.audit("", "生成配置草案", f"{vendor_label}：{requirement[:120]}")
     if not validation["ok"]:

@@ -2,6 +2,80 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.0.2] - 2026-12-25
+
+改名与「模型没有回答」根治。产品更名为**天枢智能运维
+（Tianshu Ops）**，原 NetOps Lite；仓库名、本地目录与一键
+更新路径不变，历史版本条目保留原名。
+
+### 变更
+
+- **改名**：页面标题/顶栏/登录与关于区、API 标题、告警与
+  变更窗口通知前缀、平台日志/备份/快照导出文件名、README
+  与 docs、启动与服务脚本展示名统一为天枢智能运维。
+- **对话永不空气泡**：全面审计对话出口——前端兜底文案、
+  空回复续跑耗尽、16 轮探索耗尽、模型报错/超时（中途已查
+  事实不再丢失）、工具执行异常冒泡、仅标点语气词回复、
+  整段配置被拦截/缺上下文——全部落到结论、审批提案、一个
+  阻塞问题或结构化收尾（已查到什么、还没确认什么、可执行
+  方案）。新工具（list_targets/get_cluster_status/
+  run_readonly_on_target/propose_transaction/cluster_checks）
+  结果沉淀为已确认事实供收尾引用；续跑与收敛提示明确要求
+  模型产出方案/提案（含跨目标事务）、护栏拒绝后修正重提、
+  缺参只问一个问题并同时给带默认值的方案。提示词明确：
+  产出方案是默认动作，不解释为什么做不了、不只复述知识库。
+
+## [3.0.1] - 2026-12-25
+
+安全加固修复版（v3.0.0 交付后审计实测的绕过/误报一次修全，
+通用规则修复而非逐条堵字符串；薄 harness、厚模型、无配方
+清单口径不变）。只读直达必须真只读，拿不准一律判变更走
+审批（可见可改），仅灾难级硬拦截。
+
+### 修复
+
+- **Linux 主机只读判定**：引号感知 shell 扫描拦单 `&` 后台、
+  命令/进程替换、数字重定向写文件；sudo 不再剥离按只读
+  （一律高风险走审批）、路径型同名二进制、env 包装执行、
+  `python -V` 夹带 `-c`/脚本均判变更。白名单动词逐参数审查：
+  find 写/执行动作、sed 组合 `-i`/`w`/`e`、awk `system`/
+  `getline`/重定向管道、curl/wget 写文件与写请求全形态
+  （含 `--body-data`）、sort/uniq/sar 写文件、hostname/date/
+  route/arp/ss/dmesg/journalctl 写参数、nvidia-smi/mlnx_qos/
+  rdma/ethtool/sysctl 写旗标、`ip` 动词缩写按全称判定、
+  git 写参数。灾难级补 `rm -rf / --no-preserve-root` 等带参
+  形态。正常只读巡检（ls/cat/grep/ps/df/free/ip show/
+  nvidia-smi 查询/docker ps/systemctl status/journalctl
+  查看等）仍直达，回归测试锁定。
+- **MikroTik RouterOS**：`where [...]` 内脚本全局命令
+  （`[:execute]` 等）、嵌套括号、未知/变更动词（flush/send/
+  sign/undo/info/ssh 等）一律不按只读直达，子表达式只放行
+  find/get/print 只读子查询；`/export file = x` 空格形态
+  同样拦。正常 `print where name=...` 与 `[find ...]` 保持。
+- **跨目标事务**：分类 vendor 取目标设备实际值、忽略提案
+  谎报（批准前按当前实际 vendor 复核）；action 目标/kind
+  与阶段不一致拒绝建单（审批所见=实际执行，verification
+  跨目标须明示且校验存在）；并发批准同一单 CAS 只执行
+  一次；执行异常落 failed 不卡 executing；取消在阶段内
+  动作之间生效；mode 非法值拒绝；占位递归扫描全部字符串
+  字段（含 url）；验证 unknown 不汇总 success（partial 待
+  人工确认）；设备 `success=False`、主机 `exit_code=None`/
+  超时不误报成功并给恢复核查说明。
+- **fabric/测速防假 ok**：无数据、采集失败（退出码非 0/
+  command not found）、部分节点缺 MTU/GID、L2MTU 只解析
+  子集、ping 未测满期望对数均判 unknown/warn 进异常，
+  顶层 ok 只在证据齐全时为真；parse_ping 核对 received；
+  输出 sanity 拦单 token/短塌缩与长周期重复；健康冒烟与
+  测速逐条看 usage/finish_reason/sanity，非 JSON 不抛
+  未捕获异常。
+
+### 已知限制
+
+- 本版为策略/判定层修复，未经真机验证：MikroTik 回显、
+  Spark 主机 SSH/RDMA、ib_write_bw 与推理服务实测仍为
+  模拟与文档口径；首次真实 fabric 变更与批量/认证下发
+  建议先只读巡检、再小范围试。
+
 ## [3.0.0] - 2026-12-25
 
 目标+拓扑大版本：纳管对象从单台网络设备扩到三类目标（网络

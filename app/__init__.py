@@ -1,3 +1,3 @@
-"""单机版网络智能运维助手（NetOps Lite）。"""
+"""天枢智能运维（Tianshu Ops，原 NetOps Lite）。"""
 
-__version__ = "3.0.0"
+__version__ = "3.0.2"

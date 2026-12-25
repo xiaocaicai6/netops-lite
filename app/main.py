@@ -1,4 +1,4 @@
-"""单机版网络智能运维助手 —— FastAPI 入口（v1.0 完整版）。
+"""天枢智能运维（Tianshu Ops）—— FastAPI 入口。
 
 默认只监听 127.0.0.1（见 run.py）。双角色：管理员 / 只读。
 安全红线：只读角色不能改配置与下发（后端 403 兜底）；
@@ -29,7 +29,7 @@ from .devices.mock_data import MOCK_DEVICES
 from .devices.templates import ITEM_LABELS, VENDORS, vendor_commands
 from .devices.transport import make_transport
 
-app = FastAPI(title="单机版网络智能运维助手", version=__version__,
+app = FastAPI(title="天枢智能运维 Tianshu Ops", version=__version__,
               docs_url=None, redoc_url=None)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -2976,7 +2976,7 @@ def export_platform_logs(request: Request, format: str = "json",
                          "logs": rows}, ensure_ascii=False, indent=2),
             media_type="application/json; charset=utf-8",
             headers={"Content-Disposition":
-                     "attachment; filename=platform-logs.json"})
+                     "attachment; filename=tianshu-platform-logs.json"})
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["id", "时间", "级别", "类型", "操作者", "设备ID", "设备",
@@ -2992,7 +2992,7 @@ def export_platform_logs(request: Request, format: str = "json",
     return PlainTextResponse(
         "\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition":
-                 "attachment; filename=platform-logs.csv"})
+                 "attachment; filename=tianshu-platform-logs.csv"})
 
 
 @app.post("/api/logs/cleanup")
@@ -3113,7 +3113,7 @@ def system_backup(request: Request):
     return Response(
         content=buf.getvalue(), media_type="application/zip",
         headers={"Content-Disposition":
-                 f"attachment; filename=netops-backup-{stamp}.zip"})
+                 f"attachment; filename=tianshu-backup-{stamp}.zip"})
 
 
 @app.post("/api/system/restore")
@@ -3223,7 +3223,7 @@ def download_system_snapshot(snapshot_id: str, request: Request):
     return Response(
         content=data, media_type="application/zip",
         headers={"Content-Disposition":
-                 f"attachment; filename=netops-snapshot-{snapshot_id}.zip"})
+                 f"attachment; filename=tianshu-snapshot-{snapshot_id}.zip"})
 
 
 class SnapshotRestoreBody(BaseModel):

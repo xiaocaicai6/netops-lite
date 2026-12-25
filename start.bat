@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d %~dp0
 echo ============================================
-echo  单机版网络智能运维助手 - 一键启动
+echo  天枢智能运维 Tianshu Ops - 一键启动
 echo ============================================
 where python >nul 2>nul
 if errorlevel 1 goto :nopython

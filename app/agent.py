@@ -727,7 +727,8 @@ def tool_run_readonly_on_target(ctx, args) -> str:
             return json.dumps({"ok": False, "message": str(e)},
                               ensure_ascii=False)
         return json.dumps({
-            "ok": result["exit_code"] in (0, None),
+            # exit_code=None（超时/通道异常）无法判定成败，不报 ok
+            "ok": result["exit_code"] == 0 and not result["timeout"],
             "target_type": "host", "target_id": target_id,
             "target_name": resolved["name"], "command": command,
             "exit_code": result["exit_code"], "timeout": result["timeout"],
@@ -956,6 +957,8 @@ TOOLS_SCHEMA = [
 
 SYSTEM_PROMPT = """你是网络与算力基础设施运维专家，服务于一名安全集成工程师。纳管对象有三类：网络设备（华为、华三、锐捷、思科、MikroTik 等交换机/路由器，SSH 或 Console 直连）、Linux 主机（SSH shell，如 DGX Spark 计算节点）、集群（多节点+高速交换机+推理服务的逻辑对象）。问答、理解、排障、执行都在同一对话里由你判断：能直接答的直接答；解释配置/回显/日志就讲清含义与影响；排障按假设-验证迭代；要变更就生成完整提案走审批。用户一句话可纠正方向，以最新指令为准。
 
+产出方案是默认动作：用户提出需求时，你的交付物是可执行方案或变更提案（单设备 propose_command、跨目标 propose_transaction），不是解释为什么做不了、不是只复述知识库材料。信息不全时先用只读工具补齐能查的；确实缺只有用户知道的关键参数时，只问一个问题，并同时给出带默认值的方案（缺项用【待填:参数名】占位进提案），让用户改一个值就能批准。护栏拒绝你的提案时，读懂拒绝原因、修正后重新提案，不要停在拒绝说明上。
+
 理解口语化中文指令：「5口」=GigabitEthernet0/0/5（华为/华三）、「模板命名为test」=认证模板/方案名 test、「freeip设置为172.16.0.2」=认证前放行地址、「把四台机器组起来跑大模型」=集群 fabric+推理服务部署。任何需求凭你的通用知识处理，不依赖预设任务清单。参数齐全直接提案，不要连环探测确认你已能判断的事；需要确认现状时自己决定查什么，少量、目的明确、一次批量查清。缺关键参数（如共享密钥、镜像名）只问一个问题，或在提案中以【待填:参数名】占位并明示。拿不准的语法用只读探测或 ? 帮助确认，不编造不存在的命令。知识库里的已验证部署经验是参考材料，你可以偏离并说明理由。
 
 厂商与系统常识：华为/华三 system-view 进系统视图、quit 逐级退、return 回用户视图，批量口 port-group/interface range；思科/锐捷 configure terminal、exit、end；MikroTik RouterOS 路径式命令（/interface/bridge/add、/interface/ethernet/set、print/monitor 只读、set/add/remove 变更），无视图层级。模板/方案/域先建后绑到接口。Linux 主机按标准 shell 语义；AI 算力集群关注 fabric（桥硬件卸载、L2MTU≥9216、节点 MTU 9000、RoCE GID 索引一致、双路径）、NCCL/Gloo 环境、容器与推理服务状态、测速须看输出内容正确性不能只看 tok/s。
@@ -1013,7 +1016,8 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
                           parsed["kind"], "ok")
         elif parsed.get("status") == "feature_disabled":
             status = "warning"
-        elif parsed.get("status") in ("device_error", "blocked", "transport_error"):
+        elif parsed.get("status") in ("device_error", "blocked",
+                                      "transport_error", "error"):
             status = "error" if parsed.get("status") != "blocked" else "blocked"
     if name == "propose_command" and classification == "readonly" \
             and status == "pending":
@@ -1348,6 +1352,43 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                     "provider": config.get("provider"),
                     "model": config.get("model")}
 
+    budget = None  # 任务预算在下方创建，failure 引用时可能尚为 None
+
+    def structured_close(reason, plan_steps=None):
+        """无结论收尾的结构化兜底（v3.0.2）：任何路径最终落到
+        已确认事实 + 未确认项 + 可执行方案，绝不只甩一句没有回答。"""
+        facts = list(budget.confirmed_facts[:8]) if budget else []
+        pending = [t for t in tool_trace if t.get("status") == "pending"]
+        blocked = [t for t in tool_trace if t.get("status") == "blocked"]
+        lines = [f"结论：{reason}"]
+        if facts:
+            lines.append("已查到：" + "；".join(facts) + "。")
+        else:
+            lines.append("已查到：本轮尚未取得设备/主机/集群的实测结果。")
+        unknown = []
+        if not pending:
+            unknown.append("变更方案尚未形成审批单")
+        if blocked:
+            unknown.append("有动作被护栏拦截（见下方活动记录）")
+        lines.append("还没确认：" + ("；".join(unknown) if unknown
+                                     else "无，方案已形成") + "。")
+        steps = plan_steps or []
+        if pending:
+            ids = "、".join(f"#{t.get('approval_id')}" for t in pending
+                             if t.get("approval_id"))
+            steps.append(f"方案已提交审批（{ids}），在审批区核对后批准执行"
+                         if ids else "方案已提交审批，在审批区核对后批准执行")
+        if blocked:
+            steps.append("被拦截的动作按活动记录中的原因改写后重新发送，"
+                         "我会改走审批提案")
+        steps.append("把需求原样再发一次，我会基于已查到的事实直接给出"
+                     "方案/提案，不重复已查内容")
+        steps.append("或在输入框补充目标设备/主机/集群与关键参数"
+                     "（如接口、地址、密钥），我立即生成审批单")
+        lines.append("可执行方案：" + "；".join(
+            f"{i + 1}) {step}" for i, step in enumerate(steps)) + "。")
+        return "\n".join(lines)
+
     def failure(message):
         """通道调用失败：明确原因 + 给一键切换入口，绝不静默自动切换
         （避免费用与数据去向在用户不知情时改变）。"""
@@ -1362,7 +1403,10 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 "新增备用通道后切换重试。")
         reply = (f"模型调用失败（通道「{channel_info['name'] or '默认通道'}」"
                  f" · {channel_info['provider']} · {channel_info['model']}）："
-                 f"{message}\n\n{hint}")
+                 f"{message}\n\n{hint}\n\n"
+                 + structured_close(
+                     "本轮模型通道中断，方案未生成；已查到的事实保留在"
+                     "下方活动记录，切换通道后重发需求即可接续。"))
         return _agent_result(
             image_notice + reply, tool_trace, False, citations,
             images_sent=False, image_notice=image_notice,
@@ -1419,9 +1463,13 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                          "存疑行已在审批卡标出。")
             elif kind == "blocked":
                 reply = (f"结论：整段配置未提交审批。{parsed_result.get('message')}"
-                         f"{skipped_note}")
+                         f"{skipped_note}\n可执行方案：按拦截原因删改对应行后"
+                         "重新发送，我会重新解析建单；灾难级行平台无审批"
+                         "通道，需在设备本地手工处理。")
             elif kind == "needs_input":
-                reply = f"结论：整段配置还缺目标上下文，未建审批单。{parsed_result.get('message')}"
+                reply = (f"结论：整段配置还缺目标上下文，未建审批单。"
+                         f"{parsed_result.get('message')}\n可执行方案：补上"
+                         "目标接口/上下文后原样重发，我立即解析成序列走审批。")
             else:
                 reply = f"结论：{parsed_result.get('message') or '整段配置处理未完成。'}"
             return _agent_result(image_notice + reply, [entry], True, [],
@@ -1568,6 +1616,9 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         # 后续命令建议（4.1）：解析模型建议块并剥离正文，内置场景
         # 规则补充，服务端统一校验（分类/厂商适配/去重限量）
         clean_reply, model_candidates = followups.parse_model_followups(reply)
+        if not clean_reply.strip():
+            clean_reply = structured_close(
+                "本轮没有形成可展示的结论，平台按已确认事实收尾。")
         if not model_candidates:
             model_candidates = list(_model_candidates_box)
         try:
@@ -1609,6 +1660,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                              context_used=context_used, plan=plan)
 
     degraded = False
+
+    def substantive(text):
+        """仅标点/语气词的回复不算结论，按空回复续跑。"""
+        core = re.sub(r"[\s，。！？、；：,.!?;:~～…·\-—_()（）\[\]【】'“”‘’]+",
+                      "", text or "")
+        return len(core) >= 4
 
     def call_llm(tools):
         started = time.monotonic()
@@ -1663,9 +1720,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         hint = ("【平台提示】你上一轮没有返回任何内容"
                 f"（finish_reason={message.get('finish_reason') or '未知'}）。"
                 "请基于以上对话与工具结果继续，不要重复已查过的内容："
-                "信息足够就直接给出结论，或用 propose_command 生成完整"
-                "命令序列提案（缺参数用【待填:参数名】占位）；"
-                "确实缺关键信息就只问一个阻塞问题。")
+                "信息足够就直接给出结论；要变更就生成提案——单设备用 "
+                "propose_command、主机/集群/跨目标用 propose_transaction "
+                "分阶段提案（缺参数用【待填:参数名】占位）；"
+                "上一提案被护栏拒绝的，修正后重新提案；"
+                "确实缺只有用户知道的关键信息才只问一个问题，"
+                "并同时给出带默认值的方案。不要只复述知识库材料。")
         if (message.get("finish_reason") == "length"
                 or (message.get("reasoning_content") or "").strip()):
             hint += "请缩短思考过程，直接输出正式回复，不要只思考不输出。"
@@ -1674,13 +1734,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         return hint
 
     def empty_reply_exhausted():
-        facts = "；".join(budget.confirmed_facts[:8])
-        return done(
-            "结论：模型连续多次未返回内容（已自动续跑 "
-            f"{empty_reply_count} 次），本次未能生成结论或提案。"
-            + (f"已确认：{facts}。" if facts else "")
-            + "可在系统设置更换大模型通道后重试，"
-            "或把需求拆小后重新发送。", True)
+        return done(structured_close(
+            f"模型连续 {empty_reply_count} 次没有给出可用回复"
+            "（平台已自动续跑催促），本轮方案改由平台按已确认"
+            "事实收尾，需求没有丢。",
+            plan_steps=["在系统设置更换大模型通道后把需求原样重发，"
+                        "我会接续已查到的事实直接提案"]), True)
     convergence_injected = False
     propose_only = False
     change_intent = plan["goal"].get("kind") == "change"
@@ -1703,9 +1762,11 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 f"（只读 {budget.explore_used} 批/{budget.readonly_commands} 条，"
                 f"耗时 {budget.elapsed():.0f} 秒），仍未生成提案。"
                 f"已确认事实：{facts}。现在必须二选一："
-                "1) 立即用 propose_command 生成完整命令序列提案"
-                "（缺参数用【待填:参数名】占位并在理由明示）；"
-                "2) 只向用户问一个真正阻塞的问题。不要再发只读探测。")})
+                "1) 立即生成提案：单设备 propose_command，主机/集群/"
+                "跨目标 propose_transaction 分阶段（缺参数用"
+                "【待填:参数名】占位并在理由明示）；"
+                "2) 只向用户问一个真正阻塞的问题，并同时给出带"
+                "默认值的方案。不要再发只读探测。")})
             platform_log.record(
                 "agent",
                 f"收敛兜底触发（{(current or {}).get('name', '')}）："
@@ -1737,7 +1798,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 except llm.LLMError as e:
                     return failure(e)
                 reply = finalize_reply(message.get("content") or "")
-                if reply.strip():
+                if substantive(reply):
                     return done(notice + reply, True)
                 empty_reply_count += 1
                 platform_log.record(
@@ -1761,7 +1822,7 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             reply = finalize_reply(message.get("content") or "")
-            if reply.strip():
+            if substantive(reply):
                 return done(reply, True)
             # 空回复自恢复（真机实证：reasoning 模型思考烧完额度/
             # 工具后空转时 content 为空）：回喂已确认事实续跑，
@@ -1808,12 +1869,24 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                                  "content": result})
                 continue
             impl = TOOLS_IMPL.get(name)
-            result = impl(ctx, args) if impl else json.dumps({
+            if impl:
+                try:
+                    result = impl(ctx, args)
+                except Exception as exc:  # noqa: BLE001 - 工具异常回喂换路
+                    result = json.dumps({
+                        "status": "error",
+                        "message": f"工具 {name} 执行异常：{exc}",
+                        "guidance": "把异常当作一条已确认事实：换一种"
+                                    "查法/改走提案/向用户说明卡点与方案，"
+                                    "不要放弃任务、不要空转。"},
+                        ensure_ascii=False)
+            else:
+                result = json.dumps({
                 "status": "error",
                 "message": f"未知工具：{name}。可用工具："
                            + "、".join(sorted(TOOLS_IMPL)),
-                "guidance": "改用可用工具继续，不要放弃任务。"},
-                ensure_ascii=False)
+                    "guidance": "改用可用工具继续，不要放弃任务。"},
+                    ensure_ascii=False)
             tool_trace.append(_trace_entry(name, args, result))
             # 收集后续建议信号：异常类别/关键字段/已执行命令/目标设备
             try:
@@ -1842,6 +1915,19 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             if isinstance(parsed_result, dict):
                 summary = (parsed_result.get("message")
                            or parsed_result.get("summary") or "")
+                if not summary and name == "list_targets":
+                    summary = (f"纳管目标 "
+                               f"{len(parsed_result.get('targets') or [])} 个")
+                if not summary and name == "get_cluster_status":
+                    summary = ("集群画像已取得" if parsed_result.get("ok")
+                               else "集群状态未取得")
+                if not summary and name == "cluster_checks":
+                    inner = parsed_result.get("result") or {}
+                    summary = (f"{parsed_result.get('check')} 核查："
+                               f"{inner.get('status') or inner.get('summary') or '已返回'}")
+                if not summary and name == "run_readonly_on_target":
+                    summary = (f"{args.get('command')} → "
+                               f"exit={parsed_result.get('exit_code')}")
                 if summary:
                     budget.note_fact(f"{name}：{summary}")
                 for sub in parsed_result.get("results") or []:
@@ -1855,8 +1941,6 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                ("run_readonly_command", "run_readonly_batch")
                for c in tool_calls):
             budget.explore_used += 1
-    facts = "；".join(budget.confirmed_facts[:8])
-    return done("结论：本任务探索已达上限仍未生成提案，已停止继续探测。"
-                + (f"已确认：{facts}。" if facts else "")
-                + "请补充缺失的关键参数（如目标接口、密钥）后我直接提案。",
-                True)
+    return done(structured_close(
+        "本任务探索已达上限仍未生成提案，已停止继续探测，"
+        "平台按已确认事实收尾。"), True)

@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 rem ============================================================
-rem NetOps Lite 升级（v2.0）：先快照再更新，冒烟/自检失败自动回滚
+rem 天枢智能运维升级：先快照再更新，冒烟/自检失败自动回滚
 rem 用法：先停服务（start.bat 窗口 Ctrl+C，或 NSSM 停 NetOpsLite），
 rem       再双击本脚本。核心逻辑在 scripts\upgrade.py，可传参数：
 rem       upgrade.bat --no-pull   跳过 git pull（手工解压覆盖后用）
@@ -10,7 +10,7 @@ rem ============================================================
 setlocal
 cd /d "%~dp0.."
 echo ============================================
-echo  NetOps Lite 升级（快照 -^> 更新 -^> 冒烟/自检 -^> 失败自动回滚）
+echo  天枢智能运维升级（快照 -^> 更新 -^> 冒烟/自检 -^> 失败自动回滚）
 echo ============================================
 set "PY=.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"

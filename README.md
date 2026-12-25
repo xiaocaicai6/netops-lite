@@ -1,6 +1,8 @@
-# 单机版网络智能运维助手（NetOps Lite）
+# 天枢智能运维（Tianshu Ops）
 
-> 当前版本：**v3.0.0** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> 原 NetOps Lite，v3.0.2 起更名为天枢智能运维；仓库与本地目录名不变，一键更新不受影响。
+
+> 当前版本：**v3.0.2** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 装在自己电脑上用的网络设备运维平台：集中纳管交换机/路由器、Linux 主机与 AI 算力集群，定时巡检出报告，
 配置备份看差异、查合规、带门禁下发，LLDP 自动画拓扑，流量与光功率监控，
@@ -280,7 +282,7 @@ netops-lite/
 └── data/                # 运行时数据（自动创建，不进仓库）
 ```
 
-## 已知限制（v3.0.0）
+## 已知限制（v3.0.2）
 
 - v3.0 主机/集群功能未经真实 Spark 集群验证：画像采集、RoCE 实测、跨目标事务执行以 Mock 演示与单测验证，接真机后先只读核对画像、再小范围试变更；内置集群知识为社区实测快照（非官方 turnkey），镜像/补丁/模型版本须钉死并以本机验收为准
 

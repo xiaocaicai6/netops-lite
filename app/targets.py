@@ -132,7 +132,7 @@ def test_host(host_id, fernet_key=None, username="") -> dict:
         result = run_host_command(
             row, "hostname; uname -srm", host_password(row, fernet_key),
             timeout=20)
-        ok = result["exit_code"] in (0, None) and not result["timeout"]
+        ok = result["exit_code"] == 0 and not result["timeout"]
         output = result["output"]
     except Exception as e:  # noqa: BLE001
         ok, output = False, str(e)

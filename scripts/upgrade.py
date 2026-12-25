@@ -1,4 +1,4 @@
-"""NetOps Lite 升级脚本核心（v2.0，升级方案 5.1）：快照→更新→冒烟→失败回滚。
+"""天枢智能运维升级脚本核心（升级方案 5.1）：快照→更新→冒烟→失败回滚。
 
 由 scripts/upgrade.bat 调用，也可直接运行：
     python scripts/upgrade.py [--no-pull] [--skip-pip]
@@ -409,7 +409,7 @@ def main(argv=None, on_step=None) -> int:
                 on_step(key)
             except Exception:  # noqa: BLE001 - 进度回调失败不影响升级
                 pass
-    parser = argparse.ArgumentParser(description="NetOps Lite 升级/回滚")
+    parser = argparse.ArgumentParser(description="天枢智能运维升级/回滚")
     parser.add_argument("--no-pull", action="store_true",
                         help="跳过 git pull（手工解压覆盖后用）")
     parser.add_argument("--skip-pip", action="store_true",

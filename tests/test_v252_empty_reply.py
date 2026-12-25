@@ -72,7 +72,7 @@ class TestEmptyReplyRecovery(LlmFirstBase):
         result, calls = self.run_fake_model(responses, DOT1X_MSG)
         # 默认续跑 3 次：首次 + 3 次续跑 = 4 次调用后收口
         self.assertEqual(len(calls), 4)
-        self.assertIn("连续多次未返回内容", result["reply"])
+        self.assertIn("可执行方案", result["reply"])
         self.assertNotEqual(result["reply"].strip(), "（模型未返回内容）")
 
     def test_empty_retries_setting_zero(self):
@@ -82,7 +82,7 @@ class TestEmptyReplyRecovery(LlmFirstBase):
             responses = [dict(EMPTY) for _ in range(5)]
             result, calls = self.run_fake_model(responses, "你好")
             self.assertEqual(len(calls), 1)
-            self.assertIn("未返回内容", result["reply"])
+            self.assertIn("可执行方案", result["reply"])
         finally:
             db.set_setting("agent_empty_reply_retries", "3")
 

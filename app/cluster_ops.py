@@ -80,14 +80,47 @@ def _mikrotik_l2mtu_values(output: str, interface_names=None) -> list[int]:
 
 
 def parse_ping(output: str) -> dict:
-    m = re.search(r"(\d+) packets transmitted, (\d+) received,"
-                  r" ([\d.]+)% packet loss", output or "")
+    """解析 ping 汇总并交叉核对 sent/received/loss/duplicates。
+
+    ok 口径（保守）：sent>0、received==sent、loss==0、无 duplicates/
+    errors，且 loss 与 sent/received 推算值一致（容忍打印取整）。
+    received>sent（重复包）或 received<sent 而 loss 报 0 等自相矛盾
+    的汇总一律不 ok——不能只看 loss 一项就报全通。
+    """
+    m = re.search(r"(\d+) packets transmitted, (\d+) received"
+                  r"(?:, \+(\d+) duplicates)?"
+                  r"(?:, \+(\d+) errors)?"
+                  r", ([\d.]+)% packet loss", output or "")
     if not m:
         return {"parsed": False, "ok": False}
-    loss = float(m.group(3))
-    return {"parsed": True, "sent": int(m.group(1)),
-            "received": int(m.group(2)), "loss_percent": loss,
-            "ok": loss == 0}
+    sent, received = int(m.group(1)), int(m.group(2))
+    duplicates = int(m.group(3) or 0)
+    errors = int(m.group(4) or 0)
+    loss = float(m.group(5))
+    if sent > 0 and received <= sent:
+        expected_loss = (sent - received) / sent * 100
+        # ping 打印 loss 多为整数或一位小数，容忍取整误差
+        consistent = abs(loss - expected_loss) <= 0.6
+    else:
+        consistent = False
+    ok = (sent > 0 and received == sent and loss == 0
+          and duplicates == 0 and errors == 0 and consistent)
+    return {"parsed": True, "sent": sent, "received": received,
+            "duplicates": duplicates, "errors": errors,
+            "loss_percent": loss, "consistent": consistent, "ok": ok}
+
+
+_COLLECTION_ERROR_RE = re.compile(
+    r"(?i)(command not found|bad command name|unknown command|"
+    r"unrecognized command|syntax error|no such file or directory|"
+    r":\s*not found\b|permission denied|^\s*failure[: ])",
+    re.M)
+
+
+def _collection_error(output: str) -> str:
+    """采集输出中的命令级错误标记；命中返回标记文本，否则空串。"""
+    m = _COLLECTION_ERROR_RE.search(output or "")
+    return m.group(0).strip() if m else ""
 
 
 def fabric_checks(cluster_id, fernet_key=None, username="",
@@ -95,23 +128,40 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
     """只读 fabric 核查：交换机桥/MTU、节点接口/RDMA/GID、巨帧 ping 矩阵。
 
     全部只读命令；判定通用（换品牌交换机/换节点数成立）：链路 Up、
-    MTU≥9000、GID 索引四台一致、巨帧 ping 全通。解析不了的标未知。
+    MTU≥9000、GID 索引各台一致、巨帧 ping 全通。
+
+    证据口径（防假 ok）：无数据、采集失败（exit_code 非 0/None、
+    超时、输出含 command not found 等错误标记）、只解析到子集
+    （L2MTU 未覆盖全部 hw port、部分节点缺 MTU/GID、ping 未测满
+    期望对数）一律不得报 ok——标 unknown/warn/crit 并进 anomalies。
+    顶层 ok 仅当每一项 check 均为 ok（证据齐全）时才为 True；
+    warn/unknown/crit 任一出现即 False。
+
+    anomalies 的 level 只用 warn/crit：alerts.raise_alert 只支持
+    info/warn/crit（unknown 会被强制降为 warn），故 unknown 的
+    check 在 anomaly 里 level=warn、另带 status="unknown" 保留原判。
     """
     cluster = targets.get_cluster(cluster_id)
+    members = cluster.get("members") or []
     checks: list[dict] = []
     anomalies: list[dict] = []
 
     def add(name, status, detail):
         checks.append({"name": name, "status": status, "detail": detail})
-        if status in ("warn", "crit"):
-            anomalies.append({"level": status, "category": "fabric",
-                              "message": f"{name}：{detail}"})
+        if status in ("warn", "crit", "unknown"):
+            anomalies.append({
+                "level": "warn" if status == "unknown" else status,
+                "status": status, "category": "fabric",
+                "message": f"{name}：{detail}"})
 
     # 交换机侧（只读）
     switch_id = cluster.get("switch_device_id")
     if switch_id:
         dev = db.query_one("SELECT * FROM devices WHERE id=?", (switch_id,))
-        if dev:
+        if not dev:
+            add("交换机核查", "unknown",
+                f"绑定的交换机设备 id={switch_id} 不存在，无采集证据")
+        else:
             from .crypto import decrypt_text
             password = ""
             if dev.get("password_enc") and fernet_key:
@@ -128,23 +178,50 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
             try:
                 with make_transport(dev, password) as transport:
                     outputs = {c: transport.run_command(c) for c in cmds}
-                bridge_out = outputs.get(cmds[0], "")
+                bridge_out = outputs.get(cmds[0], "") or ""
                 if vendor == "mikrotik":
-                    hw_ports = _mikrotik_bridge_hw_ports(bridge_out)
-                    hw = len(hw_ports)
-                    add("交换机桥硬件卸载",
-                        "ok" if hw >= max(1, len(cluster["members"])) else "warn",
-                        f"bridge port 带 H 标志 {hw} 个"
-                        f"（期望 ≥{len(cluster['members'])}）")
-                    mtu_values = _mikrotik_l2mtu_values(
-                        outputs.get(cmds[1], ""), hw_ports)
-                    if mtu_values:
-                        add("交换机 L2MTU",
-                            "ok" if min(mtu_values) >= 9216 else "warn",
-                            f"最小 L2MTU {min(mtu_values)}（期望 ≥9216）")
+                    bridge_err = _collection_error(bridge_out)
+                    if not bridge_out.strip() or bridge_err:
+                        hw_ports = []
+                        add("交换机桥硬件卸载", "unknown",
+                            "bridge port 采集输出为空" if not bridge_out.strip()
+                            else f"bridge port 采集报错（{bridge_err}），"
+                                 "无硬件卸载证据")
                     else:
+                        hw_ports = _mikrotik_bridge_hw_ports(bridge_out)
+                        hw = len(hw_ports)
+                        add("交换机桥硬件卸载",
+                            "ok" if hw >= max(1, len(members)) else "warn",
+                            f"bridge port 带 H 标志 {hw} 个"
+                            f"（期望 ≥{len(members)}）")
+                    iface_out = outputs.get(cmds[1], "") or ""
+                    iface_err = _collection_error(iface_out)
+                    mtu_values = _mikrotik_l2mtu_values(iface_out, hw_ports)
+                    if not iface_out.strip() or iface_err:
+                        add("交换机 L2MTU", "unknown",
+                            "接口采集输出为空" if not iface_out.strip()
+                            else f"接口采集报错（{iface_err}），"
+                                 "无 L2MTU 证据")
+                    elif not mtu_values:
                         add("交换机 L2MTU", "unknown",
                             "回显未解析到 l2mtu，需人工核对")
+                    elif len(mtu_values) < len(hw_ports):
+                        # 只覆盖部分 hw port：已解析的再大也不能报 ok，
+                        # 未覆盖的端口 L2MTU 未知。
+                        add("交换机 L2MTU", "unknown",
+                            f"L2MTU 只解析到 {len(mtu_values)}/"
+                            f"{len(hw_ports)} 个 hw port"
+                            f"（已解析最小 {min(mtu_values)}），"
+                            "其余端口未覆盖，需人工核对")
+                    else:
+                        add("交换机 L2MTU",
+                            "ok" if min(mtu_values) >= 9216 else "warn",
+                            f"最小 L2MTU {min(mtu_values)}（期望 ≥9216，"
+                            f"覆盖 {len(mtu_values)}/{len(hw_ports)} 个"
+                            " hw port）")
+                elif not bridge_out.strip() or _collection_error(bridge_out):
+                    add("交换机接口状态", "unknown",
+                        "交换机采集输出为空或报错，无接口状态证据")
                 else:
                     add("交换机接口状态", "unknown",
                         "非 MikroTik 交换机，接口回显已采集，"
@@ -155,9 +232,9 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
         add("高速交换机", "warn", "集群未绑定高速交换机设备")
 
     # 节点侧（只读）
-    gid_indexes = set()
+    gid_by_member: dict = {m["id"]: set() for m in members}
     fabric_ip_by_host: dict[int, list[str]] = {}
-    for member in cluster["members"]:
+    for member in members:
         row = targets.get_host_row(member["id"])
         password = targets.host_password(row, fernet_key)
         fabric_ip_by_host[member["id"]] = member.get("fabric_ips") or []
@@ -165,9 +242,23 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
             result = run_host_command(
                 row, "ip link show; ibdev2netdev; show_gids",
                 password, timeout=30)
-            out = result["output"]
         except Exception as e:  # noqa: BLE001
             add(f"节点 {member['name']}", "crit", f"采集失败：{e}")
+            continue
+        out = result.get("output") or ""
+        exit_code = result.get("exit_code")
+        err_marker = _collection_error(out)
+        if err_marker or exit_code not in (0, None):
+            # 命令级失败（如 show_gids 未安装）：整节点证据不可信，
+            # 不再基于残缺输出报 MTU/RDMA ok。
+            reason = (f"输出含错误标记「{err_marker}」" if err_marker
+                      else f"exit_code={exit_code}")
+            add(f"节点 {member['name']}", "crit",
+                f"采集命令失败（{reason}），节点 fabric 状态未知")
+            continue
+        if result.get("timeout") or exit_code is None:
+            add(f"节点 {member['name']}", "warn",
+                "采集超时或未取得 exit_code，节点 fabric 证据不完整")
             continue
         mtus = [int(x) for x in re.findall(
             r"en[Pp]\S+:\s*<[^>]*>\s*mtu\s+(\d+)", out)]
@@ -175,55 +266,96 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
             add(f"节点 {member['name']} 高速接口 MTU",
                 "ok" if min(mtus) >= 9000 else "warn",
                 f"MTU {mtus}（期望 9000）")
-        down = re.findall(r"(\S+)\s+port\s+\d+\s+==>\s+(\S+)\s+\(Down\)", out)
-        add(f"节点 {member['name']} RDMA 链路",
-            "crit" if down else "ok",
-            f"Down 的 RDMA 设备：{down}" if down else "RDMA 设备均 Up")
+        else:
+            add(f"节点 {member['name']} 高速接口 MTU", "unknown",
+                "回显未解析到高速接口（enp*/enP*）MTU，需人工核对")
+        rdma = re.findall(r"(\S+)\s+port\s+\d+\s+==>\s+(\S+)\s+"
+                          r"\((Up|Down)\)", out)
+        down = [dev_name for dev_name, _iface, state in rdma
+                if state == "Down"]
+        if down:
+            add(f"节点 {member['name']} RDMA 链路", "crit",
+                f"Down 的 RDMA 设备：{down}")
+        elif rdma:
+            add(f"节点 {member['name']} RDMA 链路", "ok",
+                f"RDMA 设备均 Up（{len(rdma)} 条）")
+        else:
+            add(f"节点 {member['name']} RDMA 链路", "unknown",
+                "ibdev2netdev 无 Up/Down 证据，RDMA 链路状态未知")
         for m in re.finditer(r"^\S+\s+\d+\s+(\d+)\s+\S+\s+"
                              r"\d+\.\d+\.\d+\.\d+\s+v2", out, re.M):
-            gid_indexes.add(int(m.group(1)))
-    if gid_indexes:
-        add("RoCE GID 索引一致性",
-            "ok" if len(gid_indexes) == 1 else "crit",
+            gid_by_member[member["id"]].add(int(m.group(1)))
+    gid_indexes = set().union(*gid_by_member.values()) \
+        if gid_by_member else set()
+    gid_missing = [m["name"] for m in members
+                   if not gid_by_member.get(m["id"])]
+    if members and not gid_missing and len(gid_indexes) == 1:
+        add("RoCE GID 索引一致性", "ok",
+            f"各节点 GID 索引集合 {sorted(gid_indexes)}（一致，"
+            f"{len(members)}/{len(members)} 台有 v2 GID 证据）")
+    elif len(gid_indexes) > 1:
+        add("RoCE GID 索引一致性", "crit",
             f"各节点 GID 索引集合 {sorted(gid_indexes)}"
-            + ("（一致）" if len(gid_indexes) == 1
-               else "（不一致，集合通信会挂起）"))
+            "（不一致，集合通信会挂起）"
+            + (f"；且 {'、'.join(gid_missing)} 无 v2 GID 证据"
+               if gid_missing else ""))
+    elif gid_missing and len(gid_missing) < len(members):
+        add("RoCE GID 索引一致性", "unknown",
+            f"只有 {len(members) - len(gid_missing)}/{len(members)} 台"
+            f"有 v2 GID 证据（索引 {sorted(gid_indexes)}），"
+            f"{'、'.join(gid_missing)} 缺失，一致性无法确认")
+    else:
+        add("RoCE GID 索引一致性", "unknown",
+            "所有节点均无 v2 GID 证据（show_gids 无输出或未采集到），"
+            "一致性无法确认")
 
     # 巨帧 ping 矩阵（只读；每对节点测第一条 fabric 路径）
-    if include_ping and len(cluster["members"]) >= 2:
+    if include_ping and len(members) >= 2:
         failures = []
+        untested = []
         tested = 0
-        for src in cluster["members"]:
+        expected_pairs = len(members) * (len(members) - 1)
+        for src in members:
             row = targets.get_host_row(src["id"])
             password = targets.host_password(row, fernet_key)
-            for dst in cluster["members"]:
+            for dst in members:
                 if dst["id"] == src["id"]:
                     continue
                 dst_ips = fabric_ip_by_host.get(dst["id"]) or []
                 if not dst_ips:
+                    untested.append(f"{src['name']}→{dst['name']}"
+                                    "（目标未填 fabric IP）")
                     continue
                 tested += 1
                 try:
                     result = run_host_command(
                         row, f"ping -c 3 -M do -s 8972 {dst_ips[0]}",
                         password, timeout=20)
-                    parsed = parse_ping(result["output"])
-                    if not parsed["ok"]:
+                    parsed = parse_ping(result.get("output") or "")
+                    if (not parsed["ok"]
+                            or result.get("exit_code") != 0
+                            or result.get("timeout")
+                            or _collection_error(result.get("output") or "")):
                         failures.append(
                             f"{src['name']}→{dst['name']}({dst_ips[0]})")
                 except Exception:  # noqa: BLE001
                     failures.append(f"{src['name']}→{dst['name']}(异常)")
-        if tested:
-            add("巨帧 ping 矩阵",
-                "ok" if not failures else "crit",
-                f"共测 {tested} 对" + ("，全通" if not failures
-                                       else f"，失败：{'、'.join(failures)}"))
-        else:
+        if failures:
+            add("巨帧 ping 矩阵", "crit",
+                f"共测 {tested}/{expected_pairs} 对，"
+                f"失败：{'、'.join(failures)}"
+                + (f"；未测：{'、'.join(untested)}" if untested else ""))
+        elif tested < expected_pairs:
             add("巨帧 ping 矩阵", "unknown",
-                "成员未填 fabric IP，无法做巨帧矩阵测试")
+                f"只测了 {tested}/{expected_pairs} 对且已测全通，"
+                f"未测：{'、'.join(untested)}，不能报全通")
+        else:
+            add("巨帧 ping 矩阵", "ok",
+                f"共测 {tested}/{expected_pairs} 对，全通")
     return {"cluster_id": cluster_id, "checks": checks,
             "anomalies": anomalies,
-            "ok": not any(c["status"] == "crit" for c in checks)}
+            "ok": bool(checks)
+            and all(c["status"] == "ok" for c in checks)}
 
 
 def nccl_env_check(cluster_id, fernet_key=None) -> dict:
@@ -343,8 +475,16 @@ def service_health(cluster_id, fernet_key=None,
     base = _service_base_url(cluster)
     try:
         models_resp = _http_json(f"{base}/v1/models", timeout=15)
-        models = [d.get("id") for d in
-                  json.loads(models_resp["body"]).get("data", [])]
+        models_data = json.loads(models_resp["body"])
+        entries = models_data.get("data") \
+            if isinstance(models_data, dict) else None
+        models = [d.get("id") for d in entries
+                  if isinstance(d, dict) and d.get("id")] \
+            if isinstance(entries, list) else []
+    except json.JSONDecodeError as e:
+        return {"cluster_id": cluster_id, "ok": False,
+                "detail": f"/v1/models 响应非 JSON：{e}", "models": [],
+                "smoke": None}
     except Exception as e:  # noqa: BLE001
         return {"cluster_id": cluster_id, "ok": False,
                 "detail": f"/v1/models 不可达：{e}", "models": [],
@@ -359,12 +499,21 @@ def service_health(cluster_id, fernet_key=None,
                               "content": "用一句话介绍你自己。"}],
                 "max_tokens": 64}, timeout=120)
             data = json.loads(resp["body"])
-            reply = (data.get("choices") or [{}])[0].get(
-                "message", {}).get("content", "")
-            sanity = check_output_sanity(reply)
-            smoke_result = {"ok": sanity["ok"], "reply": reply[:500],
-                            "sanity": sanity,
-                            "elapsed_ms": resp["elapsed_ms"]}
+            # 冒烟口径：choices 存在、usage.completion_tokens>0、
+            # finish_reason=stop（length 截断判不 ok，见
+            # _validate_chat_response）、内容 sanity 通过。
+            validated = _validate_chat_response(data, allow_length=False)
+            smoke_result = {
+                "ok": validated["ok"],
+                "reply": validated["reply"][:500],
+                "sanity": validated["sanity"],
+                "finish_reason": validated["finish_reason"],
+                "completion_tokens": validated["completion_tokens"],
+                "detail": "；".join(validated["problems"]),
+                "elapsed_ms": resp["elapsed_ms"]}
+        except json.JSONDecodeError as e:
+            smoke_result = {"ok": False, "reply": "",
+                            "detail": f"冒烟响应非 JSON：{e}"}
         except Exception as e:  # noqa: BLE001
             smoke_result = {"ok": False, "reply": "", "detail": str(e)}
     ok = bool(models) and (smoke_result is None or smoke_result["ok"])
@@ -374,25 +523,142 @@ def service_health(cluster_id, fernet_key=None,
 
 
 def check_output_sanity(text: str) -> dict:
-    """输出塌缩检测：单 token 重复/整段同一字符/空输出判失败。"""
+    """输出塌缩检测：防 eager 单 token 塌缩与重复生成冒充高吞吐。
+
+    判失败：空输出、纯符号、单字符、同一 token 重复 ≥3 次
+    （a a a / ok ok ok）、短周期（1–4 字）整段重复 ≥3 遍
+    （!!!! / ababab / 你好你好你好）、长周期（5–64 字）子串重复
+    ≥3 遍且覆盖全文 ≥50%（如 20 字句重复 5 遍）。
+    不误杀：健康冒烟的短回复（「你好。」「hello」单个有意义词）
+    与正常长文（重复片段覆盖率低、非严格周期）均判正常。
+    """
     cleaned = (text or "").strip()
     if not cleaned:
         return {"ok": False, "reason": "输出为空"}
-    if len(cleaned) >= 8 and len(set(cleaned)) <= 2:
+    if not re.search(r"[0-9A-Za-z\u3400-\u9fff]", cleaned):
         return {"ok": False,
-                "reason": f"输出塌缩为重复字符「{cleaned[:20]}…」"}
-    tokens = cleaned.split()
+                "reason": f"输出为纯符号「{cleaned[:20]}」（单 token 塌缩）"}
+    if len(cleaned) == 1:
+        return {"ok": False,
+                "reason": f"输出塌缩为单字符「{cleaned}」"}
+    tokens = [t.strip(".,!?;:，。！？；：、\"'()[]{}<>《》")
+              for t in cleaned.split()]
+    tokens = [t for t in tokens if t]
+    if len(tokens) >= 3 and len(set(tokens)) == 1:
+        return {"ok": False,
+                "reason": f"输出塌缩为 token「{tokens[0]}」重复 "
+                          f"{len(tokens)} 次"}
     if len(tokens) >= 8 and len(set(tokens)) <= 2:
         return {"ok": False, "reason": "输出塌缩为重复 token"}
-    # 无空格长串重复同一子串（如 !!!!!! 或 abcabcabc）
-    if len(cleaned) >= 24:
-        for unit_len in (1, 2, 3, 4):
-            unit = cleaned[:unit_len]
-            if unit * (len(cleaned) // unit_len) == \
-                    cleaned[:unit_len * (len(cleaned) // unit_len)]:
+    # 短周期整段重复（无空格形态）：1–4 字单元重复 ≥3 遍
+    for unit_len in (1, 2, 3, 4):
+        if len(cleaned) < unit_len * 3:
+            break
+        unit = cleaned[:unit_len]
+        repeats, remainder = divmod(len(cleaned), unit_len)
+        if remainder == 0 and unit * repeats == cleaned:
+            return {"ok": False,
+                    "reason": f"输出为子串「{unit}」重复 {repeats} 遍"
+                              "（短塌缩）"}
+    # 长周期重复：周期 p 的严格周期片段（s[i]==s[i-p] 连续成立）
+    # 至少 3 个周期且覆盖全文一半以上。正常长文在任意移位下的
+    # 逐字相等只是零星命中，连续段远达不到 3 个周期，不误杀。
+    scan = cleaned[:20000]
+    n = len(scan)
+    if n >= 15:
+        for period in range(1, 65):
+            if 3 * period > n:
+                break
+            run = longest = 0
+            for i in range(period, n):
+                if scan[i] == scan[i - period]:
+                    run += 1
+                    longest = max(longest, run)
+                else:
+                    run = 0
+            segment = longest + period if longest else 0
+            if segment >= 3 * period and segment * 2 >= n:
                 return {"ok": False,
-                        "reason": f"输出为子串「{unit}」无限重复（塌缩）"}
+                        "reason": f"输出为周期 {period} 字的子串重复"
+                                  f"（覆盖全文 {segment * 100 // n}%），"
+                                  "疑似重复生成塌缩"}
     return {"ok": True, "reason": "输出内容正常"}
+
+
+def _completion_tokens(data: dict):
+    """取 usage.completion_tokens；缺失/非数字返回 None。"""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("completion_tokens")
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_chat_response(data, *, allow_length: bool) -> dict:
+    """校验一条 chat/completions 响应：choices/usage/finish_reason/sanity。
+
+    口径：choices 必须存在且有文本 content；usage.completion_tokens
+    必须 >0（缺失/0 说明计数证据缺失，不报 ok）；finish_reason
+    必须为 stop（测速 allow_length=True 时 length 是 max_tokens
+    的预期结束，也算正常）；缺失/None/error/content_filter 等
+    一律不 ok。健康冒烟 allow_length=False：冒烟只要求一句话，
+    64 token 内未自然结束（length 截断）说明输出异常或疑似重复
+    生成，判不 ok 并在 problems 里说明。
+    """
+    problems: list[str] = []
+    reply = ""
+    finish_reason = None
+    if not isinstance(data, dict):
+        return {"ok": False, "reply": "", "finish_reason": None,
+                "completion_tokens": None,
+                "sanity": {"ok": False, "reason": "响应不是 JSON 对象"},
+                "problems": ["响应 JSON 不是对象"]}
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices \
+            or not isinstance(choices[0], dict):
+        problems.append("choices 缺失或为空")
+    else:
+        choice = choices[0]
+        finish_reason = choice.get("finish_reason")
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) \
+            else None
+        if isinstance(content, str):
+            reply = content
+        elif isinstance(content, list):
+            reply = "".join(part.get("text", "") for part in content
+                            if isinstance(part, dict)
+                            and part.get("type") == "text")
+            if not reply:
+                problems.append("choices[0].message.content 无文本内容")
+        else:
+            problems.append("choices[0].message.content 缺失或非文本")
+    completion_tokens = _completion_tokens(data)
+    if completion_tokens is None:
+        problems.append("usage.completion_tokens 缺失或非数字")
+    elif completion_tokens <= 0:
+        problems.append(f"usage.completion_tokens={completion_tokens}"
+                        "（应 >0）")
+    allowed = ("stop", "length") if allow_length else ("stop",)
+    if finish_reason not in allowed:
+        if finish_reason == "length":
+            problems.append("finish_reason=length（冒烟回复被截断，"
+                            "未在 max_tokens 内自然结束）")
+        else:
+            problems.append(f"finish_reason={finish_reason!r} 异常"
+                            f"（期望 {'/'.join(allowed)}）")
+    sanity = check_output_sanity(reply)
+    if not sanity["ok"]:
+        problems.append(sanity["reason"])
+    return {"ok": not problems, "reply": reply,
+            "finish_reason": finish_reason,
+            "completion_tokens": completion_tokens,
+            "sanity": sanity, "problems": problems}
 
 
 def service_benchmark(cluster_id, fernet_key=None, concurrency: int = 1,
@@ -436,9 +702,16 @@ def service_benchmark(cluster_id, fernet_key=None, concurrency: int = 1,
                "messages": [{"role": "user", "content": prompt}],
                "max_tokens": max_tokens}
     try:
-        # 预热（冷启动惩罚不计入）
-        _http_json(f"{base}/v1/chat/completions",
-                   {**payload, "max_tokens": 16}, timeout=180)
+        # 预热（冷启动惩罚不计入）；预热响应也须是 JSON，
+        # 否则端点形态不对，测速数字无意义。
+        warmup = _http_json(f"{base}/v1/chat/completions",
+                            {**payload, "max_tokens": 16}, timeout=180)
+        try:
+            json.loads(warmup["body"])
+        except json.JSONDecodeError as e:
+            return {"cluster_id": cluster_id, "ok": False,
+                    "detail": f"预热响应非 JSON：{e}",
+                    "concurrency": concurrency}
         from concurrent.futures import ThreadPoolExecutor
         started = time.monotonic()
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -450,24 +723,54 @@ def service_benchmark(cluster_id, fernet_key=None, concurrency: int = 1,
     except Exception as e:  # noqa: BLE001
         return {"cluster_id": cluster_id, "ok": False,
                 "detail": f"测速请求失败：{e}", "concurrency": concurrency}
-    total_tokens, replies = 0, []
-    for resp in results:
-        data = json.loads(resp["body"])
-        usage = data.get("usage") or {}
-        total_tokens += int(usage.get("completion_tokens") or 0)
-        replies.append((data.get("choices") or [{}])[0].get(
-            "message", {}).get("content", ""))
-    sanity = check_output_sanity(replies[0] if replies else "")
+    # 逐条校验（不只第一条）：每条都要 choices 存在、
+    # usage.completion_tokens>0、finish_reason 为 stop/length
+    # （测速带 max_tokens，length 是预期结束；error/缺失不 ok）、
+    # 内容 sanity 通过。任一条不过，整体不 ok、吞吐数字无效。
+    total_tokens, replies, reply_checks = 0, [], []
+    for index, resp in enumerate(results, start=1):
+        try:
+            data = json.loads(resp["body"])
+        except json.JSONDecodeError as e:
+            validated = {"ok": False, "reply": "", "finish_reason": None,
+                         "completion_tokens": None,
+                         "sanity": {"ok": False,
+                                    "reason": "响应非 JSON"},
+                         "problems": [f"响应非 JSON：{e}"]}
+        else:
+            validated = _validate_chat_response(data, allow_length=True)
+        if validated["completion_tokens"]:
+            total_tokens += validated["completion_tokens"]
+        replies.append(validated["reply"])
+        reply_checks.append({
+            "index": index, "ok": validated["ok"],
+            "finish_reason": validated["finish_reason"],
+            "completion_tokens": validated["completion_tokens"],
+            "sanity": validated["sanity"],
+            "problems": validated["problems"]})
+    failed = [c for c in reply_checks if not c["ok"]]
+    ok = bool(reply_checks) and not failed
+    sanity = (failed[0]["sanity"] if failed
+              else reply_checks[0]["sanity"] if reply_checks
+              else check_output_sanity(""))
     aggregate = round(total_tokens / elapsed, 1) if elapsed else 0
-    return {"cluster_id": cluster_id, "ok": sanity["ok"],
+    if ok:
+        detail = "实测（预热后，usage token 计数，逐条 sanity 通过）"
+    elif failed:
+        detail = (f"第 {failed[0]['index']} 条回复未通过校验："
+                  + "；".join(failed[0]["problems"])
+                  + "，吞吐数字无效（防假吞吐判定）")
+    else:
+        detail = "无测速回复，吞吐数字无效"
+    return {"cluster_id": cluster_id, "ok": ok,
             "concurrency": concurrency, "max_tokens": max_tokens,
             "total_completion_tokens": total_tokens,
             "elapsed_sec": round(elapsed, 2),
             "single_stream_tok_s": aggregate if concurrency == 1 else None,
             "aggregate_tok_s": aggregate, "sanity": sanity,
+            "reply_checks": reply_checks,
             "sample_reply": (replies[0] if replies else "")[:200],
-            "detail": ("实测（预热后，usage token 计数）" if sanity["ok"]
-                       else "输出塌缩，吞吐数字无效（防假吞吐判定）")}
+            "detail": detail}
 
 
 def service_logs(cluster_id, fernet_key=None, lines: int = 100) -> dict:
@@ -484,7 +787,8 @@ def service_logs(cluster_id, fernet_key=None, lines: int = 100) -> dict:
             row, f"docker logs --tail {int(lines)} {container}",
             targets.host_password(row, fernet_key), timeout=30)
         return {"cluster_id": cluster_id,
-                "ok": result["exit_code"] in (0, None),
+                "ok": result["exit_code"] == 0
+                and not result.get("timeout"),
                 "logs": result["output"][-8000:]}
     except Exception as e:  # noqa: BLE001
         return {"cluster_id": cluster_id, "ok": False, "detail": str(e),

@@ -90,7 +90,7 @@ def in_silence(now=None) -> bool:
 def _alert_text(level: str, category: str, title: str, detail: str,
                 device_name: str, source: str) -> str:
     lines = [
-        f"【NetOps 告警 · {LEVEL_LABELS.get(level, level)}】{title}",
+        f"【天枢告警 · {LEVEL_LABELS.get(level, level)}】{title}",
         f"时间：{db.now_iso()}",
         f"级别：{LEVEL_LABELS.get(level, level)}（{level}）",
     ]
@@ -114,7 +114,7 @@ def build_webhook_payload(webhook_type: str, title: str, text: str,
     if wtype == "wecom":
         # 企业微信机器人 markdown 格式：标题 + 引用块正文
         body_lines = text.splitlines()[1:] if "\n" in text else []
-        content = f"### 【NetOps告警·{LEVEL_LABELS.get(level, level)}】{title}"
+        content = f"### 【天枢告警·{LEVEL_LABELS.get(level, level)}】{title}"
         if body_lines:
             content += "\n" + "\n".join(f"> {ln}" for ln in body_lines)
         return {"msgtype": "markdown", "markdown": {"content": content}}
@@ -239,7 +239,7 @@ def _notify(level: str, category: str, title: str, detail: str,
     if not text:
         text = _alert_text(level, category, title, detail, device_name, source)
     if not subject:
-        subject = f"【NetOps告警·{LEVEL_LABELS.get(level, level)}】{title}"
+        subject = f"【天枢告警·{LEVEL_LABELS.get(level, level)}】{title}"
     results = []
 
     if (settings.get("alert_smtp_host") or "").strip() and \
@@ -495,14 +495,14 @@ def _send_recovery_notifications(rows, recovered_at: str, fernet_key) -> None:
                         key=lambda r: LEVELS.get(r["level"], 1))["level"]
             source = "system"
         text = "\n".join([
-            f"【NetOps 告警 · 已恢复】{title}",
+            f"【天枢告警 · 已恢复】{title}",
             f"时间：{recovered_at}",
             f"设备：{device_name}" if device_name else "",
             detail,
         ]).strip()
         _notify(level, category, title, detail, device_name, source,
                 fernet_key=fernet_key,
-                subject=f"【NetOps告警·已恢复】{title}", text=text)
+                subject=f"【天枢告警·已恢复】{title}", text=text)
 
 
 def recover_alerts(device_id, category=None, fernet_key=None, source=None,
@@ -748,7 +748,7 @@ def send_test_notification(fernet_key=None) -> dict:
     if not has_email and not has_webhook:
         return {"ok": False,
                 "message": "尚未配置任何通知渠道：请先填写 SMTP 邮件或 Webhook 地址再测试"}
-    results = _notify("warn", "测试", "NetOps 通知渠道测试",
+    results = _notify("warn", "测试", "天枢通知渠道测试",
                       "这是一条测试消息，收到说明该渠道配置可用。",
                       "", "system", fernet_key=fernet_key)
     ok = bool(results) and all(r["ok"] for r in results)

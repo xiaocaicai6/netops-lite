@@ -1073,7 +1073,7 @@ def analyze_capture(capture_id, fernet_key, username: str) -> dict:
                 config, [{"role": "user", "content": prompt}], tools=None)
             llm_analysis = (message.get("content") or "").strip() or None
             if not llm_analysis:
-                llm_note = "大模型未返回内容，已降级为规则版分析"
+                llm_note = "模型本轮无可用输出，已用规则版分析给出结论"
     except Exception as e:  # noqa: BLE001
         llm_analysis = None
         llm_note = f"大模型分析失败（{e}），已降级为规则版分析"

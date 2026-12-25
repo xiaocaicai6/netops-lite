@@ -40,6 +40,10 @@ ROS_CHANGE_VERBS = {"set", "add", "remove", "enable", "disable", "move",
                     "uninstall", "save", "load", "fetch", "wol", "make",
                     "format-drive", "quit"}
 ROS_VERBS = ROS_READONLY_VERBS | ROS_CHANGE_VERBS
+# [...] 子表达式只读白名单：where/目标选择器里只有 find/get/print
+# 这类已知只读子查询可随只读命令直达；脚本冒号命令、嵌套括号、
+# 未知/动作动词（flush/send/sign/undo/info/ssh 等）一律走审批。
+ROS_SUBQUERY_READONLY_VERBS = {"find", "get", "print"}
 
 # ------------------------------------------------------------------ 风险分级
 # 分级表（与 docs/ARCHITECTURE.md 同步）：
@@ -355,6 +359,149 @@ def _ros_embedded_verbs(command: str) -> list[str]:
         if parsed and parsed["verb"]:
             verbs.append(parsed["verb"])
     return verbs
+
+
+def _ros_mask_quoted(command: str) -> tuple[str, bool]:
+    """等长掩码双引号内文本（感知 \\" 转义），返回 (掩码文本, 引号未闭合)。
+
+    引号内的 [:execute]、[find]、file= 只是参数值/匹配文本，
+    不能触发子表达式判定；掩码保留长度与引号本身，位置不漂移。
+    """
+    chars = list(str(command or ""))
+    in_quote = False
+    i = 0
+    while i < len(chars):
+        ch = chars[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < len(chars):
+                chars[i] = chars[i + 1] = " "
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            else:
+                chars[i] = " "
+        elif ch == '"':
+            in_quote = True
+        i += 1
+    return "".join(chars), in_quote
+
+
+def _ros_file_write(masked: str) -> bool:
+    """file 参数写文件判定：file=x / file = x / file= "x" 等空格形态通用。
+
+    只认参数位 file（行首或空白/[/{/;/（ 之后），profile=、
+    file-name=、name=file=x 等值内文本不触发；引号内已掩码。
+    """
+    return bool(re.search(r"(?i)(?:^|[\s\[\{\(;])file\s*=", masked))
+
+
+def _ros_bracket_spans(masked: str) -> tuple[list[tuple[int, int, int]], bool]:
+    """引号感知地解析 [...] 区间，返回 ([(起, 止, 深度)], 是否不配平)。"""
+    spans: list[tuple[int, int, int]] = []
+    stack: list[int] = []
+    unbalanced = False
+    for idx, ch in enumerate(masked):
+        if ch == "[":
+            stack.append(idx)
+        elif ch == "]":
+            if stack:
+                spans.append((stack.pop(), idx, len(stack) + 1))
+            else:
+                unbalanced = True
+    if stack:
+        unbalanced = True
+    spans.sort()
+    return spans, unbalanced
+
+
+def _ros_subexpression_issue(command: str) -> tuple[str, str] | None:
+    """RouterOS 子表达式风险：返回最重一项 (level, 说明)，无问题返回 None。
+
+    通用规则（不逐字符串枚举）：解析引号外的 [...] 子表达式
+    （引号感知、嵌套深度），只允许 find/get/print 只读子查询；
+    脚本冒号命令（:execute/:set/:put/:global 等任意 :词）与脚本块
+    { ... } 为 high，[...] 内变更/未知/动作动词为 high，其余
+    只读动词作子查询、嵌套括号、括号/引号不配平、空/非动词子
+    表达式与 file = 写文件参数至少 medium。调用方只传管道前段，
+    管道过滤 pattern 是匹配文本不算子表达式。
+    """
+    masked, unterminated = _ros_mask_quoted(command)
+    issues: list[tuple[str, str]] = []
+    # 脚本冒号命令：冒号须在命令位（行首/空白/[/{/（/;/运算符后），
+    # IPv6（2001:db8::1）、MAC、时间里的冒号前是字母数字，不触发。
+    script = re.search(r"(?:^|[\s\[\{\(\;=&!<>,\|/\"']):([a-z][a-z0-9-]*)",
+                       masked, re.I)
+    if script:
+        issues.append(("high", f"含 RouterOS 脚本命令 :{script.group(1).lower()}，"
+                               "脚本可批量改配置，不按只读直达，将走审批。"))
+    if "{" in masked or "}" in masked:
+        issues.append(("high", "含 RouterOS 脚本块 { ... }，脚本可批量改配置，"
+                               "不按只读直达，将走审批。"))
+    spans, unbalanced = _ros_bracket_spans(masked)
+    if unbalanced:
+        issues.append(("medium", "[...] 子表达式括号不配平，无法确认只读，"
+                                 "不按只读直达，将走审批。"))
+    if any(depth > 1 for _start, _end, depth in spans):
+        issues.append(("medium", "[...] 子表达式含嵌套括号，无法确认只读，"
+                                 "不按只读直达，将走审批。"))
+    for start, end, _depth in spans:
+        # 直接内容：把嵌套子区间挖空，逐层各判各的动词
+        direct = list(masked[start + 1:end])
+        has_child = False
+        for child_start, child_end, _child_depth in spans:
+            if start < child_start and child_end < end:
+                has_child = True
+                for pos in range(child_start - start - 1,
+                                 child_end - start):
+                    direct[pos] = " "
+        content = "".join(direct).strip()
+        if not content:
+            if not has_child:
+                issues.append(("medium", "[] 子表达式为空，无法确认只读，"
+                                         "不按只读直达，将走审批。"))
+            continue
+        if content[0] in ":{":  # 脚本类已在上面按 high 记录
+            continue
+        parsed = parse_ros_command(content, "mikrotik")
+        verb = parsed["verb"] if parsed else ""
+        if verb in ROS_SUBQUERY_READONLY_VERBS:
+            continue
+        if verb in ROS_CHANGE_VERBS or verb == "script":
+            issues.append(("high", f"命令的 [...] 子命令含变更动词 {verb}，"
+                                   "不按只读直达，将走审批。"))
+        elif verb in ROS_READONLY_VERBS:
+            issues.append(("medium",
+                           f"[...] 子查询动词 {verb} 不在只读子查询白名单"
+                           "（find/get/print）内，无法确认只读，"
+                           "不按只读直达，将走审批。"))
+        else:
+            # 无已知动词：路径末段或首词即动作/未知动词
+            # （flush/send/sign/undo/info/ssh/frobnicate 等）
+            if parsed and parsed["path"]:
+                word = parsed["path"][-1]
+            else:
+                word = content.split()[0].strip("/").split("/")[-1]
+            if re.fullmatch(r"[a-z][a-z0-9-]*", word.lower()):
+                issues.append(("high",
+                               f"[...] 子命令动词 {word.lower()} 未知或为"
+                               "变更/动作动词（只允许 find/get/print "
+                               "只读子查询），不按只读直达，将走审批。"))
+            else:
+                issues.append(("medium",
+                               "[...] 子表达式无法确认是只读子查询"
+                               "（只允许 find/get/print），"
+                               "不按只读直达，将走审批。"))
+    if _ros_file_write(masked):
+        issues.append(("medium", "带 file = 参数会把输出写入设备文件"
+                                 "（空格/引号形态同样），不按只读直达，"
+                                 "将走审批。"))
+    if unterminated:
+        issues.append(("medium", "引号未闭合，无法确认命令边界，"
+                                 "不按只读直达，将走审批。"))
+    if not issues:
+        return None
+    return max(issues, key=lambda item: _RISK_ORDER[item[0]])
 
 
 def _ros_catastrophic_label(command: str, vendor: str | None = None) -> str | None:
@@ -849,14 +996,19 @@ def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | N
     """RouterOS 只读判定；非 RouterOS 形态返回 None 交回通用逻辑。
 
     只读 = 路径末段动词为 print/monitor/get/export/ping/traceroute
-    等且无变更动词、无 file= 写文件参数、[...] 子命令无变更动词。
-    管道过滤段沿用平台口径（include/exclude/... 本地过滤等价）。
+    等且子表达式无风险：[...] 内只允许 find/get/print 只读子查询，
+    无脚本冒号命令/脚本块/嵌套括号/未知动词，无 file = 写文件参数
+    （空格形态通用）。管道过滤段沿用平台口径（include/exclude/...
+    本地过滤等价），其 pattern 是匹配文本不算子表达式。
     """
     segments = split_pipe_segments(cmd)
     base = segments[0] if segments else cmd
     parsed = parse_ros_command(base, vendor)
     if parsed is None:
         if normalize_vendor(vendor) in MIKROTIK_VENDORS:
+            issue = _ros_subexpression_issue(base)
+            if issue and issue[0] == "high":
+                return False, issue[1]
             first = base.lower().split()[0] if base.split() else ""
             if first in ("display", "show", "system-view", "configure",
                          "undo", "no"):
@@ -866,20 +1018,18 @@ def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | N
     level, reason = symbol_risk(cmd, vendor)
     if level:
         return False, f"该命令含语法风险（{reason}）不按只读直达，将走审批。"
+    catastrophic = _ros_catastrophic_label(cmd, vendor)
+    if catastrophic:
+        return False, f"灾难级命令 {catastrophic}，硬拦截不进入审批。"
     verb = parsed["verb"]
+    issue = _ros_subexpression_issue(base)
+    if issue and (verb in ROS_READONLY_VERBS or issue[0] == "high"):
+        return False, issue[1]
     if parsed["menu_only"] or not verb:
         return False, "菜单导航行不改配置，但不是只读查询，将随变更序列走审批。"
     if verb not in ROS_READONLY_VERBS:
         return False, (f"RouterOS {verb} 是变更动词，不按只读直达，"
                        "请提交审批序列。")
-    if re.search(r"(?i)(?:^|\s)file=", _ros_strip_quoted(base)):
-        return False, ("print/export 带 file= 会把输出写入设备文件，"
-                       "不按只读直达，将走审批。")
-    embedded = [v for v in _ros_embedded_verbs(base)
-                if v in ROS_CHANGE_VERBS]
-    if embedded:
-        return False, (f"命令的 [...] 子命令含变更动词 {embedded[0]}，"
-                       "不按只读直达，将走审批。")
     for segment in segments[1:]:
         parts = segment.split(None, 1)
         action = parts[0].lower() if parts else ""
@@ -988,11 +1138,18 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
       升级、执行脚本、删文件，以及 fabric 相关变更（bridge port/
       bridge vlan、l2mtu、fec-mode、pfc/qos、hw-offload、vlan-filtering）
       ——高速交换机上这类改动可能整机转发中断或锁死管理，批准二次确认；
-    medium：常规 set/add/remove/enable/disable/move/unset；
+    medium：常规 set/add/remove/enable/disable/move/unset，以及
+      子表达式拿不准（嵌套括号、非白名单子查询、file = 写文件）；
     low：菜单导航、comment、identity 名称、时钟、计数器清零。
+    子表达式判定与只读校验共用 _ros_subexpression_issue：不只读
+    的查看类命令至少 medium，脚本/未知/变更子动词 high，不出现
+    「校验不放行但风险 low/none」的不一致。
     """
-    parsed = parse_ros_command(split_pipe_segments(cmd)[0], vendor)
+    base = split_pipe_segments(cmd)[0]
+    parsed = parse_ros_command(base, vendor)
     if parsed is None:
+        if normalize_vendor(vendor) in MIKROTIK_VENDORS:
+            return _ros_subexpression_issue(base)
         return None
     label = _ros_catastrophic_label(cmd, vendor)
     if label:
@@ -1000,14 +1157,17 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
     path = parsed["path"]
     verb = parsed["verb"]
     args_low = _ros_strip_quoted(parsed["args"]).lower()
-    bare_low = _ros_strip_quoted(cmd).lower()
-    if parsed["menu_only"] or verb == "":
-        return "low", "菜单导航，只切换 RouterOS 菜单上下文，不改配置"
+    issue = _ros_subexpression_issue(base)
     if verb == "script":
         return "high", "RouterOS 脚本执行，可能批量改配置，批准时确认脚本内容"
-    embedded = [v for v in _ros_embedded_verbs(cmd) if v in ROS_CHANGE_VERBS]
-    if embedded and verb in ROS_READONLY_VERBS:
-        return "high", f"命令的 [...] 子命令含变更动词 {embedded[0]}，并非只读"
+    if issue and issue[0] == "high":
+        return issue
+    if parsed["menu_only"]:
+        return "low", "菜单导航，只切换 RouterOS 菜单上下文，不改配置"
+    if verb == "":
+        # 路径末段不是已知动词又带参数（如 /tool/e-mail/send to=...），
+        # 不是菜单导航，拿不准按变更核对。
+        return "medium", "RouterOS 路径末段不是已知只读/菜单动词，无法确认只读，按变更审批核对"
     if verb in ("reboot", "shutdown"):
         return "high", "重启/关闭设备，业务会中断直至恢复"
     if path[:1] == ["user"] and verb in ("remove", "disable", "set"):
@@ -1039,6 +1199,11 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
                         "批准时二次确认影响范围")
     if path == ["interface", "bridge"] and verb in ROS_CHANGE_VERBS:
         return "high", "修改 bridge 本体（vlan-filtering/协议模式等），可能影响整机转发"
+    if issue:
+        # medium 下限：嵌套括号/非白名单子查询/file = 写文件等，
+        # 不被下面的 low 口径（comment/identity/quit）掩盖；
+        # 上面的 high 口径已先返回，不会被降级。
+        return issue
     if verb == "comment" or verb == "reset-counters":
         return "low", "影响面小的变更，可回退"
     if verb == "set" and path[:2] in (["system", "identity"],
@@ -1051,8 +1216,8 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
     if verb == "quit":
         return "low", "退出 RouterOS 会话，不改配置"
     if verb in ROS_READONLY_VERBS:
-        # 走到这里说明只读校验未放行（如 print file= 写文件）
-        if re.search(r"(?:^|\s)file=", bare_low):
+        # 走到这里说明只读校验未放行（如 print file = 写文件）
+        if _ros_file_write(_ros_mask_quoted(base)[0]):
             return "medium", "把输出写入设备文件，可能覆盖已有文件"
         return "medium", "RouterOS 查看类命令含风险参数，批准前核对"
     if verb in ROS_CHANGE_VERBS:

@@ -61,13 +61,13 @@ class TestSettingsTabsStatic(unittest.TestCase):
     def test_slogan_subtitle_removed_no_placeholder(self):
         self.assertNotIn("单机版 · 只读优先 · 下发需确认", HTML)
         self.assertNotIn("<small>", HTML)
-        self.assertIn('<div class="logo">网络智能运维助手</div>', HTML)
+        self.assertIn('<div class="logo">天枢智能运维</div>', HTML)
         self.assertNotIn(".sidebar .logo small", HTML)
 
     def test_version_current(self):
         import app
-        self.assertEqual(app.__version__, "3.0.0")
-        self.assertIn('id="about-version">v3.0.0<', HTML)
+        self.assertEqual(app.__version__, "3.0.2")
+        self.assertIn('id="about-version">v3.0.2<', HTML)
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做前端 DOM 冒烟")

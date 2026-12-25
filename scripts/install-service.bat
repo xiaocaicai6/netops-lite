@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 rem ============================================================
-rem NetOps Lite 注册为 Windows 服务（NSSM）
+rem 天枢智能运维注册为 Windows 服务（NSSM）
 rem 前置：1) 已双击 start.bat 成功启动过一次（生成 .venv）；
 rem       2) 已下载 NSSM 并把 nssm.exe 放到 scripts\ 或 tools\ 目录，
 rem          或加入 PATH（下载与 ARM64 说明见 docs\DEPLOY.md）。
@@ -67,8 +67,8 @@ if errorlevel 1 (
   exit /b 1
 )
 "%NSSM%" set %SERVICE% AppDirectory "%ROOT%"
-"%NSSM%" set %SERVICE% DisplayName "NetOps Lite 网络智能运维助手"
-"%NSSM%" set %SERVICE% Description "单机版网络智能运维助手（FastAPI+SQLite），Web 界面默认 http://127.0.0.1:8765"
+"%NSSM%" set %SERVICE% DisplayName "天枢智能运维 Tianshu Ops"
+"%NSSM%" set %SERVICE% Description "天枢智能运维（FastAPI+SQLite），Web 界面默认 http://127.0.0.1:8765"
 rem 开机自启
 "%NSSM%" set %SERVICE% Start SERVICE_AUTO_START
 rem 服务模式不自动打开浏览器

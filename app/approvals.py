@@ -1507,7 +1507,7 @@ def check_window_reminders(now=None, fernet_key=None) -> dict:
                     f"审批单 {ids} 的变更窗口已开启，可在智能运维工作台"
                     "批准执行；窗口关闭后批准将被拒绝，挂单保留可改期。",
                     "", "system", fernet_key=fernet_key,
-                    subject=f"【NetOps变更窗口】{len(opened)} 单窗口已开启待批准",
+                    subject=f"【天枢变更窗口】{len(opened)} 单窗口已开启待批准",
                     text=(f"变更窗口已开启：审批单 {ids} 可批准执行。\n"
                           "请到智能运维工作台待审批队列处理；"
                           "本提醒每窗只发一次。"))

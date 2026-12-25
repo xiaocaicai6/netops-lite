@@ -29,10 +29,28 @@ RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险",
                "critical": "灾难级"}
 ACTION_KINDS = ("device_sequence", "host_command", "file_transfer",
                 "service_health", "service_benchmark", "http_check", "wait")
+# 动作 kind 与阶段目标类型的合法组合（审批所见=实际执行）：
+# 设备动作只能落在 device 阶段、主机命令/文件分发只能落在 host 阶段
+# （file_transfer 在 source 主机上跑 rsync，阶段目标必须是 source，
+# dest 是分发对象、单独明示校验）、服务健康/测速只能落在 cluster
+# 阶段；http_check/wait 不绑定目标类型，任意阶段可用。
+KIND_TARGET_TYPES = {
+    "device_sequence": ("device",),
+    "host_command": ("host",),
+    "file_transfer": ("host",),
+    "service_health": ("cluster",),
+    "service_benchmark": ("cluster",),
+    "http_check": ("device", "host", "cluster"),
+    "wait": ("device", "host", "cluster"),
+}
 EXPIRE_MINUTES = 24 * 60
+_PLACEHOLDER_RE = re.compile(r"【待填:([^】]+)】")
 
 _progress_lock = threading.Lock()
 _progress: dict[int, dict] = {}
+# 批准抢占锁：只护住「读状态→校验→CAS 置 executing」临界区，
+# 执行本身在锁外；跨进程靠 DB CAS（status + stages_json 双条件）。
+_claim_lock = threading.Lock()
 
 
 class TransactionError(Exception):
@@ -40,6 +58,124 @@ class TransactionError(Exception):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+
+
+def _scan_placeholders(obj, _top=False) -> list[str]:
+    """递归扫描全部字符串值（含键、url、expect、nested dict/list）。
+
+    顶层 output/error 是执行回填字段、不是下发输入，排除以免已执行
+    阶段的回显里出现占位字面量时误拦后续阶段批准；嵌套结构全扫。
+    """
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.extend(_PLACEHOLDER_RE.findall(obj))
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if _top and key in ("output", "error"):
+                continue
+            found.extend(_scan_placeholders(key))
+            found.extend(_scan_placeholders(value))
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            found.extend(_scan_placeholders(item))
+    return found
+
+
+def _stage_placeholders(stages) -> list[str]:
+    """建单与批准共用同一扫描口径：action/verification/rollback 全扫。"""
+    found: list[str] = []
+    for stage in stages or []:
+        for action in stage.get("actions") or []:
+            found.extend(_scan_placeholders(action, _top=True))
+        if stage.get("verification"):
+            found.extend(_scan_placeholders(stage["verification"],
+                                            _top=True))
+        for action in stage.get("rollback_actions") or []:
+            found.extend(_scan_placeholders(action, _top=True))
+    return found
+
+
+def _same_id(a, b) -> bool:
+    try:
+        return int(a) == int(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _actual_vendor(target_type, target_id):
+    """分类 vendor 只认目标设备实际 vendor，绝不信提案 action.vendor。"""
+    if target_type != "device" or target_id is None:
+        return None
+    row = db.query_one("SELECT vendor FROM devices WHERE id=?",
+                       (target_id,))
+    return row.get("vendor") if row else None
+
+
+def _validate_kind_target(kind, target_type, idx, label="动作",
+                          status=400) -> None:
+    allowed = KIND_TARGET_TYPES.get(kind, ())
+    if target_type not in allowed:
+        raise TransactionError(
+            status, f"阶段 {idx} {label}类型 {kind} 与目标类型 "
+                    f"{target_type} 不匹配（{kind} 只能用于 "
+                    f"{'/'.join(allowed)} 目标），拒绝建单/批准，"
+                    "请按实际执行目标重新提案")
+
+
+def _validate_action_target(action, target_type, target_id, idx,
+                            label="动作", status=400) -> None:
+    """action 自带 target_type/target_id 与阶段目标不一致直接拒绝。
+
+    审批人看的是阶段目标，执行却跑去别的设备/主机，是最典型的
+    「审批所见≠实际执行」，不做静默纠正、直接拒绝重新提案。
+    file_transfer 例外形态：执行机是 source_host_id，必须等于阶段
+    目标；dest_host_id 是分发对象、允许不同，但必须真实存在。
+    """
+    if action.get("target_type") not in (None, "") and \
+            str(action["target_type"]) != str(target_type):
+        raise TransactionError(
+            status, f"阶段 {idx} {label} target_type="
+                    f"{action['target_type']} 与阶段目标类型 "
+                    f"{target_type} 不一致，拒绝建单/批准")
+    if action.get("target_id") not in (None, "") and \
+            not _same_id(action["target_id"], target_id):
+        raise TransactionError(
+            status, f"阶段 {idx} {label} target_id="
+                    f"{action['target_id']} 与阶段目标 id={target_id} "
+                    "不一致，拒绝建单/批准")
+    if action.get("kind") == "file_transfer":
+        source_id = action.get("source_host_id")
+        dest_id = action.get("dest_host_id")
+        if source_id in (None, "") or dest_id in (None, ""):
+            raise TransactionError(
+                status, f"阶段 {idx} {label} file_transfer 必须给出 "
+                        "source_host_id 与 dest_host_id")
+        if not _same_id(source_id, target_id):
+            raise TransactionError(
+                status, f"阶段 {idx} {label} file_transfer 的 "
+                        f"source_host_id={source_id} 与阶段目标 "
+                        f"id={target_id} 不一致（rsync 在 source 上执行，"
+                        "阶段目标必须是执行机），拒绝建单/批准")
+        for role, host_id in (("source", source_id), ("dest", dest_id)):
+            try:
+                row = targets.get_host_row(host_id)
+            except Exception as e:  # noqa: BLE001
+                raise TransactionError(
+                    status, f"阶段 {idx} {label} file_transfer 的 "
+                            f"{role}_host_id={host_id} 不存在：{e}") from e
+            action[f"{role}_host_name"] = row.get("name") or ""
+
+
+def _stamp_action(action, target_type, target_id, vendor=None) -> None:
+    """把实际执行目标/vendor 写回 action，审批所见=执行。"""
+    action["target_type"] = target_type
+    action["target_id"] = target_id
+    if action.get("kind") == "device_sequence" and \
+            target_type == "device":
+        action["vendor"] = vendor
+    else:
+        # 非设备动作不留 vendor，避免误导审批人以为按某厂商分类。
+        action.pop("vendor", None)
 
 
 def _set_progress(txn_id, **fields):
@@ -77,8 +213,12 @@ def _classify_action(action: dict, stage_target_type: str,
         commands = action.get("commands") or (
             [action["command"]] if action.get("command") else [])
         worst = {"classification": "readonly", "risk": "low", "reason": ""}
+        # vendor 只取目标设备实际值，忽略提案自带 action.vendor：
+        # 否则把 MikroTik 设备谎报成 huawei 即可绕过 RouterOS
+        # 灾难级/高风险分类。目标非 device 时 vendor 一律忽略（None）。
+        vendor = _actual_vendor(stage_target_type, stage_target_id)
         for command in commands:
-            detail = classify_command_detail(command, action.get("vendor"))
+            detail = classify_command_detail(command, vendor)
             risk = detail.get("risk_level") or "medium"
             if detail.get("classification") == "dangerous":
                 return {"classification": "dangerous", "risk": "critical",
@@ -107,6 +247,14 @@ def _classify_action(action: dict, stage_target_type: str,
             "reason": f"未知动作类型 {kind}，保守按变更"}
 
 
+def _default_kind(target_type, obj):
+    if target_type == "device":
+        return "device_sequence"
+    if target_type == "host":
+        return "host_command"
+    return "http_check" if obj.get("url") else "service_health"
+
+
 def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
     """校验并分级阶段；返回 (stages, summary)。灾难级抛 TransactionError
     带 blocked 信息由调用方转成可见拦截结果。"""
@@ -115,7 +263,6 @@ def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
     normalized = []
     overall_risk = "low"
     has_change = False
-    placeholders = []
     for idx, stage in enumerate(stages, start=1):
         target_type = stage.get("target_type") or "host"
         target_id = stage.get("target_id")
@@ -123,6 +270,10 @@ def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
             raise TransactionError(400, f"阶段 {idx} 目标类型不支持："
                                         f"{target_type}")
         resolved = targets.resolve_target(target_type, target_id)
+        # 阶段目标 id 以解析到的实际记录为准
+        target_id = resolved["id"]
+        vendor = (resolved["row"].get("vendor")
+                  if target_type == "device" else None)
         actions = stage.get("actions") or []
         if not actions:
             raise TransactionError(400, f"阶段 {idx} 没有动作")
@@ -130,15 +281,13 @@ def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
         norm_actions = []
         for action in actions:
             action = dict(action)
-            kind = action.get("kind") or (
-                "device_sequence" if target_type == "device"
-                else "host_command")
+            kind = action.get("kind") or _default_kind(target_type, action)
             action["kind"] = kind
             if kind not in ACTION_KINDS:
                 raise TransactionError(400, f"阶段 {idx} 动作类型不支持：{kind}")
-            if kind == "device_sequence" and target_type == "device":
-                action.setdefault("vendor",
-                                  resolved["row"].get("vendor"))
+            _validate_kind_target(kind, target_type, idx)
+            _validate_action_target(action, target_type, target_id, idx)
+            _stamp_action(action, target_type, target_id, vendor)
             grading = _classify_action(action, target_type, target_id)
             if grading["classification"] == "dangerous":
                 raise TransactionError(
@@ -153,28 +302,71 @@ def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
             action["risk"] = grading["risk"]
             action["risk_reason"] = grading.get("reason", "")
             action.setdefault("status", "pending")
-            text = " ".join(str(action.get(k) or "") for k in
-                            ("command", "source_path", "dest_path"))
-            commands_text = " ".join(action.get("commands") or [])
-            for m in re.finditer(r"【待填:([^】]+)】", text + commands_text):
-                placeholders.append(m.group(1))
             norm_actions.append(action)
+        # 回退动作同样校验目标/kind 并覆盖 vendor：审批人看到的回退
+        # 必须就是日后回退提案真正会执行的那份，不能藏跨目标动作。
+        norm_rollback = []
+        for action in stage.get("rollback_actions") or []:
+            action = dict(action)
+            kind = action.get("kind") or _default_kind(target_type, action)
+            action["kind"] = kind
+            if kind not in ACTION_KINDS:
+                raise TransactionError(
+                    400, f"阶段 {idx} 回退动作类型不支持：{kind}")
+            _validate_kind_target(kind, target_type, idx, label="回退动作")
+            _validate_action_target(action, target_type, target_id, idx,
+                                    label="回退动作")
+            _stamp_action(action, target_type, target_id, vendor)
+            norm_rollback.append(action)
         verification = stage.get("verification")
         if verification:
             verification = dict(verification)
-            verification.setdefault("kind", "host_command"
-                                    if target_type == "host"
-                                    else "device_sequence")
+            # verification 允许跨目标（合法用法：权重同步阶段目标是
+            # head、验证要到 member 上 du 核对），但必须建单时校验
+            # 目标真实存在、kind 与其实际目标匹配、按其实际目标
+            # 分类（device 取实际 vendor），并把目标 id/名称明示在
+            # stage 数据里供审批人看见——不静默跑去未明示的目标。
+            v_type = verification.get("target_type") or target_type
+            v_id = verification.get("target_id")
+            if v_id in (None, ""):
+                v_id = target_id
+            if v_type not in ("device", "host", "cluster"):
+                raise TransactionError(
+                    400, f"阶段 {idx} 验证目标类型不支持：{v_type}")
+            try:
+                v_resolved = targets.resolve_target(v_type, v_id)
+            except Exception as e:  # noqa: BLE001
+                raise TransactionError(
+                    400, f"阶段 {idx} 验证目标不存在"
+                         f"（{v_type} id={v_id}）：{e}") from e
+            v_id = v_resolved["id"]
+            v_vendor = (v_resolved["row"].get("vendor")
+                        if v_type == "device" else None)
+            verification.setdefault(
+                "kind", _default_kind(v_type, verification))
+            if verification["kind"] not in ACTION_KINDS:
+                raise TransactionError(
+                    400, f"阶段 {idx} 验证动作类型不支持："
+                         f"{verification['kind']}")
+            _validate_kind_target(verification["kind"], v_type, idx,
+                                  label="验证动作")
+            if verification["kind"] == "file_transfer":
+                _validate_action_target(verification, v_type, v_id, idx,
+                                        label="验证动作")
+            _stamp_action(verification, v_type, v_id, v_vendor)
+            verification["target_name"] = v_resolved["name"]
             v_grading = _classify_action(
                 {**verification,
                  "commands": verification.get("commands") or
                  ([verification["command"]]
                   if verification.get("command") else [])},
-                target_type, target_id)
+                v_type, v_id)
             if v_grading["classification"] != "readonly":
                 raise TransactionError(
                     400, f"阶段 {idx} 验证动作必须是只读"
                          f"（{v_grading.get('reason', '')}）")
+            verification["classification"] = v_grading["classification"]
+            verification["risk"] = v_grading["risk"]
             verification["status"] = "pending"
         if RISK_ORDER[stage_risk] > RISK_ORDER[overall_risk]:
             overall_risk = stage_risk
@@ -187,11 +379,13 @@ def _normalize_stages(stages: list[dict]) -> tuple[list[dict], dict]:
             "verification": verification,
             "risk": stage_risk, "risk_label": RISK_LABELS[stage_risk],
             "status": "pending", "output": "", "error": "",
-            "rollback_actions": stage.get("rollback_actions") or [],
+            "rollback_actions": norm_rollback,
         })
+    placeholders = _stage_placeholders(normalized)
     return normalized, {"risk_level": overall_risk,
                         "has_change": has_change,
                         "placeholders": placeholders}
+
 
 
 def _public(row: dict) -> dict:
@@ -321,18 +515,67 @@ def _execute_device_sequence(device_row: dict, commands: list[str],
                         _device_password(device_row, fernet_key)) as transport:
         execution = transport.execute_sequence(
             items, progress_callback=progress_callback)
+    if not isinstance(execution, dict):
+        return {"success": False, "output": "",
+                "error": "设备执行器未返回结构化结果，无法判定是否成功；"
+                         "请核查设备实际配置后决定，勿直接重复执行"}
     lines = execution.get("lines") or []
-    failed = next((l for l in lines if l.get("status") == "failed"), None)
     # 成败以变更行为准：尾部导航失败不判失败（与单设备审批同一口径）
     change_failed = [l for l in lines if l.get("status") == "failed"
                      and not l.get("is_navigation")]
     output = "\n".join(
         f"$ {l.get('command')}\n{l.get('output') or l.get('error') or ''}"
         for l in lines)
-    return {"success": not change_failed, "output": output[:16000],
-            "error": (change_failed[0].get("error") if change_failed else ""),
+    if change_failed:
+        return {"success": False, "output": output[:16000],
+                "error": change_failed[0].get("error") or "变更行执行失败",
+                "lines": lines,
+                "warnings": execution.get("warnings") or []}
+    if execution.get("success") is False:
+        # 执行器整体报失败却没有失败变更行（连接中断/超时/会话异常
+        # 等）：绝不能因为「没找到失败行」就误报成功。
+        detail = (execution.get("error") or execution.get("detail")
+                  or execution.get("reason") or "")
+        return {"success": False, "output": output[:16000],
+                "error": "设备执行器报告失败（execution.success=False）"
+                         + (f"：{detail}" if detail else
+                            "，且未定位到失败变更行")
+                         + "；无法判定变更是否已生效，请核查设备实际"
+                           "配置后决定，勿直接重复执行",
+                "lines": lines,
+                "warnings": execution.get("warnings") or []}
+    return {"success": True, "output": output[:16000], "error": "",
             "lines": lines,
             "warnings": execution.get("warnings") or []}
+
+
+def _host_result(result: dict, timeout: float, label: str) -> dict:
+    """主机类动作（host_command/file_transfer/service_logs 类）成败判定。
+
+    exit_code=None 且非超时 = 拿不到退出状态（连接断开/通道异常），
+    无法判定，绝不误报成功；超时同样无法判定。两者都给出恢复核查
+    口径：先核查目标实际状态，勿直接重复执行（可能已生效/已传完）。
+    """
+    result = result or {}
+    output = result.get("output") or ""
+    exit_code = result.get("exit_code")
+    if result.get("timeout"):
+        return {"success": False, "timeout": True, "output": output,
+                "exit_code": exit_code,
+                "error": f"{label}超时（{timeout:.0f} 秒）未完成，"
+                         "无法判定是否已生效/已传完，不判定为成功；"
+                         "请核查目标状态（进程/文件完整性）后决定，"
+                         "勿直接重复执行"}
+    if exit_code is None:
+        return {"success": False, "output": output, "exit_code": None,
+                "error": f"{label}退出码为空（exit_code=None）且非超时，"
+                         "无法判定是否成功，不判定为成功；请核查目标"
+                         "实际状态后决定，勿直接重复执行"}
+    if exit_code != 0:
+        return {"success": False, "output": output,
+                "exit_code": exit_code,
+                "error": f"{label}退出码 {exit_code}"}
+    return {"success": True, "output": output, "exit_code": 0, "error": ""}
 
 
 def _execute_action(action: dict, stage: dict, fernet_key,
@@ -359,16 +602,7 @@ def _execute_action(action: dict, stage: dict, fernet_key,
             row, action.get("command") or "",
             targets.host_password(row, fernet_key), timeout=timeout,
             progress_callback=progress_callback)
-        if result["timeout"]:
-            return {"success": False, "timeout": True,
-                    "output": result["output"],
-                    "error": f"命令超时（{timeout:.0f} 秒）未完成，"
-                             "不判定为已失败执行，请核查目标状态后决定"}
-        success = result["exit_code"] in (0, None)
-        return {"success": success, "output": result["output"],
-                "exit_code": result["exit_code"],
-                "error": "" if success else
-                f"退出码 {result['exit_code']}"}
+        return _host_result(result, timeout, "命令")
     if kind == "file_transfer":
         src = targets.get_host_row(action.get("source_host_id"))
         dst = targets.get_host_row(action.get("dest_host_id"))
@@ -379,36 +613,34 @@ def _execute_action(action: dict, stage: dict, fernet_key,
                      f"{dst.get('username') or 'spark'}@"
                      f"{dst.get('ip')}:{action.get('dest_path')}",
                 "", timeout=60, progress_callback=progress_callback)
-            return {"success": result["exit_code"] in (0, None),
-                    "output": result["output"]}
+            return _host_result(result, 60, "文件分发 rsync")
         command = (
             f"rsync -avP --timeout=120 -e 'ssh -o StrictHostKeyChecking="
             f"accept-new -p {dst.get('port') or 22}' "
             f"{action.get('source_path')} "
             f"{dst.get('username') or ''}@{dst.get('ip')}:"
             f"{action.get('dest_path')}")
+        timeout = float(action.get("timeout_sec") or 14400)
         result = run_host_command(
             src, command, targets.host_password(src, fernet_key),
-            timeout=float(action.get("timeout_sec") or 14400),
-            progress_callback=progress_callback)
-        return {"success": result["exit_code"] in (0, None)
-                and not result["timeout"],
-                "output": result["output"], "timeout": result["timeout"],
-                "error": "" if result["exit_code"] in (0, None)
-                else f"rsync 退出码 {result['exit_code']}"}
+            timeout=timeout, progress_callback=progress_callback)
+        return _host_result(result, timeout, "文件分发 rsync")
     if kind == "service_health":
         from . import cluster_ops
         health = cluster_ops.service_health(target_id, fernet_key=fernet_key)
-        return {"success": bool(health["ok"]),
-                "output": db.dumps(health),
-                "error": "" if health["ok"] else health["detail"]}
+        ok = bool((health or {}).get("ok"))
+        return {"success": ok, "output": db.dumps(health or {}),
+                "error": "" if ok else (health or {}).get(
+                    "detail", "服务健康检查未通过/无法判定")}
     if kind == "service_benchmark":
         from . import cluster_ops
         bench = cluster_ops.service_benchmark(
             target_id, fernet_key=fernet_key,
             concurrency=int(action.get("concurrency") or 1))
-        return {"success": bool(bench["ok"]), "output": db.dumps(bench),
-                "error": "" if bench["ok"] else bench.get("detail", "")}
+        ok = bool((bench or {}).get("ok"))
+        return {"success": ok, "output": db.dumps(bench or {}),
+                "error": "" if ok else (bench or {}).get(
+                    "detail", "服务测速未通过/无法判定")}
     if kind == "http_check":
         from .cluster_ops import _http_json
         try:
@@ -436,7 +668,7 @@ def _run_verification(stage: dict, fernet_key) -> dict:
     expect = verification.get("expect_contains") or ""
     expect_not = verification.get("expect_not_contains") or ""
     expect_regex = verification.get("expect_regex") or ""
-    if not result["success"]:
+    if not result.get("success"):
         return {"status": "failed", "output": output[:4000],
                 "detail": result.get("error") or "验证命令执行失败"}
     if expect and expect not in output:
@@ -469,159 +701,393 @@ def _save_stages(txn_id, stages, status=None, summary=None):
     db.execute(sql, params)
 
 
+def _revalidate_stages(stages) -> str:
+    """批准前按当前实际目标复核存量单，返回有效风险等级。
+
+    建单后设备 vendor 可能被改、或存量单是旧版本建的（action 自带
+    vendor/跨目标）：批准时重新按实际 vendor 分类、校验 kind/目标
+    一致性并覆盖 vendor/risk，灾难级在此硬拦，绝不按过期分类下发。
+    """
+    overall = "low"
+    for stage in stages:
+        idx = stage.get("index") or 0
+        target_type = stage.get("target_type")
+        target_id = stage.get("target_id")
+        try:
+            resolved = targets.resolve_target(target_type, target_id)
+        except Exception as e:  # noqa: BLE001
+            raise TransactionError(
+                409, f"阶段 {idx} 目标已不存在"
+                     f"（{target_type} id={target_id}）：{e}，批准已拦截"
+                ) from e
+        target_id = resolved["id"]
+        stage["target_id"] = target_id
+        stage["target_name"] = resolved["name"]
+        vendor = (resolved["row"].get("vendor")
+                  if target_type == "device" else None)
+        stage_risk = "low"
+        for action in stage.get("actions") or []:
+            kind = action.get("kind") or _default_kind(target_type, action)
+            action["kind"] = kind
+            if kind not in ACTION_KINDS:
+                raise TransactionError(
+                    409, f"阶段 {idx} 动作类型不支持：{kind}，批准已拦截")
+            _validate_kind_target(kind, target_type, idx, status=409)
+            _validate_action_target(action, target_type, target_id, idx,
+                                    status=409)
+            _stamp_action(action, target_type, target_id, vendor)
+            grading = _classify_action(action, target_type, target_id)
+            if grading["classification"] == "dangerous":
+                raise TransactionError(
+                    422, f"灾难级动作已拦截（阶段 {idx}"
+                         f"「{stage.get('title', '')}」，按目标实际 "
+                         f"vendor={vendor} 复核）：{grading['reason']}。"
+                         "平台无审批通道，请改走人工处理或调整方案。")
+            action["classification"] = grading["classification"]
+            action["risk"] = grading["risk"]
+            action["risk_reason"] = grading.get("reason", "")
+            if RISK_ORDER[grading["risk"]] > RISK_ORDER[stage_risk]:
+                stage_risk = grading["risk"]
+        for action in stage.get("rollback_actions") or []:
+            kind = action.get("kind") or _default_kind(target_type, action)
+            action["kind"] = kind
+            if kind in ACTION_KINDS:
+                _validate_kind_target(kind, target_type, idx,
+                                      label="回退动作", status=409)
+                _validate_action_target(action, target_type, target_id,
+                                        idx, label="回退动作", status=409)
+                _stamp_action(action, target_type, target_id, vendor)
+        verification = stage.get("verification")
+        if verification:
+            v_type = verification.get("target_type") or target_type
+            v_id = verification.get("target_id")
+            if v_id in (None, ""):
+                v_id = target_id
+            try:
+                v_resolved = targets.resolve_target(v_type, v_id)
+            except Exception as e:  # noqa: BLE001
+                raise TransactionError(
+                    409, f"阶段 {idx} 验证目标已不存在"
+                         f"（{v_type} id={v_id}）：{e}，批准已拦截") from e
+            v_id = v_resolved["id"]
+            v_vendor = (v_resolved["row"].get("vendor")
+                        if v_type == "device" else None)
+            verification.setdefault("kind",
+                                    _default_kind(v_type, verification))
+            if verification["kind"] not in ACTION_KINDS:
+                raise TransactionError(
+                    409, f"阶段 {idx} 验证动作类型不支持："
+                         f"{verification['kind']}，批准已拦截")
+            _validate_kind_target(verification["kind"], v_type, idx,
+                                  label="验证动作", status=409)
+            if verification["kind"] == "file_transfer":
+                _validate_action_target(verification, v_type, v_id, idx,
+                                        label="验证动作", status=409)
+            _stamp_action(verification, v_type, v_id, v_vendor)
+            verification["target_name"] = v_resolved["name"]
+            v_grading = _classify_action(
+                {**verification,
+                 "commands": verification.get("commands") or
+                 ([verification["command"]]
+                  if verification.get("command") else [])},
+                v_type, v_id)
+            if v_grading["classification"] != "readonly":
+                raise TransactionError(
+                    409, f"阶段 {idx} 验证动作必须是只读"
+                         f"（按验证目标实际 vendor={v_vendor} 复核："
+                         f"{v_grading.get('reason', '')}），批准已拦截")
+            verification["classification"] = v_grading["classification"]
+            verification["risk"] = v_grading["risk"]
+        stage["risk"] = stage_risk
+        stage["risk_label"] = RISK_LABELS[stage_risk]
+        if RISK_ORDER[stage_risk] > RISK_ORDER[overall]:
+            overall = stage_risk
+    return overall
+
+
+def _cancel_requested(txn_id) -> bool:
+    row = db.query_one(
+        "SELECT cancel_requested FROM approval_transactions WHERE id=?",
+        (txn_id,))
+    return bool(row and row["cancel_requested"])
+
+
 def approve_transaction(txn_id, username="", fernet_key=None,
                         mode="all", stage_index=None,
                         confirm_high_risk=False) -> dict:
-    """批准并执行：mode=all 整单 / stage 逐阶段（只执行指定阶段）。"""
-    row = db.query_one("SELECT * FROM approval_transactions WHERE id=?",
-                       (txn_id,))
-    if not row:
-        raise TransactionError(404, f"事务单不存在：{txn_id}")
-    _expire_if_stale(row)
-    if row["status"] not in ("pending", "partial"):
-        raise TransactionError(409, f"事务单状态为 {row['status']}，"
-                                    "不可批准")
-    stages = db.loads(row["stages_json"], [])
-    # 占位拦截：字面量绝不下发
-    placeholders = []
-    for stage in stages:
-        for action in stage["actions"]:
-            text = " ".join(str(action.get(k) or "") for k in
-                            ("command", "source_path", "dest_path"))
-            text += " ".join(action.get("commands") or [])
-            placeholders += re.findall(r"【待填:([^】]+)】", text)
-    if placeholders:
+    """批准并执行：mode=all 整单 / stage 逐阶段（只执行指定阶段）。
+
+    并发口径：抢占临界区（进程内锁）内重读状态/阶段并校验，置
+    executing 用 DB CAS（status IN pending/partial 且 stages_json
+    与抢占时读到的一致）——同单并发批准只有一个能抢到；逐阶段
+    并发批同一阶段时，落后一方要么看到 executing、要么阶段已
+    executed、要么 stages_json 已变，都会被拒，绝不重复执行。
+    执行全程异常兜底落 failed，绝不卡 executing。
+    """
+    if mode not in ("all", "stage"):
         raise TransactionError(
-            409, "事务含占位参数（" + "、".join(sorted(set(placeholders)))
-            + "），补齐后重新提案，批准已拦截")
-    if row["risk_level"] == "high" and not confirm_high_risk:
-        raise TransactionError(
-            409, "高风险事务（改 fabric/重启服务/删模型镜像/改 IP 等）"
-                 "批准需二次确认：请勾选已知风险后重试")
-    if mode == "stage":
-        if not stage_index or not (1 <= int(stage_index) <= len(stages)):
-            raise TransactionError(400, "逐阶段批准需给出有效 stage_index")
-        todo = [stages[int(stage_index) - 1]]
-        if todo[0]["status"] == "executed":
-            raise TransactionError(409, f"阶段 {stage_index} 已执行，"
-                                        "不可重复批准")
-    else:
-        todo = [s for s in stages if s["status"] != "executed"]
+            400, f"批准 mode 不支持：{mode!r}（只允许 all 整单 / "
+                 "stage 逐阶段），拒绝按整单默认执行")
+    with _claim_lock:
+        row = db.query_one(
+            "SELECT * FROM approval_transactions WHERE id=?", (txn_id,))
+        if not row:
+            raise TransactionError(404, f"事务单不存在：{txn_id}")
+        _expire_if_stale(row)
+        if row["status"] not in ("pending", "partial"):
+            raise TransactionError(409, f"事务单状态为 {row['status']}，"
+                                        "不可批准（可能已被并发批准）")
+        stages = db.loads(row["stages_json"], [])
+        # 占位拦截：与建单同一递归扫描，字面量绝不下发
+        placeholders = _stage_placeholders(stages)
+        if placeholders:
+            raise TransactionError(
+                409, "事务含占位参数（"
+                + "、".join(sorted(set(placeholders)))
+                + "），补齐后重新提案，批准已拦截")
+        effective_risk = _revalidate_stages(stages)
+        if (row["risk_level"] == "high" or effective_risk == "high") \
+                and not confirm_high_risk:
+            raise TransactionError(
+                409, "高风险事务（改 fabric/重启服务/删模型镜像/改 IP 等）"
+                     "批准需二次确认：请勾选已知风险后重试")
+        if mode == "stage":
+            if not stage_index or not (1 <= int(stage_index) <= len(stages)):
+                raise TransactionError(400, "逐阶段批准需给出有效 stage_index")
+            todo = [stages[int(stage_index) - 1]]
+            if todo[0]["status"] == "executed":
+                raise TransactionError(409, f"阶段 {stage_index} 已执行，"
+                                            "不可重复批准")
+        else:
+            todo = [s for s in stages if s["status"] != "executed"]
+        claimed = db.execute_rowcount(
+            "UPDATE approval_transactions SET status='executing',"
+            " approver=?, decided_at=?, cancel_requested=0"
+            " WHERE id=? AND status IN ('pending','partial')"
+            " AND stages_json=?",
+            (username, db.now_iso(), txn_id, row["stages_json"]))
+        if claimed != 1:
+            raise TransactionError(
+                409, "事务单已被并发批准或状态已变化，本次批准未执行，"
+                     "请刷新查看最新状态")
     total_actions = sum(len(s["actions"]) for s in stages)
     done_actions = sum(len(s["actions"]) for s in stages
                        if s["status"] == "executed")
-    db.execute("UPDATE approval_transactions SET status='executing',"
-               " approver=?, decided_at=?, cancel_requested=0 WHERE id=?",
-               (username, db.now_iso(), txn_id))
     started = time.monotonic()
     stopped_stage = None
     failure_detail = ""
-    for stage in todo:
-        # 取消检查
-        cancel = db.query_one(
-            "SELECT cancel_requested FROM approval_transactions WHERE id=?",
-            (txn_id,))
-        if cancel and cancel["cancel_requested"]:
-            stage["status"] = "cancelled"
-            stopped_stage = stage["index"]
-            failure_detail = "用户取消执行"
-            break
-        stage["status"] = "executing"
+    cancelled = False
+    unknown_stop = False
+    current_stage = None
+    current_action = None
+    in_verification = False
+    try:
+        # 把复核覆盖后的 vendor/risk/目标落库（已抢占，状态 executing）
         _save_stages(txn_id, stages)
-        stage_outputs = []
-        stage_failed = False
-        for action in stage["actions"]:
-            done_actions += 1
-            _set_progress(
-                txn_id, stage=stage["index"], total_stages=len(stages),
-                line=done_actions, total_lines=total_actions,
-                percent=int(done_actions * 100 / max(total_actions, 1)),
-                message=f"阶段 {stage['index']}/{len(stages)} "
-                        f"{stage['title']}："
-                        f"{action.get('command') or action.get('kind')}")
-
-            def _progress(current, total, command, status,
-                          _stage=stage, _action=action):
-                pct = None
-                if total:
-                    pct = int(current * 100 / total)
-                _set_progress(
-                    txn_id, stage=_stage["index"],
-                    total_stages=len(stages), line=done_actions,
-                    total_lines=total_actions,
-                    percent=pct if pct is not None else
-                    int(done_actions * 100 / max(total_actions, 1)),
-                    message=f"阶段 {_stage['index']} {_stage['title']}"
-                            f"（{status}）")
-
-            result = _execute_action(action, stage, fernet_key,
-                                     progress_callback=_progress)
-            action["status"] = "executed" if result["success"] else "failed"
-            action["output"] = (result.get("output") or "")[:8000]
-            action["error"] = result.get("error") or ""
-            stage_outputs.append(
-                f"[{action['kind']}] "
-                f"{action.get('command') or ' '.join(action.get('commands') or [])}"
-                f"\n{action['output']}")
-            if not result["success"]:
-                stage_failed = True
-                failure_detail = (f"阶段 {stage['index']}「{stage['title']}」"
-                                  f"动作失败：{action['error']}")
+        for stage in todo:
+            current_stage = stage
+            current_action = None
+            in_verification = False
+            if _cancel_requested(txn_id):
+                stage["status"] = "cancelled"
+                for action in stage["actions"]:
+                    if action.get("status") in ("pending", "executing", None):
+                        action["status"] = "cancelled"
+                stopped_stage = stage["index"]
+                failure_detail = "用户取消执行"
+                cancelled = True
                 break
-        stage["output"] = "\n".join(stage_outputs)[:16000]
-        if stage_failed:
-            stage["status"] = "failed"
-            stage["error"] = failure_detail
-            stopped_stage = stage["index"]
-            break
-        verification = _run_verification(stage, fernet_key)
-        stage["verification_result"] = verification
-        if verification["status"] == "failed":
-            stage["status"] = "failed"
-            stage["error"] = (f"阶段验证未通过：{verification['detail']}")
-            failure_detail = stage["error"]
-            stopped_stage = stage["index"]
-            break
-        stage["status"] = "executed"
-        stage["error"] = ""
-        _save_stages(txn_id, stages)
-        # 经验沉淀：阶段成功按目标记录
-        try:
-            first_cmd = (stage["actions"][0].get("command")
-                         or " ".join(stage["actions"][0].get("commands")
-                                     or []))
-            targets.record_target_experience(
-                stage["target_type"], stage["target_id"], first_cmd,
-                "success", f"事务 #{txn_id} 阶段「{stage['title']}」执行成功",
-                cluster_id=row.get("cluster_id"),
-                target_name=stage["target_name"])
-        except Exception:  # noqa: BLE001
-            pass
+            stage["status"] = "executing"
+            _save_stages(txn_id, stages)
+            stage_outputs = []
+            stage_failed = False
+            for action in stage["actions"]:
+                # 阶段内每个动作前都查取消，不只阶段之间
+                if _cancel_requested(txn_id):
+                    action["status"] = "cancelled"
+                    for rest in stage["actions"]:
+                        if rest.get("status") in ("pending", "executing",
+                                                  None):
+                            rest["status"] = "cancelled"
+                    stage["status"] = "cancelled"
+                    stopped_stage = stage["index"]
+                    failure_detail = "用户取消执行"
+                    cancelled = True
+                    break
+                current_action = action
+                action["status"] = "executing"
+                done_actions += 1
+                _set_progress(
+                    txn_id, stage=stage["index"], total_stages=len(stages),
+                    line=done_actions, total_lines=total_actions,
+                    percent=int(done_actions * 100 / max(total_actions, 1)),
+                    message=f"阶段 {stage['index']}/{len(stages)} "
+                            f"{stage['title']}："
+                            f"{action.get('command') or action.get('kind')}")
+
+                def _progress(current, total, command, status,
+                              _stage=stage, _done=done_actions):
+                    pct = int(current * 100 / total) if total else None
+                    _set_progress(
+                        txn_id, stage=_stage["index"],
+                        total_stages=len(stages), line=_done,
+                        total_lines=total_actions,
+                        percent=pct if pct is not None else
+                        int(_done * 100 / max(total_actions, 1)),
+                        message=f"阶段 {_stage['index']} {_stage['title']}"
+                                f"（{status}）")
+
+                result = _execute_action(action, stage, fernet_key,
+                                         progress_callback=_progress)
+                result = result if isinstance(result, dict) else {
+                    "success": False,
+                    "error": "动作执行未返回结构化结果，无法判定是否成功；"
+                             "请核查目标实际状态后决定，勿直接重复执行"}
+                action["status"] = ("executed" if result.get("success")
+                                    else "failed")
+                action["output"] = (result.get("output") or "")[:8000]
+                action["error"] = result.get("error") or ""
+                stage_outputs.append(
+                    f"[{action['kind']}] "
+                    f"{action.get('command') or ' '.join(action.get('commands') or [])}"
+                    f"\n{action['output']}")
+                current_action = None
+                if not result.get("success"):
+                    stage_failed = True
+                    failure_detail = (
+                        f"阶段 {stage['index']}「{stage['title']}」"
+                        f"动作失败：{action['error']}")
+                    break
+            stage["output"] = "\n".join(stage_outputs)[:16000]
+            if cancelled:
+                _save_stages(txn_id, stages)
+                break
+            if stage_failed:
+                stage["status"] = "failed"
+                stage["error"] = failure_detail
+                stopped_stage = stage["index"]
+                break
+            if _cancel_requested(txn_id):
+                stage["status"] = "cancelled"
+                stopped_stage = stage["index"]
+                failure_detail = "用户取消执行"
+                cancelled = True
+                _save_stages(txn_id, stages)
+                break
+            in_verification = True
+            verification = _run_verification(stage, fernet_key)
+            in_verification = False
+            stage["verification_result"] = verification
+            if verification["status"] == "failed":
+                stage["status"] = "failed"
+                stage["error"] = f"阶段验证未通过：{verification['detail']}"
+                failure_detail = stage["error"]
+                stopped_stage = stage["index"]
+                break
+            # 动作已真实执行：阶段记 executed（回退提案可覆盖它），
+            # 但 verification unknown 时整单不得汇总 success（见下）。
+            stage["status"] = "executed"
+            if verification["status"] == "unknown":
+                stage["error"] = (
+                    "动作已执行，但验证无法判定"
+                    f"（{verification['detail']}），待人工确认；"
+                    "整单不判定为成功，后续阶段已停步")
+                failure_detail = (
+                    f"阶段 {stage['index']}「{stage['title']}」验证无法"
+                    "判定，待人工确认")
+                stopped_stage = stage["index"]
+                unknown_stop = True
+                _save_stages(txn_id, stages)
+                break
+            stage["error"] = ""
+            _save_stages(txn_id, stages)
+            try:
+                first_cmd = (stage["actions"][0].get("command")
+                             or " ".join(stage["actions"][0].get("commands")
+                                         or []))
+                targets.record_target_experience(
+                    stage["target_type"], stage["target_id"], first_cmd,
+                    "success",
+                    f"事务 #{txn_id} 阶段「{stage['title']}」执行成功",
+                    cluster_id=row.get("cluster_id"),
+                    target_name=stage["target_name"])
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        # 执行/验证/保存任何异常都落 failed 并记原因，绝不卡 executing。
+        failure_detail = (
+            f"执行异常：{type(e).__name__}: {e}；已可能生效的动作请先"
+            "核查目标实际状态后决定是否重新提案，勿直接重复执行")
+        if current_action is not None and \
+                current_action.get("status") == "executing":
+            current_action["status"] = "failed"
+            current_action["error"] = failure_detail
+        if current_stage is not None:
+            stopped_stage = current_stage["index"]
+            if in_verification and \
+                    not current_stage.get("verification_result"):
+                current_stage["verification_result"] = {
+                    "status": "failed", "output": "",
+                    "detail": f"验证执行异常：{type(e).__name__}: {e}"}
+            if current_stage.get("status") in ("executing", "pending"):
+                current_stage["status"] = "failed"
+                current_stage["error"] = failure_detail
+                for action in current_stage["actions"]:
+                    if action.get("status") in ("pending", "executing"):
+                        action["status"] = "skipped"
     executed_stages = [s for s in stages if s["status"] == "executed"]
-    if stopped_stage:
-        status = "failed" if failure_detail != "用户取消执行" else "cancelled"
+    unknown_stages = [s["index"] for s in stages
+                      if (s.get("verification_result") or {}).get("status")
+                      == "unknown"]
+    if cancelled:
+        status = "cancelled"
         for stage in stages:
             if stage["status"] in ("pending", "executing") and \
                     stage["index"] != stopped_stage:
                 stage["status"] = "skipped"
+    elif stopped_stage and not unknown_stop:
+        status = "failed"
+        for stage in stages:
+            if stage["status"] in ("pending", "executing") and \
+                    stage["index"] != stopped_stage:
+                stage["status"] = "skipped"
+    elif unknown_stages:
+        # 验证无法判定：整单 partial（可恢复——人工确认后可继续批准
+        # 其余阶段，已执行阶段不会重跑），但 success 恒为 False，
+        # 全部阶段执行完也不得汇总为 executed/success。
+        status = "partial"
+        if not failure_detail:
+            failure_detail = (
+                "阶段 " + "、".join(str(i) for i in unknown_stages)
+                + " 验证无法判定，待人工确认")
     elif len(executed_stages) == len(stages):
         status = "executed"
     else:
         status = "partial"
+    if status == "executed":
+        headline = (f"事务 #{txn_id} 已执行完成：{len(executed_stages)}/"
+                    f"{len(stages)} 阶段成功")
+    elif cancelled:
+        headline = f"事务 #{txn_id} 已取消（停在阶段 {stopped_stage}）"
+    elif unknown_stages and status == "partial":
+        headline = (
+            f"事务 #{txn_id} 已执行 {len(executed_stages)}/{len(stages)} "
+            "阶段，但阶段 "
+            + "、".join(str(i) for i in unknown_stages)
+            + " 验证无法判定，待人工确认，整单不判定为成功")
+    elif stopped_stage:
+        headline = f"事务 #{txn_id} 停在阶段 {stopped_stage}：{failure_detail}"
+    else:
+        headline = (f"事务 #{txn_id} 已执行 {len(executed_stages)}/"
+                    f"{len(stages)} 阶段，其余阶段待逐阶段批准")
     summary = {
         "success": status == "executed",
-        "headline": (
-            f"事务 #{txn_id} 已执行完成：{len(executed_stages)}/"
-            f"{len(stages)} 阶段成功" if status == "executed" else
-            f"事务 #{txn_id} "
-            + (f"停在阶段 {stopped_stage}：{failure_detail}"
-               if stopped_stage else
-               f"已执行 {len(executed_stages)}/{len(stages)} 阶段，"
-               "其余阶段待逐阶段批准")),
+        "headline": headline,
         "executed_stages": len(executed_stages),
         "total_stages": len(stages),
         "stopped_stage": stopped_stage,
         "failure_detail": failure_detail,
+        "verification_unknown_stages": unknown_stages,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "feedback_for_model": (
             "" if status == "executed" else
@@ -630,25 +1096,44 @@ def approve_transaction(txn_id, username="", fernet_key=None,
                 + (f"（{s['error']}）" if s.get("error") else "")
                 for s in stages)
             + "。请基于以上事实重新提案或只问一个阻塞问题，"
-              "不要重复已成功阶段。"),
+              "不要重复已成功阶段"
+            + ("；验证无法判定的阶段先人工核查目标状态/补判据，"
+               "不要重复执行其动作。" if unknown_stages else "。")),
     }
-    _save_stages(txn_id, stages, status=status, summary=summary)
-    db.execute("UPDATE approval_transactions SET executed_at=? WHERE id=?",
-               (db.now_iso(), txn_id))
+    try:
+        _save_stages(txn_id, stages, status=status, summary=summary)
+    except Exception as e:  # noqa: BLE001
+        # 收尾保存异常也要落 failed（重试一次最小保存），不留 executing。
+        summary = {**summary, "success": False,
+                   "failure_detail": (
+                       f"执行收尾保存异常：{type(e).__name__}: {e}；"
+                       + (failure_detail or
+                          "请核查目标实际状态后决定，勿直接重复执行")),
+                   "headline": f"事务 #{txn_id} 执行异常，已落 failed：{e}"}
+        _save_stages(txn_id, stages, status="failed", summary=summary)
+        status = "failed"
+    try:
+        db.execute("UPDATE approval_transactions SET executed_at=?"
+                   " WHERE id=?", (db.now_iso(), txn_id))
+    except Exception:  # noqa: BLE001
+        pass
     _set_progress(txn_id, stage=stopped_stage or len(stages),
                   total_stages=len(stages), line=done_actions,
                   total_lines=total_actions,
                   percent=100 if status == "executed" else
                   int(done_actions * 100 / max(total_actions, 1)),
                   message=summary["headline"])
-    db.audit(username, "批准跨目标事务",
-             f"#{txn_id} {row['title']} → {status}")
-    platform_log.record(
-        "approval", summary["headline"],
-        level="info" if status == "executed" else "warn",
-        username=username, ref_type="transaction", ref_id=txn_id,
-        detail={"status": status, "mode": mode},
-        duration_ms=summary["duration_ms"])
+    try:
+        db.audit(username, "批准跨目标事务",
+                 f"#{txn_id} {row['title']} → {status}")
+        platform_log.record(
+            "approval", summary["headline"],
+            level="info" if status == "executed" else "warn",
+            username=username, ref_type="transaction", ref_id=txn_id,
+            detail={"status": status, "mode": mode},
+            duration_ms=summary["duration_ms"])
+    except Exception:  # noqa: BLE001
+        pass
     return get_transaction(txn_id)
 
 
@@ -659,9 +1144,14 @@ def reject_transaction(txn_id, username="", reason="") -> dict:
         raise TransactionError(404, f"事务单不存在：{txn_id}")
     if row["status"] not in ("pending", "partial"):
         raise TransactionError(409, f"事务单状态为 {row['status']}，不可拒绝")
-    db.execute("UPDATE approval_transactions SET status='rejected',"
-               " approver=?, decided_at=?, reject_reason=? WHERE id=?",
-               (username, db.now_iso(), reason, txn_id))
+    # CAS：与并发批准抢占同一口径，执行中绝不被拒绝覆盖
+    changed = db.execute_rowcount(
+        "UPDATE approval_transactions SET status='rejected',"
+        " approver=?, decided_at=?, reject_reason=?"
+        " WHERE id=? AND status IN ('pending','partial')",
+        (username, db.now_iso(), reason, txn_id))
+    if changed != 1:
+        raise TransactionError(409, "事务单状态已变化（可能已被并发批准），不可拒绝")
     db.audit(username, "拒绝跨目标事务", f"#{txn_id} {reason}")
     return get_transaction(txn_id)
 
@@ -671,8 +1161,11 @@ def cancel_transaction(txn_id, username="") -> dict:
                        (txn_id,))
     if not row:
         raise TransactionError(404, f"事务单不存在：{txn_id}")
-    db.execute("UPDATE approval_transactions SET cancel_requested=1"
-               " WHERE id=?", (txn_id,))
+    # 与批准抢占互斥：取消要么在抢占前（随后批准会清标志，属批准人
+    # 明确决定）、要么在抢占后（标志保留，执行在动作间检查生效）
+    with _claim_lock:
+        db.execute("UPDATE approval_transactions SET cancel_requested=1"
+                   " WHERE id=?", (txn_id,))
     db.audit(username, "取消跨目标事务", f"#{txn_id}")
     return {"ok": True, "transaction_id": txn_id,
             "message": "已请求取消，当前动作结束后停步"}

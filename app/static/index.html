@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>单机版网络智能运维助手</title>
+<title>天枢智能运维</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; background: #f0f2f5; color: #1f2329; }
@@ -536,7 +536,7 @@
 <div id="app-view">
   <div class="layout">
     <div class="sidebar">
-      <div class="logo">网络智能运维助手</div>
+      <div class="logo">天枢智能运维</div>
       <div class="who" id="who-box">—</div>
       <div class="nav-group active" data-group="overview"><span>总览</span></div>
       <div class="nav-group" data-group="workbench"><span>智能运维</span><span class="badge badge-pending" id="wb-pending-badge" title="待审批单">0</span></div>
@@ -1479,7 +1479,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v3.0.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">天枢智能运维 Tianshu Ops <span id="about-version">v3.0.2</span>（原 NetOps Lite）· 单机版，离线可用，只监听本机。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -4930,7 +4930,7 @@ function handleChatResponse(r, composed, historyBefore) {
   chatTurnStore[turnId] = {question: composed.display || '',
     answer: r.reply || '', followups: r.followup_commands || [],
     device_id: dev ? dev.id : null};
-  appendChat('assistant', (r.reply || '').trim() ? r.reply : '结论：模型未返回内容，请重试或切换通道。', r.tool_trace, r.citations, calls,
+  appendChat('assistant', (r.reply || '').trim() ? r.reply : '结论：本轮没有形成可展示的结论，平台按已确认事实收尾。已执行的操作见下方活动记录。可执行方案：1) 把需求原样再发一次，我会基于已查到的事实直接给出方案/提案；2) 补充目标设备/主机/集群与关键参数后重发；3) 切换大模型通道后重试。', r.tool_trace, r.citations, calls,
              r.llm_available, null,
              {llm_error: r.llm_error, channels: r.channels,
               followup_commands: r.followup_commands || [],
@@ -7038,7 +7038,7 @@ function toggleLogDetail(id) {
 function exportLogs(format) {
   const qs = logQuery();
   qs.set('format', format);
-  downloadFile('/api/logs/export?' + qs, 'platform-logs.' + format);
+  downloadFile('/api/logs/export?' + qs, 'tianshu-platform-logs.' + format);
 }
 async function cleanupLogs(btn) {
   if (!confirm('按保留策略（天数/条数上限）清理最旧日志？')) return;
@@ -8166,7 +8166,7 @@ async function createSnapshotNow(btn) {
 async function downloadSnapshot(id, btn) {
   btn.disabled = true;
   await downloadFile(`/api/system/snapshots/${encodeURIComponent(id)}/download`,
-    `netops-snapshot-${id}.zip`);
+    `tianshu-snapshot-${id}.zip`);
   btn.disabled = false;
 }
 async function restoreSnapshot(id, btn) {
