@@ -8,3 +8,4 @@ python-multipart>=0.0.9
 pyserial>=3.5  # Console 串口；纯 Python 实现，Windows ARM64 可直接安装使用
 websockets>=12.0  # Web 终端（uvicorn WebSocket 支持）
 pysnmp>=7.1,<8  # SNMP v2c/v3 采集；py3-none-any 纯 Python wheel，仅依赖 pyasn1（纯 Python），Windows ARM64 可直接安装
+paramiko>=3.4  # Linux 主机 SSH shell 通道（netmiko 亦依赖，ARM64 有 wheel）

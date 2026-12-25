@@ -14,11 +14,13 @@ from copy import deepcopy
 from ..command_policy import (apply_pipe_filters as _apply_pipe_filters,
                               command_timeout, is_pure_navigation,
                               navigation_should_skip,
-                              parse_interface_target, split_pipe_segments,
+                              parse_interface_target, parse_ros_command,
+                              split_pipe_segments,
                               validate_readonly_command, view_from_prompt)
 from . import hostkeys
 from .command_errors import classify_device_error
 from .mock_data import MOCK_BY_KEY, TRAFFIC_PROFILES
+from .mock_syntax import judge_command
 from .templates import VENDORS, vendor_commands
 
 
@@ -386,11 +388,116 @@ class MockTransport(Transport):
         self.data = MOCK_BY_KEY[device["mock_key"]]
         self.state = _state_for(device["mock_key"], self.data)
 
+    # ---- MikroTik RouterOS 演示（v3.0.0，未真机验证） ----
+    def _ros_error(self, command: str) -> str | None:
+        """语法可疑时返回 RouterOS 风格报错，否则 None。"""
+        verdict = judge_command("mikrotik", command)
+        if verdict["verdict"] != "suspicious":
+            return None
+        parsed = parse_ros_command(command, "mikrotik")
+        if parsed and parsed["path"] and parsed["path"][0] not in (
+                "interface", "ip", "ipv6", "system", "user", "routing",
+                "queue", "tool", "file", "disk", "certificate", "radius",
+                "snmp", "mpls", "ppp", "caps-man", "container", "log",
+                "port", "wireless", "wifi", "qos", "switch"):
+            return (f"bad command name {parsed['path'][0]} "
+                    f"(line 1 column 2)")
+        return f"syntax error (line 1 column 1)\n{verdict['reason']}"
+
+    def _ros_run_command(self, command: str) -> str | None:
+        error = self._ros_error(command)
+        if error:
+            return error
+        parsed = parse_ros_command(command, "mikrotik")
+        if not parsed:
+            return None
+        path, verb = tuple(parsed["path"]), parsed["verb"]
+        if path == ("interface",) and verb == "print" \
+                and "stats" in parsed["args"].lower():
+            return self._traffic_output()
+        outputs = self.data["outputs"]
+        mapping = {
+            (("interface", "bridge", "port"), "print"): "bridge_port",
+            (("interface", "bridge", "vlan"), "print"): "bridge_vlan",
+            (("interface", "bridge", "host"), "print"): "mac",
+            (("system", "identity"), "print"): "identity",
+            (("system", "identity"), "get"): "identity",
+            (("ip", "address"), "print"): "ip_address",
+            (("system", "resource"), "print"): "version",
+            (("interface",), "print"): "interfaces",
+        }
+        key = mapping.get((path, verb))
+        if key:
+            return outputs.get(key, "")
+        if path == ("interface", "ethernet") and verb == "monitor":
+            target = parsed["args"].split()[0] if parsed["args"].split() \
+                else "qsfp28-1-1"
+            return (f"                   name: {target}\n"
+                    "                 status: link-ok\n"
+                    "               auto-negotiation: done\n"
+                    "                   rate: 100Gbps\n"
+                    "            full-duplex: yes\n"
+                    "      sfp-module-present: yes\n"
+                    "      sfp-rx-power: -2.41dBm\n"
+                    "      sfp-tx-power: -1.85dBm")
+        if verb == "ping":
+            target = parsed["args"].split()[0] if parsed["args"].split() \
+                else "10.0.0.254"
+            return (f"  SEQ HOST                                     SIZE TTL TIME  STATUS\n"
+                    f"    0 {target:<40} 56  64 1ms\n"
+                    f"    1 {target:<40} 56  64 1ms\n"
+                    "    sent=2 received=2 packet-loss=0% "
+                    "min-rtt=1ms avg-rtt=1ms max-rtt=1ms")
+        if verb == "export":
+            return self._next_config()
+        return None
+
+    def _ros_send_config(self, lines: list[str]) -> str:
+        """模拟 RouterOS 下发：逐行受理，菜单行只切换上下文，
+        相对行按当前菜单拼全路径存入演示配置；语法错误返回
+        RouterOS 风格报错并停止后续行（已受理行保留，与真机一致）。"""
+        outputs = []
+        menu = ""
+        accepted = []
+        for raw in lines:
+            line = str(raw).strip()
+            if not line:
+                continue
+            error = self._ros_error(line)
+            if error:
+                outputs.append(error)
+                break
+            parsed = parse_ros_command(line, "mikrotik")
+            if parsed and parsed["menu_only"]:
+                if parsed["nav"] == "/":
+                    menu = ""
+                elif parsed["nav"] == "..":
+                    menu = menu.rsplit("/", 1)[0]
+                else:
+                    menu = "/" + "/".join(parsed["path"])
+                outputs.append(f"[演示模式] 已执行: {line}")
+                continue
+            if parsed and not parsed["absolute"] and menu:
+                accepted.append(f"{menu}/{line}")
+            else:
+                accepted.append(line)
+            outputs.append(f"[演示模式] 已执行: {line}")
+        with _mock_lock:
+            self.state["deployed"] = True
+            if accepted:
+                current = self.state["config"].rstrip("\n")
+                self.state["config"] = current + "\n" + "\n".join(accepted) + "\n"
+        return "\n".join(outputs)
+
     def run_command(self, command: str) -> str:
         segments = split_pipe_segments(command)
         if len(segments) > 1:
             base_output = self.run_command(segments[0])
             return _apply_pipe_filters(base_output, segments[1:])
+        if self.device.get("vendor") == "mikrotik":
+            ros_output = self._ros_run_command(command)
+            if ros_output is not None:
+                return ros_output
         vlan_cmd = re.match(
             r"(?i)(?:display\s+vlan|show\s+vlan(?:\s+id)?)\s+(\d+)\s*$",
             command.strip())
@@ -551,6 +658,8 @@ class MockTransport(Transport):
         回滚时下发的是回滚点全文（行数很多且含 sysname/hostname 头），
         此时直接以全文替换当前配置，模拟真实回滚效果。
         """
+        if self.device.get("vendor") == "mikrotik":
+            return self._ros_send_config(lines)
         clean = [ln.rstrip() for ln in lines if ln.strip() and ln.strip() != "#"
                  and ln.strip().lower() not in (
                      "system-view", "configure terminal", "quit", "exit",
@@ -640,6 +749,11 @@ class MockTransport(Transport):
             else:
                 context = item.get("view_before") or {}
                 prefix = []
+                if self.device.get("vendor") == "mikrotik" \
+                        and str(context.get("target") or "").startswith("/") \
+                        and not command.startswith("/"):
+                    # RouterOS 相对行带菜单上下文下发
+                    prefix = [str(context["target"])]
                 if context.get("kind") == "interface" and context.get("target"):
                     target = str(context["target"])
                     parsed = parse_interface_target(target)
@@ -657,6 +771,19 @@ class MockTransport(Transport):
                     else:
                         prefix = [f"interface {target}"]
                 item["output"] = self.send_config(prefix + [command])
+            if self.device.get("vendor") == "mikrotik" and re.search(
+                    r"(?im)^(bad command name|syntax error|failure:)",
+                    item.get("output") or ""):
+                item["status"] = "failed"
+                item["error"] = (item.get("output") or "").strip()[-500:]
+                item["error_classification"] = {
+                    "category": "syntax_error", "label": "RouterOS 语法错误",
+                    "suggested_action": "核对路径/动词/参数后重新提案。"}
+                for rest in lines[pos + 1:]:
+                    rest["status"] = "skipped"
+                result.update(success=False, stopped_at=item.get("index"),
+                              final_view=current)
+                return result
             current = deepcopy(item.get("view_after") or current)
             item["actual_view_after"] = deepcopy(current)
             item["status"] = "executed"

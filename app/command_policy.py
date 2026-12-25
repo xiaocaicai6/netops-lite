@@ -28,6 +28,18 @@ READONLY_PREFIXES = ("display", "show", "ping", "tracert", "traceroute")
 PIPE_FILTERS = ("include", "exclude", "begin", "count", "section")
 CN_VENDORS = {"huawei", "h3c"}
 IOS_VENDORS = {"ruijie", "cisco"}
+MIKROTIK_VENDORS = {"mikrotik"}
+# RouterOS 路径式命令动词表（v3.0.0）：末段动词决定只读/变更。
+ROS_READONLY_VERBS = {"print", "monitor", "get", "export", "ping",
+                      "traceroute", "find", "torch", "check-installation"}
+ROS_CHANGE_VERBS = {"set", "add", "remove", "enable", "disable", "move",
+                    "comment", "unset", "edit", "copy", "reset",
+                    "reset-counters", "reboot", "shutdown",
+                    "reset-configuration", "import", "run", "execute",
+                    "start", "stop", "upgrade", "downgrade", "install",
+                    "uninstall", "save", "load", "fetch", "wol", "make",
+                    "format-drive", "quit"}
+ROS_VERBS = ROS_READONLY_VERBS | ROS_CHANGE_VERBS
 
 # ------------------------------------------------------------------ 风险分级
 # 分级表（与 docs/ARCHITECTURE.md 同步）：
@@ -119,7 +131,15 @@ PURE_NAVIGATION_COMMANDS = {
 
 
 def is_pure_navigation(command: str | None) -> bool:
-    return str(command or "").strip().lower() in PURE_NAVIGATION_COMMANDS
+    text = str(command or "").strip().lower()
+    if text in PURE_NAVIGATION_COMMANDS:
+        return True
+    # RouterOS 菜单导航行（/interface/bridge/port、..、/）只切换菜单
+    # 上下文、不改配置，与 system-view 同口径。
+    if text in ("/", ".."):
+        return True
+    parsed = parse_ros_command(text, "mikrotik")
+    return bool(parsed and parsed["menu_only"])
 
 
 def navigation_should_skip(command: str | None, actual_kind: str | None) -> bool:
@@ -170,10 +190,18 @@ def command_timeout(command: str | None, base: float = 60.0) -> float:
     cmd = str(command or "").strip()
     low = cmd.lower()
     base = float(base or 60.0)
-    if re.match(r"ping\b", low):
+    if re.match(r"/?ping\b", low):
         return float(min(max(15 + 3 * _ping_count(low), 45), 300))
-    if re.match(r"(tracert|traceroute)\b", low):
+    if re.match(r"(tracert|traceroute)\b", low) \
+            or re.match(r"/tool/traceroute\b", low):
         return max(base, 90.0)
+    # RouterOS：/export 等价完整配置；/log/print 等价日志；print stats/detail 大输出
+    if re.match(r"/export\b", low):
+        return max(base, 180.0)
+    if re.match(r"/log/print\b", low):
+        return max(base, 90.0)
+    if re.match(r"/\S+/print\s+(stats|detail)\b", low):
+        return max(base, 120.0)
     if re.match(r"(save|write)\b", low) \
             or re.match(r"copy\s+running-config\b", low):
         return max(base, 120.0)
@@ -197,21 +225,177 @@ def command_timeout(command: str | None, base: float = 60.0) -> float:
 
 def normalize_vendor(vendor: str | None) -> str:
     vendor = str(vendor or "unknown").strip().lower()
-    return vendor if vendor in CN_VENDORS | IOS_VENDORS else "unknown"
+    if vendor in ("routeros", "ros", "mikrotik-routeros"):
+        vendor = "mikrotik"
+    return vendor if vendor in CN_VENDORS | IOS_VENDORS | MIKROTIK_VENDORS \
+        else "unknown"
 
 
 def syntax_family(vendor: str | None, commands: list[str] | None = None) -> str:
-    """返回 cn（华为/华三）或 ios（锐捷/思科）命令语法族。"""
+    """返回 cn（华为/华三）/ ios（锐捷/思科）/ mikrotik（RouterOS）语法族。
+
+    未知厂商时按命令形态识别：以 / 开头的路径式命令（如
+    /interface/bridge/port/print）是 RouterOS 独有形态，判 mikrotik；
+    其余维持原 cn 兜底，不回归。
+    """
     vendor = normalize_vendor(vendor)
+    if vendor in MIKROTIK_VENDORS:
+        return "mikrotik"
     if vendor in IOS_VENDORS:
         return "ios"
     if vendor in CN_VENDORS:
         return "cn"
     text = "\n".join(commands or []).lower()
+    if re.search(r"(?m)^\s*/[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)+", text) \
+            or re.search(r"(?m)^\s*/(export|ping|quit)\b", text):
+        return "mikrotik"
     if re.search(r"(?m)^\s*(configure terminal|conf t|show |hostname |"
                  r"router (ospf|bgp)|line (vty|console)|switchport)\b", text):
         return "ios"
     return "cn"
+
+
+# ------------------------------------------------------------------ RouterOS
+# RouterOS 无视图层级：路径式命令自带菜单上下文，两种写法等价：
+#   /interface/bridge/port/print      （斜杠分隔）
+#   /interface bridge port print      （空格分隔，/export 输出即此形态）
+# 导出配置是「菜单行 + 相对 add/set 行」两段式，相对行只有在
+# mikrotik 厂商上下文才按 RouterOS 动词判定（裸 set 在 IOS 上是
+# policy-map 语法，不能误判）。绝对路径命令在未知厂商时也可识别
+# （形态独有）；厂商明确是华为/思科等时不按 RouterOS 放行只读，
+# 避免错厂商命令直达真机。
+
+def _ros_applicable(command: str, vendor: str | None) -> bool:
+    """该命令是否按 RouterOS 口径判定。"""
+    vendor = normalize_vendor(vendor)
+    if vendor in MIKROTIK_VENDORS:
+        return True
+    if vendor != "unknown":
+        return False
+    return str(command or "").strip().startswith("/")
+
+
+def _ros_tokens(command: str) -> list[str]:
+    return re.findall(r'"[^"]*"|\[[^\]]*\]|\S+', str(command or "").strip())
+
+
+def parse_ros_command(command: str, vendor: str | None = None) -> dict | None:
+    """解析 RouterOS 命令为 {path, verb, args, menu_only, absolute}。
+
+    path 为菜单段列表（如 [interface, bridge, port]），verb 为末段
+    动词（print/set/add/...，菜单行无动词时为 ""），args 为动词后
+    参数原文。无法按 RouterOS 形态解析返回 None。
+    """
+    cmd = str(command or "").strip()
+    if not cmd or not _ros_applicable(cmd, vendor):
+        return None
+    if cmd in ("/", ".."):
+        return {"path": [], "verb": "", "args": "", "menu_only": True,
+                "absolute": cmd == "/", "nav": cmd}
+    if cmd.startswith(":") or cmd.startswith("{"):
+        return {"path": [], "verb": "script", "args": cmd,
+                "menu_only": False, "absolute": False, "nav": ""}
+    tokens = _ros_tokens(cmd)
+    if not tokens:
+        return None
+    absolute = tokens[0].startswith("/")
+    segments: list[str] = []
+    idx = 0
+    if absolute:
+        segments = [s.lower() for s in tokens[0].split("/") if s]
+        idx = 1
+    # 消费后续纯词 token 作为菜单段，直到命中动词或参数形态
+    verb = ""
+    if segments and segments[-1] in ROS_VERBS:
+        # 动词已在首段路径末尾（如 /user/remove admin）：其后全是参数，
+        # admin/ssh/where 等纯字母参数不能再吞成菜单段。
+        verb = segments.pop()
+        return {"path": segments, "verb": verb,
+                "args": " ".join(tokens[idx:]),
+                "menu_only": False, "absolute": absolute, "nav": ""}
+    while idx < len(tokens):
+        token = tokens[idx]
+        low = token.lower()
+        if low in ROS_VERBS:
+            verb = low
+            idx += 1
+            break
+        if re.fullmatch(r"[a-z][a-z-]*", low):
+            # 菜单段为纯字母/连字符；ether1/qsfp28-1-1 等带数字的
+            # 目标名是参数，不能吞成菜单段（否则动词判定错位）。
+            segments.append(low)
+            idx += 1
+            continue
+        break
+    if not verb and segments and segments[-1] in ROS_VERBS:
+        verb = segments.pop()
+    if not absolute and not verb:
+        # 相对形态只认动词开头的行（add/set/print/...）；
+        # 裸菜单词（如 interface bridge）上下文不明，不猜。
+        return None
+    if not absolute and segments:
+        # 动词前还有菜单段（如 bridge port print）：相对路径，保留。
+        pass
+    args = " ".join(tokens[idx:])
+    return {"path": segments, "verb": verb, "args": args,
+            "menu_only": bool(absolute and not verb and not args),
+            "absolute": absolute, "nav": ""}
+
+
+def _ros_strip_quoted(command: str) -> str:
+    """去掉引号内文本，避免 comment="reboot" 等参数值误触发分级。"""
+    return re.sub(r'"[^"]*"', '""', str(command or ""))
+
+
+def _ros_embedded_verbs(command: str) -> list[str]:
+    """[...] 子命令中的动词（如 [find ...] 只读、[/system/reboot] 变更）。"""
+    verbs = []
+    for inner in re.findall(r"\[([^\]]*)\]", _ros_strip_quoted(command)):
+        parsed = parse_ros_command(inner.strip(), "mikrotik")
+        if parsed and parsed["verb"]:
+            verbs.append(parsed["verb"])
+    return verbs
+
+
+def _ros_catastrophic_label(command: str, vendor: str | None = None) -> str | None:
+    """RouterOS 灾难级：恢复出厂/格式化存储，硬拦截（与现有口径一致）。"""
+    if not _ros_applicable(command, vendor):
+        return None
+    text = _ros_strip_quoted(command).lower()
+    if re.search(r"reset-configuration\b", text):
+        return "reset-configuration（恢复出厂，全部配置清空）"
+    if re.search(r"format-drive\b", text):
+        return "format-drive（格式化存储，数据不可恢复）"
+    return None
+
+
+def _split_joined(command: str, ros: bool = False) -> list[str]:
+    """按引号外的拼接符拆行；RouterOS 只认分号（&&/|| 为逻辑符）。"""
+    parts, buf, quote = [], [], ""
+    i = 0
+    text = str(command or "")
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" or (not ros and text[i:i + 2] in ("&&", "||")):
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 1 if ch == ";" else 2
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip())
+    return [p for p in parts if p]
 
 
 def split_pipe_segments(command: str) -> list[str]:
@@ -366,6 +550,8 @@ def group_navigation_command(vendor: str | None, target) -> str:
         return ""
     interfaces = target["interfaces"]
     vendor = normalize_vendor(vendor)
+    if vendor in MIKROTIK_VENDORS:
+        return ""  # RouterOS 无 port-group/range，逐口路径式命令
     runs = _member_runs(interfaces)
     if vendor == "huawei" or (vendor == "unknown"):
         members = " ".join(
@@ -614,7 +800,7 @@ def run_readonly_with_fallback(run, command: str) -> dict:
             "attempts": [command]}
 
 
-def symbol_risk(command: str) -> tuple[str, str]:
+def symbol_risk(command: str, vendor: str | None = None) -> tuple[str, str]:
     """语法风险判定，返回 (risk_level, 说明)；无风险返回 ("", "")。
 
     v1.7 起分号/&/重定向/命令替换/反斜杠不再硬拦截：序列层会把拼接
@@ -629,6 +815,17 @@ def symbol_risk(command: str) -> tuple[str, str]:
     if "\x00" in cmd or any(ord(ch) < 0x20 and ch not in "\t" for ch in cmd):
         return "catastrophic", ("命令含控制字符，可能把终端控制序列伪装成命令，"
                                 "已拦截。请只粘贴可见的命令文本。")
+    if _ros_applicable(cmd, vendor):
+        # RouterOS where 表达式合法使用 >/</&&/|| 比较与逻辑符，
+        # 不是重定向/拼接；分号才是命令分隔符，反引号/$( 仍可疑。
+        bare = _ros_strip_quoted(cmd)
+        if ";" in bare:
+            return "high", "分号拼接多条命令，将拆成逐行序列审批展示。"
+        if "`" in bare or "$(" in bare or "${" in bare:
+            return "high", "含命令替换（反引号或 $(...)），请审批时确认展开结果。"
+        if "\\" in bare:
+            return "high", "含反斜杠转义/续行，请审批时确认命令原文。"
+        return "", ""
     if ";" in cmd:
         return "high", "分号拼接多条命令，将拆成逐行序列审批展示。"
     if "&&" in cmd or "||" in cmd or "&" in cmd:
@@ -648,6 +845,53 @@ def _symbol_reason(command: str) -> str:
     return reason if level == "catastrophic" else ""
 
 
+def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | None:
+    """RouterOS 只读判定；非 RouterOS 形态返回 None 交回通用逻辑。
+
+    只读 = 路径末段动词为 print/monitor/get/export/ping/traceroute
+    等且无变更动词、无 file= 写文件参数、[...] 子命令无变更动词。
+    管道过滤段沿用平台口径（include/exclude/... 本地过滤等价）。
+    """
+    segments = split_pipe_segments(cmd)
+    base = segments[0] if segments else cmd
+    parsed = parse_ros_command(base, vendor)
+    if parsed is None:
+        if normalize_vendor(vendor) in MIKROTIK_VENDORS:
+            first = base.lower().split()[0] if base.split() else ""
+            if first in ("display", "show", "system-view", "configure",
+                         "undo", "no"):
+                return False, (f"RouterOS 不支持 {first} 语法，只读查看请用"
+                               "路径式 print 命令（如 /interface/print）。")
+        return None
+    level, reason = symbol_risk(cmd, vendor)
+    if level:
+        return False, f"该命令含语法风险（{reason}）不按只读直达，将走审批。"
+    verb = parsed["verb"]
+    if parsed["menu_only"] or not verb:
+        return False, "菜单导航行不改配置，但不是只读查询，将随变更序列走审批。"
+    if verb not in ROS_READONLY_VERBS:
+        return False, (f"RouterOS {verb} 是变更动词，不按只读直达，"
+                       "请提交审批序列。")
+    if re.search(r"(?i)(?:^|\s)file=", _ros_strip_quoted(base)):
+        return False, ("print/export 带 file= 会把输出写入设备文件，"
+                       "不按只读直达，将走审批。")
+    embedded = [v for v in _ros_embedded_verbs(base)
+                if v in ROS_CHANGE_VERBS]
+    if embedded:
+        return False, (f"命令的 [...] 子命令含变更动词 {embedded[0]}，"
+                       "不按只读直达，将走审批。")
+    for segment in segments[1:]:
+        parts = segment.split(None, 1)
+        action = parts[0].lower() if parts else ""
+        if action not in PIPE_FILTERS:
+            return False, (f"管道后「{segment}」不是只读过滤段"
+                           "（include/exclude/begin/count/section），"
+                           "不按只读直达，将作为变更走审批由管理员确认。")
+        if action != "count" and (len(parts) < 2 or not parts[1].strip()):
+            return False, f"管道过滤段「{action}」缺少匹配内容，请补上关键词。"
+    return True, ""
+
+
 def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[bool, str]:
     """校验只读命令，允许 display/show 的安全管道过滤段。
 
@@ -659,9 +903,12 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
         return False, "命令为空"
     if len(cmd) > MAX_COMMAND_LEN:
         return False, f"命令过长（上限 {MAX_COMMAND_LEN} 字符）"
-    level, reason = symbol_risk(cmd)
+    level, reason = symbol_risk(cmd, vendor)
     if level == "catastrophic":
         return False, reason
+    ros = _validate_ros_readonly(cmd, vendor)
+    if ros is not None:
+        return ros
     if level:
         return False, f"该命令含语法风险（{reason}）不按只读直达，将走审批。"
     segments = split_pipe_segments(cmd)
@@ -708,11 +955,15 @@ def _command_candidates(line: str) -> list[str]:
     return [c.strip() for c in candidates if c.strip()]
 
 
-def catastrophic_command_label(command: str | None) -> str | None:
+def catastrophic_command_label(command: str | None,
+                               vendor: str | None = None) -> str | None:
     """灾难级判定（硬拦截）：仅不可逆毁灭性命令。注释/描述/过滤词不触发。"""
     line = (command or "").strip()
     if not line or line.lower().startswith(("description", "remark", "banner")):
         return None
+    ros_label = _ros_catastrophic_label(line, vendor)
+    if ros_label:
+        return ros_label
     for candidate in _command_candidates(line):
         if candidate.lower().startswith(("description", "remark", "banner")):
             continue
@@ -722,10 +973,91 @@ def catastrophic_command_label(command: str | None) -> str | None:
     return None
 
 
-def dangerous_command_label(command: str | None) -> str | None:
+def dangerous_command_label(command: str | None,
+                            vendor: str | None = None) -> str | None:
     """兼容旧名（配置下发共用）：v1.7 起仅灾难级返回标签并硬拦截；
     重启/删普通文件等高风险不再返回，改走高风险审批。"""
-    return catastrophic_command_label(command)
+    return catastrophic_command_label(command, vendor)
+
+
+def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
+    """RouterOS 风险分级（与现有四级口径一致）；非 RouterOS 形态返回 None。
+
+    catastrophic：reset-configuration/format-drive（硬拦截）；
+    high：重启/关机、删用户、关远程管理、导入配置/备份恢复/系统
+      升级、执行脚本、删文件，以及 fabric 相关变更（bridge port/
+      bridge vlan、l2mtu、fec-mode、pfc/qos、hw-offload、vlan-filtering）
+      ——高速交换机上这类改动可能整机转发中断或锁死管理，批准二次确认；
+    medium：常规 set/add/remove/enable/disable/move/unset；
+    low：菜单导航、comment、identity 名称、时钟、计数器清零。
+    """
+    parsed = parse_ros_command(split_pipe_segments(cmd)[0], vendor)
+    if parsed is None:
+        return None
+    label = _ros_catastrophic_label(cmd, vendor)
+    if label:
+        return "catastrophic", f"灾难级命令 {label}，硬拦截不进入审批"
+    path = parsed["path"]
+    verb = parsed["verb"]
+    args_low = _ros_strip_quoted(parsed["args"]).lower()
+    bare_low = _ros_strip_quoted(cmd).lower()
+    if parsed["menu_only"] or verb == "":
+        return "low", "菜单导航，只切换 RouterOS 菜单上下文，不改配置"
+    if verb == "script":
+        return "high", "RouterOS 脚本执行，可能批量改配置，批准时确认脚本内容"
+    embedded = [v for v in _ros_embedded_verbs(cmd) if v in ROS_CHANGE_VERBS]
+    if embedded and verb in ROS_READONLY_VERBS:
+        return "high", f"命令的 [...] 子命令含变更动词 {embedded[0]}，并非只读"
+    if verb in ("reboot", "shutdown"):
+        return "high", "重启/关闭设备，业务会中断直至恢复"
+    if path[:1] == ["user"] and verb in ("remove", "disable", "set"):
+        return "high", "删除/禁用/修改登录用户，可能把自己锁在设备外"
+    if path[:2] == ["ip", "service"] and verb in ("disable", "set", "remove"):
+        return "high", "修改远程管理服务（ssh/winbox/api 等），可能锁死管理通道"
+    if verb in ("import", "load") or path[:2] == ["system", "backup"] \
+            and verb in ("load",):
+        return "high", "导入配置/恢复备份，将覆盖现网配置"
+    if path[:2] == ["system", "package"] and verb in (
+            "upgrade", "downgrade", "install", "uninstall"):
+        return "high", "系统软件包升级/安装，涉及重启与版本变更"
+    if path[:2] == ["system", "script"] and verb == "run" or verb == "execute":
+        return "high", "执行设备端脚本，可能批量改配置"
+    if path[:1] == ["file"] and verb == "remove":
+        return "high", "删除设备文件，删错可能影响启动或回滚"
+    if verb == "fetch":
+        return "high", "从外部地址抓取文件到设备，批准时确认来源与目标文件"
+    # fabric 相关：bridge 转发面与高速口物理/QoS 参数
+    fabric_path = path[:3] in (["interface", "bridge", "port"],
+                               ["interface", "bridge", "vlan"]) \
+        or "qos" in path or path[:2] == ["interface", "bonding"]
+    fabric_param = re.search(
+        r"(l2mtu|fec-mode|pfc|priority-flow-control|hw-offload|"
+        r"vlan-filtering|tx-flow-control|rx-flow-control)\s*=", args_low)
+    if verb in ROS_CHANGE_VERBS and (fabric_path or fabric_param):
+        return "high", ("fabric 相关变更（bridge port/vlan、l2mtu、"
+                        "fec-mode、pfc/qos 等），可能影响整机转发，"
+                        "批准时二次确认影响范围")
+    if path == ["interface", "bridge"] and verb in ROS_CHANGE_VERBS:
+        return "high", "修改 bridge 本体（vlan-filtering/协议模式等），可能影响整机转发"
+    if verb == "comment" or verb == "reset-counters":
+        return "low", "影响面小的变更，可回退"
+    if verb == "set" and path[:2] in (["system", "identity"],
+                                      ["system", "clock"],
+                                      ["system", "note"]) :
+        return "low", "影响面小的变更，可回退"
+    if verb == "set" and re.fullmatch(
+            r"(\[[^\]]*\]|\S+)?\s*comment\s*=\S*", args_low.strip()):
+        return "low", "仅修改注释，可回退"
+    if verb == "quit":
+        return "low", "退出 RouterOS 会话，不改配置"
+    if verb in ROS_READONLY_VERBS:
+        # 走到这里说明只读校验未放行（如 print file= 写文件）
+        if re.search(r"(?:^|\s)file=", bare_low):
+            return "medium", "把输出写入设备文件，可能覆盖已有文件"
+        return "medium", "RouterOS 查看类命令含风险参数，批准前核对"
+    if verb in ROS_CHANGE_VERBS:
+        return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
+    return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
 
 
 def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str]:
@@ -738,10 +1070,10 @@ def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str
         return "catastrophic", "命令为空"
     if validate_readonly_command(cmd, vendor)[0]:
         return "none", "只读命令"
-    label = catastrophic_command_label(cmd)
+    label = catastrophic_command_label(cmd, vendor)
     if label:
         return "catastrophic", f"灾难级命令 {label}，硬拦截不进入审批"
-    level, reason = symbol_risk(cmd)
+    level, reason = symbol_risk(cmd, vendor)
     if level == "catastrophic":
         return level, reason
     for candidate in _command_candidates(cmd):
@@ -755,6 +1087,9 @@ def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str
             (seg.lower().split(None, 1)[0] if seg else "") not in PIPE_FILTERS
             for seg in segments[1:]):
         return "high", "管道后接非只读过滤段，可能执行第二条命令或写文件"
+    ros_risk = _ros_risk_level(cmd, vendor)
+    if ros_risk is not None:
+        return ros_risk
     low = cmd.lower()
     base, _neg = _strip_negation(cmd)
     if low.startswith(_LOW_RISK_PREFIXES) or base.lower().startswith(
@@ -832,15 +1167,28 @@ def _view(kind: str, target: str = "", prompt: str = "",
     if target and kind in ("interface", "vlan", "ospf", "bgp", "acl",
                            "user-interface", "line", "other-config"):
         label = f"{label}（{target}）"
+    if kind == "user" and target.startswith("/"):
+        # RouterOS 菜单上下文：无视图层级，kind 仍为 user（传输层
+        # 视图校验/残留视图恢复都按 user 处理），target 记菜单路径。
+        label = f"用户视图（RouterOS {target}）"
     return {"kind": kind, "target": target or "", "label": label,
             "prompt": prompt or "", "parent": parent or ""}
 
 
 def view_from_prompt(prompt: str, vendor: str | None = None) -> dict:
-    """根据四厂商提示符判定当前视图。无法识别时返回 unknown，不猜。"""
+    """根据各厂商提示符判定当前视图。无法识别时返回 unknown，不猜。
+
+    RouterOS 提示符 [admin@CRS804] /interface/bridge> 无视图层级，
+    返回 kind=user、target=当前菜单路径（根菜单 target 为空）。
+    """
     text = str(prompt or "").strip()
     if not text:
         return _view("unknown")
+    ros = re.fullmatch(
+        r"\[[^\]@\s]+@[^\]\s]+\]\s*(?:<SAFE>\s*)?(/[^\s>]*)?\s*>?", text)
+    if ros:
+        return _view("user", (ros.group(1) or "").rstrip("/") or "",
+                     prompt=text)
     bracket = re.fullmatch(r"<([^>\r\n]{1,80})>", text)
     if bracket:
         return _view("user", prompt=text)
@@ -924,6 +1272,17 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
     """若命令是视图导航，返回执行后视图；否则 None。"""
     cmd = (command or "").strip()
     low = cmd.lower()
+    if family == "mikrotik":
+        # RouterOS 只有菜单上下文：菜单行切换 target，其余命令不迁移。
+        parsed = parse_ros_command(cmd, "mikrotik")
+        if parsed and parsed["menu_only"]:
+            if parsed["nav"] == "/":
+                return _view("user")
+            if parsed["nav"] == "..":
+                parent = str(current.get("target") or "").rsplit("/", 1)[0]
+                return _view("user", parent)
+            return _view("user", "/" + "/".join(parsed["path"]))
+        return None
     if low in ("system-view", "sys", "configure terminal", "conf t",
                "configure", "config terminal"):
         return _view("system")
@@ -998,12 +1357,19 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
 
 
 def required_views(command: str, vendor: str | None = None) -> tuple[set[str] | None, str]:
-    """常见命令所需视图。None 表示未内置规则，不误拦只提示。"""
+    """常见命令所需视图。None 表示未内置规则，不误拦只提示。
+
+    RouterOS 路径式命令自带菜单上下文、无视图层级，返回
+    (None, 说明)：序列规范化走 mikrotik 专用路径不补导航，
+    其他调用方按「无视图要求」处理。
+    """
     raw = (command or "").strip()
     base, _negated = _strip_negation(raw)
     low = base.lower()
     vendor = normalize_vendor(vendor)
 
+    if vendor in MIKROTIK_VENDORS or parse_ros_command(raw, vendor):
+        return None, "RouterOS 路径式命令自带上下文，无视图层级"
     if validate_readonly_command(raw, vendor)[0]:
         return None, "只读命令"
     if low in ("save", "save force", "write", "write memory",
@@ -1103,14 +1469,20 @@ def required_views(command: str, vendor: str | None = None) -> tuple[set[str] | 
 
 
 def _enter_system_command(family: str) -> str:
+    if family == "mikrotik":
+        return ""  # RouterOS 无系统视图，绝不插入导航
     return "configure terminal" if family == "ios" else "system-view"
 
 
 def _exit_all_command(family: str) -> str:
+    if family == "mikrotik":
+        return ""
     return "end" if family == "ios" else "return"
 
 
 def _exit_one_command(family: str) -> str:
+    if family == "mikrotik":
+        return ""
     return "exit" if family == "ios" else "quit"
 
 
@@ -1267,6 +1639,10 @@ def _inverse_command(command: str, family: str,
 def build_rollback_sequence(items: list[dict], family: str,
                             vendor: str | None = None) -> tuple[list[dict], list[str]]:
     """根据已规范化序列生成回退提案；无法自动反推的行明确标注。"""
+    if family == "mikrotik":
+        # RouterOS 回退在 _normalize_ros_sequence 内生成（无导航插入）；
+        # 直调此处不编造 system-view/return 序列。
+        return [], ["RouterOS 回退需人工确认原配置（建议变更前 /export 备份）。"]
     rollback: list[dict] = []
     notes: list[str] = []
     # 逆序处理变更行；导航行本身不回退，保存/只读/未知行不编造逆命令。
@@ -1367,6 +1743,187 @@ def build_rollback_sequence(items: list[dict], family: str,
     return rollback, notes + ["回退序列自动补全未完全成功，提案前请人工核对视图。"]
 
 
+def _ros_inverse(command: str) -> str:
+    """RouterOS 可靠逆命令：仅 enable/disable 与 disabled=yes/no 互换。
+
+    add/set 的逆形态依赖原值（remove [find ...] 可能误删多条），
+    拿不准不编造，返回空并由回退说明标注人工核对（与现有口径一致）。
+    """
+    parsed = parse_ros_command(command, "mikrotik")
+    if not parsed:
+        return ""
+    verb, args = parsed["verb"], parsed["args"].strip()
+    prefix = "/" + "/".join(parsed["path"]) if parsed["path"] else ""
+    if verb in ("enable", "disable") and args:
+        inverse = "disable" if verb == "enable" else "enable"
+        return f"{prefix}/{inverse} {args}" if prefix else f"{inverse} {args}"
+    if verb == "set":
+        match = re.search(r"\bdisabled=(yes|no)\b", args)
+        if match:
+            flipped = "no" if match.group(1) == "yes" else "yes"
+            new_args = args[:match.start()] + f"disabled={flipped}" \
+                + args[match.end():]
+            return f"{prefix}/set {new_args.strip()}" if prefix \
+                else f"set {new_args.strip()}"
+    return ""
+
+
+def _normalize_ros_sequence(cleaned, warnings, target_interface,
+                            target_context, verification_commands,
+                            build_rollback, config_mode,
+                            skipped_lines) -> dict:
+    """RouterOS 序列规范化：原样保留逐行，绝不插入 system-view/return
+    等导航，不拆乱菜单行 + 相对 add/set 行的导出形态。"""
+    items: list[dict] = []
+    current = _view("user")
+    for command in cleaned:
+        # 相对行（菜单行后的 add/set/...）结合当前菜单上下文判定
+        # 风险：/interface bridge vlan 菜单下的 add 是 fabric 变更，
+        # /system 菜单下的 reset-configuration 是灾难级。
+        parsed = parse_ros_command(command, "mikrotik")
+        effective = command
+        if parsed and not parsed["absolute"] and parsed["verb"] \
+                and current.get("target"):
+            effective = current["target"] + "/" + command
+        detail = classify_command_detail(effective, "mikrotik")
+        if detail["classification"] == "dangerous":
+            return {"ok": False, "kind": "blocked",
+                    "classification": "dangerous",
+                    "reason": f"第 {len(items) + 1} 行被拦截：{detail['reason']}",
+                    "items": items, "warnings": warnings,
+                    "suggested_sequence": [], "can_approve": False,
+                    "blocked_command": command,
+                    "risk_level": "catastrophic",
+                    "risk_label": RISK_LABELS["catastrophic"],
+                    "skipped_lines": skipped_lines or []}
+        transition = navigation_transition(command, current, "mikrotik")
+        before = current
+        after = transition or current
+        items.append({
+            "index": len(items) + 1,
+            "command": command,
+            "effective_command": effective,
+            "view_before": deepcopy(before),
+            "view_after": deepcopy(after),
+            "view_label": before.get("label") or "用户视图",
+            "classification": detail["classification"],
+            "risk_level": detail.get("risk_level") or "none",
+            "risk_label": detail.get("risk_label") or "",
+            "risk_reason": detail.get("risk_reason") or "",
+            "context_missing": False,
+            "auto_completed": False,
+            "is_navigation": transition is not None,
+            "source": "submitted",
+            "status": "pending",
+            "output": "",
+            "error_classification": {},
+        })
+        current = after
+    if any(re.match(r"(?i)(display|show|system-view|configure)\b", c)
+           for c in cleaned):
+        warnings.append("序列含 display/show/system-view 等非 RouterOS "
+                        "语法，RouterOS 设备会报错，请改路径式 print/set 命令。")
+    classifications = {item["classification"] for item in items}
+    classification = "change" if "change" in classifications else "readonly"
+    summary = next((item["command"] for item in items
+                    if item["classification"] == "change"
+                    and not item["is_navigation"]), cleaned[0])
+    # 回退：仅可靠逆命令建单，其余逐行标注人工核对
+    rollback, rollback_notes = [], []
+    if build_rollback and classification == "change":
+        for item in reversed(items):
+            if item["classification"] != "change" or item["is_navigation"]:
+                continue
+            inverse = _ros_inverse(item.get("effective_command")
+                                   or item["command"])
+            if not inverse:
+                rollback_notes.append(
+                    f"「{item['command']}」无法自动生成可靠回退命令，"
+                    "需人工确认原配置后回退（建议变更前先 /export 备份）。")
+                continue
+            detail = classify_command_detail(inverse, "mikrotik")
+            rollback.append({
+                "index": len(rollback) + 1,
+                "command": inverse,
+                "view_before": _view("user"),
+                "view_after": _view("user"),
+                "view_label": "用户视图",
+                "classification": "change",
+                "risk_level": detail.get("risk_level") or "medium",
+                "risk_label": detail.get("risk_label") or "",
+                "risk_reason": detail.get("risk_reason") or "",
+                "context_missing": False,
+                "auto_completed": False,
+                "is_navigation": False,
+                "source": "rollback",
+                "status": "pending",
+                "output": "",
+                "error_classification": {},
+            })
+    verification = []
+    for command in verification_commands or []:
+        command = str(command or "").strip()
+        if not command:
+            continue
+        ok, reason = validate_readonly_command(command, "mikrotik")
+        if not ok:
+            warnings.append(f"校验命令「{command}」不是只读命令，已忽略：{reason}")
+            continue
+        verification.append(command)
+    if classification == "change" and not verification:
+        for item in items:
+            parsed = parse_ros_command(
+                item.get("effective_command") or item["command"], "mikrotik")
+            if not parsed or parsed["verb"] not in ROS_CHANGE_VERBS:
+                continue
+            check = {("interface", "bridge", "vlan"):
+                     "/interface/bridge/vlan/print",
+                     ("interface", "bridge", "port"):
+                     "/interface/bridge/port/print"}.get(
+                         tuple(parsed["path"]))
+            if check:
+                verification.append(check)
+                warnings.append(
+                    f"已自动加执行后校验「{check}」，批准执行完会核对生效情况。")
+                break
+    # 影响范围：interface= 参数与 ethernet 目标口
+    interfaces: list[str] = []
+    for item in items:
+        for name in re.findall(r"(?i)(?:^|\s)interface=([^\s,\]]+)",
+                               item["command"]):
+            if name not in interfaces:
+                interfaces.append(name)
+        parsed = parse_ros_command(item["command"], "mikrotik")
+        if parsed and parsed["path"][:2] == ["interface", "ethernet"] \
+                and parsed["verb"] in ROS_CHANGE_VERBS:
+            target = parsed["args"].split()[0] if parsed["args"].split() else ""
+            if target and "=" not in target and not target.startswith("[") \
+                    and target not in interfaces:
+                interfaces.append(target)
+    impact = {}
+    if interfaces:
+        impact = {"interfaces_label": "、".join(interfaces),
+                  "interface_count": len(interfaces),
+                  "summary": f"影响 {len(interfaces)} 个接口："
+                             + "、".join(interfaces)}
+    overall_risk = max_risk(items)
+    return {
+        "ok": True, "kind": "pending" if classification == "change" else "readonly",
+        "classification": classification, "reason": "",
+        "risk_level": overall_risk,
+        "risk_label": RISK_LABELS.get(overall_risk, ""),
+        "can_approve": classification == "change",
+        "config_mode": bool(config_mode),
+        "skipped_lines": skipped_lines or [],
+        "vendor": "mikrotik", "family": "mikrotik",
+        "target_interface": target_interface,
+        "target_context": target_context,
+        "summary_command": summary, "items": items, "warnings": warnings,
+        "rollback_sequence": rollback, "rollback_notes": rollback_notes,
+        "verification_commands": verification, "impact": impact,
+    }
+
+
 def normalize_sequence(commands, vendor: str | None = None,
                        target_interface: str = "", target_context: str = "",
                        verification_commands=None, _build_rollback: bool = True,
@@ -1397,11 +1954,14 @@ def normalize_sequence(commands, vendor: str | None = None,
             warnings.append(f"注释行未纳入执行序列：{command}")
             continue
         # 分号/&& 拼接拆成逐行，审批卡逐行展示，不再整条硬拦截；
-        # description 等文本命令参数中的符号不拆。
+        # description 等文本命令参数中的符号不拆，引号内符号不拆
+        # （RouterOS comment="a;b"）；RouterOS 的 &&/|| 是 where
+        # 逻辑符，只按分号拆。
         if not command.lower().startswith(
                 ("description", "remark", "banner", "header", "alias ")):
-            parts = [part.strip() for part in
-                     re.split(r";|&&|\|\|", command) if part.strip()]
+            ros = normalize_vendor(vendor) in MIKROTIK_VENDORS \
+                or command.startswith("/")
+            parts = _split_joined(command, ros=ros)
             if len(parts) > 1:
                 warnings.append(
                     f"拼接命令已拆成 {len(parts)} 行逐行审批：{command}")
@@ -1424,6 +1984,13 @@ def normalize_sequence(commands, vendor: str | None = None,
 
     vendor = normalize_vendor(vendor)
     family = syntax_family(vendor, cleaned)
+    if family == "mikrotik":
+        return _normalize_ros_sequence(
+            cleaned, warnings,
+            str(target_interface or "").strip(),
+            str(target_context or "").strip(),
+            verification_commands, _build_rollback, config_mode,
+            skipped_lines)
     # v2.1：逐口展开的相同配置合并为端口组/range（98 行 → 5 行）
     cleaned, compress_notes = _compress_port_groups(cleaned, vendor)
     warnings.extend(compress_notes)
@@ -1669,6 +2236,8 @@ _CONFIG_PREFIXES = (
     "copy ", "startup", "boot-loader", "password", "set ", "protocol",
     "transport", "idle-timeout", "screen-length", "history-command",
     "user privilege", "service-scheme", "domain-name", "port-group",
+    # RouterOS /export 形态：菜单行（/interface bridge port）+ 相对行
+    "/", "add ", "remove ", "enable ", "disable ", "unset ", "move ",
 )
 _HEADER_PATTERNS = [
     re.compile(r"(?i)^!?\s*software version"),
@@ -1681,7 +2250,8 @@ _HEADER_PATTERNS = [
     re.compile(r"(?i)^(sysname|hostname)\s+\S+\s*$"),  # 保留，见下
 ]
 _PROMPT_RE = re.compile(
-    r"^(?:<[^>\r\n]{1,80}>|\[[^\]\r\n]{1,100}\]|"
+    r"^(?:\[[^\]@\s]+@[^\]\s]+\]\s*(?:<SAFE>\s*)?(?:/[^\s>]*)?\s*>\s*|"
+    r"<[^>\r\n]{1,80}>|\[[^\]\r\n]{1,100}\]|"
     r"[\w.\-]{1,80}(?:\([^)]{1,40}\))?[>#])\s*")
 _LINE_NO_RE = re.compile(r"^\d{1,5}\s*[.)、:：]\s+|^\d{1,5}\s{2,}(?=[A-Za-z])")
 _APPLY_WORDS = ("应用", "下发", "执行", "刷进去", "刷入", "配置到", "配到",
@@ -1731,10 +2301,11 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
         if re.match(r"(?i)^(display|show)\s+", command):
             skipped.append({"line": stripped, "reason": "查看命令（回显来源），非配置"})
             continue
-        # 【待填:…】占位行是合法提案行（批准时拦截），不按中文文本行跳过
+        # 【待填:…】占位行是合法提案行（批准时拦截），不按中文文本行跳过；
+        # 引号内中文（RouterOS comment="上联口"）同样是合法参数值。
         has_cjk = bool(re.search(
             r"[\u4e00-\u9fff]",
-            re.sub(r"【待填:[^】]+】", "", command)))
+            _ros_strip_quoted(re.sub(r"【待填:[^】]+】", "", command))))
         if has_cjk and not low.startswith(
                 ("description", "remark", "sysname", "hostname", "banner",
                  "header", "alias ", "local-user", "username")):
@@ -1746,7 +2317,10 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
             config_like += 1
     detected = ""
     joined = "\n".join(commands).lower()
-    if re.search(r"(?m)^(sysname|system-view|user-interface|"
+    if re.search(r"(?m)^/(interface|ip|ipv6|system|user|routing|queue|"
+                 r"tool|export)\b", joined):
+        detected = "mikrotik"
+    elif re.search(r"(?m)^(sysname|system-view|user-interface|"
                  r"interface (gigabitethernet|xgigabitethernet)\d+/\d+/)", joined):
         detected = "huawei" if re.search(r"interface \w+0/0/", joined) else "h3c"
         if "sysname" in joined and not re.search(r"interface \w+0/0/", joined):
@@ -1757,6 +2331,8 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
     is_config = len(commands) >= 3 and config_like >= max(2, len(commands) * 0.5)
     if len(commands) >= 2 and re.search(
             r"(?im)^(interface|vlan|aaa|user-interface|ospf|acl)\b", joined):
+        is_config = True
+    if len(commands) >= 2 and detected == "mikrotik":
         is_config = True
     return {"commands": commands, "skipped": skipped,
             "detected_vendor": detected, "is_config": bool(is_config),

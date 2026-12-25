@@ -1,4 +1,9 @@
-"""各厂商只读巡检命令模板。全部为 display/show 类只读命令。"""
+"""各厂商只读巡检命令模板。
+
+华为/华三/锐捷/思科为 display/show 类只读命令；MikroTik RouterOS
+为路径式 print/export 只读命令（无视图层级，命令自带菜单上下文）。
+全部模板命令必须通过 command_policy.validate_readonly_command。
+"""
 
 VENDORS = {
     "huawei": {
@@ -83,6 +88,28 @@ VENDORS = {
             "arp": "show ip arp",
             "mac": "show mac address-table",
             "config": "show running-config",
+        },
+    },
+    "mikrotik": {
+        "label": "MikroTik RouterOS",
+        # netmiko 官方支持的 device_type（PLATFORMS 页列 mikrotik_routeros）
+        "netmiko_type": "mikrotik_routeros",
+        "commands": {
+            "version": "/system/resource/print",
+            "cpu": "/system/resource/cpu/print",
+            "memory": "/system/resource/print",
+            "interfaces": "/interface/print",
+            "routes": "/ip/route/print",
+            "log": "/log/print",
+            "lldp": "/ip/neighbor/print",
+            "environment": "/system/health/print",
+            "traffic": "/interface/print stats",
+            "optical": "/interface/ethernet/print",
+            "dhcp": "/ip/dhcp-server/print",
+            "stp": "/interface/bridge/print",
+            "arp": "/ip/arp/print",
+            "mac": "/interface/bridge/host/print",
+            "config": "/export",
         },
     },
     "unknown": {

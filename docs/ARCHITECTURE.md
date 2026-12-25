@@ -539,3 +539,113 @@ v2c/v3 authPriv 编解码、四厂商 OID 映射、双通道回退与 via 标注
 `app/updater.py` 检查远程版本/摘要，`scripts/self_update.py`
 独立进程复用 `scripts/upgrade.py` 快照/拉取/回滚后拉起服务
 （NSSM `sc start` 或 run.py），状态写 `data/update-state.json`。
+
+## v3.0 目标+拓扑架构：从单设备到集群
+
+v3.0 把纳管对象从「一台网络设备」扩到「目标+拓扑」：Agent 面对的
+不再是孤立机器，而是一个带画像的目标（设备/主机/集群），规划时
+能看到成员、链路与服务状态。典型场景是 AI 算力集群（如四台
+DGX Spark + 高速交换机跑 TP=4 推理服务），但目标层本身与具体
+硬件无关，普通 Linux 主机与既有网络设备同样适用。单机形态不变：
+仍是一个 Python 进程 + SQLite，无外部服务依赖。
+
+### 三类纳管对象（app/targets.py）
+
+| 类型 | 表 | 说明 |
+|---|---|---|
+| 网络设备 `device` | `devices`（既有台账） | 交换机/路由器，SSH/Console/SNMP 通道不变；集群的高速交换机也是台账里的一台设备 |
+| Linux 主机 `host` | `hosts` | SSH shell 通道（`app/host_transport.py`）：管理 IP/端口/用户、密码 Fernet 加密永不回显或本机私钥路径、角色 head/worker/standalone、分组、画像快照 `profile_json` |
+| 集群 `cluster` | `clusters` + `cluster_members` | 逻辑对象：多台主机（head/worker，各带双路径 fabric IP）+ 高速交换机（`switch_device_id` 引设备台账）+ 推理服务（`service_json`：engine/model/image/port/container）绑定成一个目标 |
+
+`list_targets()` 把三类对象汇成统一目标清单，`resolve_target()`
+统一解析 `{type, id, name, row}`，工具层与审批事务只认这一层
+抽象，不各自拼台账。凭证口径与设备一致：密码加密落库、永不
+回显；只读角色可看台账与画像，增删改需管理员（main 层拦截）；
+主机 SSH 主机密钥 TOFU 校验复用 `devices.hostkeys`。
+
+### 集群画像
+
+画像是「已采集事实的汇总」，只汇总不编造：
+
+- **主机画像**（`host_transport.collect_host_profile` /
+  `parse_host_profile`）：OS、GPU、内存、磁盘、接口（含 MTU 与
+  地址）、RDMA 设备与 RoCE GID 等只读采集结果，落
+  `hosts.profile_json` + `profile_at` 时间戳。
+- **集群画像**（`targets.build_cluster_profile`）：节点清单
+  （角色/管理 IP/fabric IP/状态/GPU/内存/接口/RDMA/GID）、
+  fabric 概览（链路状态与 MTU、交换机；速率/RoCE 实测以集群
+  巡检为准，画像不冒充实测）、推理服务状态。
+- **上下文注入**：`cluster_context_text()` / `host_context_text()`
+  把画像渲染成事实清单注入 Agent 上下文——只给事实，不含流程
+  脚本；模型据此判断已有什么、还缺什么。画像带采集时间，过期
+  事实应明示并可重新采集，不拿旧画像当现状。
+- **目标经验**：命令成败按目标沉淀（`record_target_experience`），
+  与设备经验记忆同口径：已验证路径复用、已证伪写法避开、新证据
+  可推翻。
+
+### 跨目标分阶段审批事务
+
+单设备变更仍走既有序列审批（`command_approvals`）；跨多个目标的
+变更（如四台节点 + 交换机协同改 fabric/起服务）走分阶段审批事务
+（`approval_transactions`）：一张事务单含阶段数组 `stages_json`
+（每阶段：目标/动作/预期/验证/风险/状态/输出），状态机
+`pending|partial|executing|executed|failed|rejected|expired|cancelled`，
+`progress_json` 实时进度、`summary_json` 完成汇总，`rollback_of`
+标记回退单来源，`cancel_requested` 支持执行中请求取消。
+
+口径与单设备审批一致、只是粒度升到事务：整单先审后执，阶段按序
+执行、失败即停且后续阶段不执行；高风险阶段批准时二次确认；
+灾难级动作硬拦截可见；回退只生成新的待审批事务单、不自动执行；
+整单成败以变更阶段结果与验证证据为准，证据不足说无法判定，
+不误报失败。主机命令分级在 `host_transport.classify_host_command`：
+只读动词/子命令白名单逐段分类，管道/重定向/复合命令任一段为
+变更则整条按变更处理；高风险（重启/停服务/改 IP/删镜像模型/
+fabric 参数）走审批+二次确认；灾难级（格式化/删根目录/dd 写
+裸设备）硬拦截。网络设备侧继续用 `command_policy` 单一事实源，
+两类目标的分级口径互不替代、各自封闭。
+
+### 工具层
+
+Agent 工具从「单设备」扩到「目标」粒度，红线不变：只有只读工具
++ 提案工具，没有任何直接写目标的工具。
+
+- 只读：列目标、查主机/集群画像、跑只读命令（设备走既有白名单，
+  主机走 `validate_host_readonly`）、查拓扑与服务状态、搜知识库。
+  只读结果带关键字段与错误分类回喂模型，报错由模型自己换路，
+  平台不预设探索顺序与次数。
+- 提案：单目标变更建序列审批单，跨目标变更建分阶段事务单；
+  提案只建单不执行，批准后才逐阶段执行并跑验证，进度与汇总
+  同步回对话区与审批队列。
+- Mock 与真机同路径：演示主机/集群（`seed_demo_cluster`：4 台
+  Mock Spark + 1 台 Mock MikroTik 高速交换机）与真实目标共用
+  transport 与分级代码，演示结论不冒充真机结论。
+
+### 知识注入（app/cluster_knowledge.py）
+
+v3.0 内置 AI 算力集群参考知识 12 条（四机组网与双路径 RoCE、
+交换机桥/巨帧/FEC、PFC/ECN 判据、netplan/ARP、ib_write_bw
+验证标准、NCCL/Gloo 环境变量、Qwen3.5-397B NVFP4 内存账、
+SGLang 已验证配置、三条硬坑、vLLM 备选与限制、验收判据顺序、
+测速 sanity），素材源自四机组网方案与 2026-12-23 部署增补，
+明确标注**社区实测快照、非官方 turnkey**。
+
+注入方式：`seed_builtin_knowledge()` 幂等写入既有 `kb_entries`
+（`source='builtin-v300'`，按 title+source 去重，已存在含用户
+编辑/忽略过的一律跳过不覆盖），以 `published` 状态入库、
+`published_at` 口径与 `knowledge.publish_entry` 一致；语义字段
+（root_cause/solution/commands/tags）映射到现有列
+（feature/resolution/evidence），不改表结构。入库后与手册、
+个人经验走同一检索（`knowledge.search_entries` / `kb.search`），
+Agent 引用时来源明示。条目内容是事实与判据，不是任务配方：
+不写强制步骤流程，具体怎么做由模型结合画像与现场回显判断。
+
+### 薄 harness 原则（v2.5 定版，v3.0 延续）
+
+意图理解与规划归接入的大模型，平台只做薄 harness 与护栏：
+上下文注入（目标画像、经验、知识引用）、工具、命令分级与审批、
+成败判定、错误回喂、经验记忆。不得用行为脚本、固定探索流程、
+任务配方库或计划模板把模型框笨；清单外需求与清单内走同一条
+通用路径。验收标准不变：大模型能理解的，Agent 也应该理解，
+并且能够规划执行——同一问题直接问大模型能答、在 Agent 里答
+不出来，即判定为平台包装在稀释模型能力。目标层与知识注入的
+作用是给模型喂清事实（拓扑、画像、判据），不是替模型做决定。

@@ -204,7 +204,8 @@ class TestConvergenceBackstop(LlmFirstBase):
         result, calls = self.run_fake_model(responses, "配置一个新VLAN 888")
         # 第 3 次调用工具被收窄为仅 propose_command，且带收敛提示
         third_tools = [t["function"]["name"] for t in calls[2]["tools"]]
-        self.assertEqual(third_tools, ["propose_command"])
+        self.assertEqual(third_tools, ["propose_command",
+                                       "propose_transaction"])  # v3.0 收窄含事务提案
         self.assertTrue(any("收敛提示" in str(m.get("content"))
                             for m in calls[2]["messages"]))
         proposals = [t for t in result["tool_calls"]
@@ -315,7 +316,7 @@ class TestThinHarnessModes(LlmFirstBase):
         self.assertIn("EAP 中继", result["reply"])
         # 上下文完整：系统提示含设备上下文与通用原则，无计划模板步骤
         system = calls[0]["messages"][0]["content"]
-        self.assertIn("网络运维专家", system)
+        self.assertIn("运维专家", system)  # v3.0 角色扩至算力基础设施
         self.assertNotIn("执行计划", system)
         self.assertNotIn("步骤：", system)
 

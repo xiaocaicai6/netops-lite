@@ -25,6 +25,7 @@ VERDICT_LABELS = {"ok": "模拟通过", "suspicious": "可疑语法",
 
 _CN = {"huawei", "h3c"}
 _IOS = {"ruijie", "cisco"}
+_MIKROTIK = {"mikrotik", "routeros", "ros"}
 
 
 def _ok(reason="语法合法，模拟预期真机接受"):
@@ -125,8 +126,10 @@ def _generic_suspicious(cmd: str, low: str):
                     "真机必然报错，请填实参数")
     if cmd.count('"') % 2 == 1 or cmd.count("'") % 2 == 1:
         return _bad("命令含未闭合的引号")
-    # 中文字符出现在非文本类命令中多为粘贴说明误入
-    if re.search(r"[\u4e00-\u9fff]", cmd) and not low.startswith(
+    # 中文字符出现在非文本类命令中多为粘贴说明误入；引号内中文是
+    # 合法参数值（RouterOS comment="上联口"），先剥掉再判定。
+    if re.search(r"[\u4e00-\u9fff]", re.sub(r'"[^"]*"', '""', cmd)) \
+            and not low.startswith(
             ("description", "banner", "header", "remark", "alias")):
         return _bad("命令含中文字符（非 description/banner 文本），"
                     "疑似说明文字误入命令序列")
@@ -197,6 +200,9 @@ _H3C_ONLY = (
 
 
 def _judge_cn(vendor: str, cmd: str, low: str):
+    if low.startswith("/"):
+        return _bad("错厂商语法：路径式命令是 MikroTik RouterOS 语法，"
+                    "华为/华三应为 display/system-view 等")
     # ios 族语法误入 cn 设备
     ios_markers = [
         ("configure terminal", "思科/锐捷写法；华为/华三应为 system-view"),
@@ -324,6 +330,9 @@ _IOS_OK_PREFIXES = (
 
 
 def _judge_ios(vendor: str, cmd: str, low: str):
+    if low.startswith("/"):
+        return _bad("错厂商语法：路径式命令是 MikroTik RouterOS 语法，"
+                    "思科/锐捷应为 show/configure terminal 等")
     cn_markers = [
         ("system-view", "华为/华三写法；思科/锐捷应为 configure terminal"),
         ("sysname", "华为/华三写法；思科/锐捷应为 hostname"),
@@ -408,6 +417,81 @@ def _judge_ios(vendor: str, cmd: str, low: str):
     return _unknown()
 
 
+# ------------------------------------------------------------------ RouterOS
+
+_ROS_MENUS = {
+    "interface", "ip", "ipv6", "system", "user", "routing", "queue",
+    "tool", "file", "disk", "certificate", "radius", "snmp", "mpls",
+    "ppp", "caps-man", "container", "log", "port", "special-login",
+    "driver", "wireless", "wifi", "qos", "switch",
+}
+_ROS_WRONG_VENDOR = [
+    ("display ", "华为/华三只读命令；RouterOS 应为 /<菜单>/print"),
+    ("show ", "思科/锐捷只读命令；RouterOS 应为 /<菜单>/print"),
+    ("system-view", "华为/华三写法；RouterOS 无视图层级，路径自带上下文"),
+    ("configure terminal", "思科/锐捷写法；RouterOS 无视图层级"),
+    ("conf t", "思科/锐捷写法；RouterOS 无视图层级"),
+    ("undo ", "华为/华三撤销写法；RouterOS 用 remove/unset/disable"),
+    ("no ", "思科/锐捷撤销写法；RouterOS 用 remove/unset/disable"),
+    ("switchport", "思科/锐捷写法；RouterOS 用 /interface/bridge/port|vlan"),
+    ("port link-type", "华为写法；RouterOS 用 bridge port frame-types/pvid"),
+    ("port link-mode", "华三写法；RouterOS 用 bridge port frame-types/pvid"),
+    ("sysname", "华为/华三写法；RouterOS 应为 /system/identity/set name="),
+    ("hostname", "思科/锐捷写法；RouterOS 应为 /system/identity/set name="),
+    ("save", "华为写法；RouterOS 配置即时生效，备份用 /export 或 /system/backup/save"),
+]
+
+
+def _judge_mikrotik(cmd: str, low: str):
+    from ..command_policy import ROS_VERBS, parse_ros_command
+
+    for marker, hint in _ROS_WRONG_VENDOR:
+        if low == marker.strip() or low.startswith(marker):
+            return _bad(f"错厂商语法：{hint}")
+    if low in ("/", ".."):
+        return _ok("菜单导航语法合法")
+    parsed = parse_ros_command(cmd, "mikrotik")
+    if parsed is None:
+        return _unknown("模拟未覆盖该 RouterOS 命令形态，无法预演")
+    path, verb, args = parsed["path"], parsed["verb"], parsed["args"]
+    if path and path[0] not in _ROS_MENUS:
+        return _bad(f"RouterOS 无 /{path[0]} 菜单，预期真机报 bad command name")
+    if parsed["menu_only"]:
+        return _ok("菜单导航语法合法")
+    if verb == "script":
+        return _unknown("RouterOS 脚本模拟未覆盖，无法预演")
+    if not verb:
+        return _bad("命令缺动词（print/set/add/remove/...），"
+                    "预期真机报 syntax error")
+    if verb not in ROS_VERBS:
+        return _bad(f"未知动词 {verb}，预期真机报 bad command name")
+    # 参数级校验（只查拿得准的）
+    for match in re.finditer(r"(?i)\b(vlan-ids|pvid)=([0-9,\-]+)", args):
+        for token in match.group(2).split(","):
+            if "-" in token:
+                lo_s, _, hi_s = token.partition("-")
+                ids = [int(lo_s), int(hi_s)] if lo_s.isdigit() \
+                    and hi_s.isdigit() else []
+            else:
+                ids = [int(token)] if token.isdigit() else []
+            if any(not (1 <= vlan_id <= 4094) for vlan_id in ids):
+                return _bad(f"VLAN ID 越界：{token}（应为 1-4094）")
+    addr = re.search(r"(?i)(?:^|\s)address=([0-9.]+)/(\d+)", args)
+    if addr and (not _valid_ip(addr.group(1))
+                 or not (0 <= int(addr.group(2)) <= 32)):
+        return _bad(f"IP 地址/前缀不合法：{addr.group(1)}/{addr.group(2)}")
+    disabled = re.search(r"(?i)\bdisabled=(\S+)", args)
+    if disabled and disabled.group(1).strip('"').lower() not in (
+            "yes", "no", "true", "false"):
+        return _bad(f"disabled 应为 yes/no，收到：{disabled.group(1)}")
+    l2mtu = re.search(r"(?i)\bl2mtu=(\S+)", args)
+    if l2mtu and not l2mtu.group(1).isdigit():
+        return _bad(f"l2mtu 应为数字，收到：{l2mtu.group(1)}")
+    if verb in ("set", "add") and not args.strip():
+        return _bad(f"{verb} 缺参数")
+    return _ok("RouterOS 路径式命令语法合法，模拟预期真机接受")
+
+
 def judge_command(vendor: str, command: str) -> dict:
     """判定一条配置命令在目标厂商上的语法，返回
     {verdict: ok|suspicious|unknown, label, reason}。"""
@@ -419,10 +503,14 @@ def judge_command(vendor: str, command: str) -> dict:
     if generic:
         return generic
     vendor = (vendor or "unknown").strip().lower()
+    if vendor in _MIKROTIK:
+        return _judge_mikrotik(cmd, low)
     if vendor in _CN:
         return _judge_cn(vendor, cmd, low)
     if vendor in _IOS:
         return _judge_ios(vendor, cmd, low)
+    if low.startswith("/"):
+        return _judge_mikrotik(cmd, low)
     # 未知厂商：两族任一判 ok 则 ok，两族都可疑才可疑，否则未覆盖
     cn = _judge_cn("huawei", cmd, low)
     ios = _judge_ios("cisco", cmd, low)

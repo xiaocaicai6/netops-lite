@@ -659,7 +659,178 @@ def tool_propose_command(ctx, args) -> str:
         "approval": result.get("approval"),
     }, ensure_ascii=False)
 
+def tool_list_targets(ctx, args) -> str:
+    """列出全部纳管目标：网络设备 / Linux 主机 / 集群。"""
+    from . import targets
+    return json.dumps({"targets": targets.list_targets()},
+                      ensure_ascii=False)
+
+
+def tool_get_cluster_status(ctx, args) -> str:
+    """集群画像与服务状态（节点/fabric/推理服务），只读。"""
+    from . import cluster_ops, targets
+    cluster_id = args.get("cluster_id") or ctx.get("cluster_id")
+    if not cluster_id:
+        return json.dumps({"ok": False,
+                           "message": "未指定 cluster_id，先用 list_targets "
+                                      "确认集群"}, ensure_ascii=False)
+    try:
+        cluster = targets.get_cluster(cluster_id)
+        status = cluster_ops.service_status(
+            cluster_id, fernet_key=ctx.get("fernet_key"))
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"ok": False, "message": str(e)},
+                          ensure_ascii=False)
+    return json.dumps({"ok": True, "cluster": cluster,
+                       "service_status": status}, ensure_ascii=False)
+
+
+def tool_run_readonly_on_target(ctx, args) -> str:
+    """在指定目标（设备/主机）执行只读命令；集群目标需指明成员。
+
+    只读判定由服务端护栏执行：非只读返回拦截原因与改走审批的指引，
+    不静默吞掉。返回原始回显摘录与退出码（主机）。
+    """
+    from . import targets
+    from .host_transport import run_host_command, validate_host_readonly
+    target_type = str(args.get("target_type") or "")
+    target_id = args.get("target_id")
+    command = str(args.get("command") or "").strip()
+    if not command:
+        return json.dumps({"ok": False, "message": "命令为空"},
+                          ensure_ascii=False)
+    if target_type == "cluster":
+        return json.dumps({
+            "ok": False,
+            "message": "集群是逻辑对象，请对具体成员执行：target_type=host "
+                       "（节点）或 device（高速交换机），成员清单见 "
+                       "get_cluster_status"}, ensure_ascii=False)
+    try:
+        resolved = targets.resolve_target(target_type, target_id)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"ok": False, "message": str(e)},
+                          ensure_ascii=False)
+    if target_type == "host":
+        ok, reason = validate_host_readonly(command)
+        if not ok:
+            return json.dumps({
+                "ok": False, "kind": "blocked", "message": reason,
+                "guidance": "变更请用 propose_transaction 提交分阶段提案"
+                            "走审批，不要绕过"}, ensure_ascii=False)
+        row = resolved["row"]
+        try:
+            result = run_host_command(
+                row, command, targets.host_password(
+                    row, ctx.get("fernet_key")),
+                timeout=float(args.get("timeout_sec") or 120))
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"ok": False, "message": str(e)},
+                              ensure_ascii=False)
+        return json.dumps({
+            "ok": result["exit_code"] in (0, None),
+            "target_type": "host", "target_id": target_id,
+            "target_name": resolved["name"], "command": command,
+            "exit_code": result["exit_code"], "timeout": result["timeout"],
+            "output": result["output"][:8000]}, ensure_ascii=False)
+    # 设备：复用既有只读通道
+    return tool_run_readonly_command(
+        ctx, {"device_id": target_id, "command": command})
+
+
+def tool_propose_transaction(ctx, args) -> str:
+    """跨目标分阶段变更提案：建事务审批单，批准前不执行。"""
+    from . import transactions
+    stages = args.get("stages") or []
+    if isinstance(stages, str):
+        try:
+            stages = json.loads(stages)
+        except ValueError:
+            return json.dumps({"ok": False,
+                               "message": "stages 不是合法 JSON 数组"},
+                              ensure_ascii=False)
+    try:
+        result = transactions.create_transaction(
+            {"title": args.get("title") or "跨目标变更事务",
+             "goal": args.get("goal") or args.get("reason") or "",
+             "cluster_id": args.get("cluster_id") or ctx.get("cluster_id"),
+             "stages": stages},
+            username=ctx.get("username", ""),
+            role=ctx.get("role") or "readonly", source="agent")
+    except transactions.TransactionError as e:
+        return json.dumps({
+            "ok": False, "kind": "forbidden" if e.status == 403 else "error",
+            "message": e.detail,
+            "guidance": "用一句话说明影响与原因；参数问题修正后重新提案，"
+                        "不要编造目标或参数"}, ensure_ascii=False)
+    if result["kind"] == "blocked":
+        return json.dumps({
+            "ok": False, "kind": "blocked", "message": result["message"],
+            "guidance": "必须向用户说明拦了什么、为什么、如何改；"
+                        "灾难级平台无审批通道，不要假装执行"},
+            ensure_ascii=False)
+    txn = result["transaction"]
+    stage_text = "；".join(
+        f"阶段{s['index']}「{s['title']}」@{s['target_name']}"
+        f"（{s['risk_label']}）" for s in txn["stages"])
+    return json.dumps({
+        "ok": True, "kind": "pending",
+        "transaction_id": result["transaction_id"],
+        "approval_id": result["transaction_id"],
+        "risk_level": txn["risk_level"], "risk_label": txn["risk_label"],
+        "placeholders": result.get("placeholders") or [],
+        "stages": txn["stages"],
+        "message": (f"已提交跨目标审批事务 #{result['transaction_id']}"
+                    f"（{txn['risk_label']}）：{stage_text}。"
+                    "批准前不会执行，绝不能声称已执行；回答时一句话"
+                    "说清影响范围，不要逐行复述。")}, ensure_ascii=False)
+
+
+def tool_cluster_checks(ctx, args) -> str:
+    """集群只读核查：fabric / NCCL 环境 / 服务健康 / 测速，按需调用。"""
+    from . import cluster_ops
+    cluster_id = args.get("cluster_id") or ctx.get("cluster_id")
+    check = str(args.get("check") or "fabric")
+    if not cluster_id:
+        return json.dumps({"ok": False, "message": "未指定 cluster_id"},
+                          ensure_ascii=False)
+    try:
+        if check == "fabric":
+            result = cluster_ops.fabric_checks(
+                cluster_id, fernet_key=ctx.get("fernet_key"),
+                username=ctx.get("username", ""))
+        elif check == "nccl_env":
+            result = cluster_ops.nccl_env_check(
+                cluster_id, fernet_key=ctx.get("fernet_key"))
+        elif check == "health":
+            result = cluster_ops.service_health(
+                cluster_id, fernet_key=ctx.get("fernet_key"))
+        elif check == "benchmark":
+            result = cluster_ops.service_benchmark(
+                cluster_id, fernet_key=ctx.get("fernet_key"),
+                concurrency=int(args.get("concurrency") or 1))
+        elif check == "logs":
+            result = cluster_ops.service_logs(
+                cluster_id, fernet_key=ctx.get("fernet_key"),
+                lines=int(args.get("lines") or 100))
+        else:
+            return json.dumps({"ok": False,
+                               "message": f"未知核查类型 {check}（可选 "
+                                          "fabric/nccl_env/health/"
+                                          "benchmark/logs）"},
+                              ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"ok": False, "message": str(e)},
+                          ensure_ascii=False)
+    return json.dumps({"ok": True, "check": check, "result": result},
+                      ensure_ascii=False)
+
+
 TOOLS_IMPL = {
+    "list_targets": tool_list_targets,
+    "get_cluster_status": tool_get_cluster_status,
+    "run_readonly_on_target": tool_run_readonly_on_target,
+    "propose_transaction": tool_propose_transaction,
+    "cluster_checks": tool_cluster_checks,
     "list_devices": tool_list_devices,
     "get_device_status": tool_get_device_status,
     "run_readonly_command": tool_run_readonly_command,
@@ -740,15 +911,56 @@ TOOLS_SCHEMA = [
             "change_window_end": {"type": "string",
                 "description": "可选变更窗口止 HH:MM，如 06:00；窗外批准将被拒绝，挂单保留可改期"}},
             "required": ["device_id", "reason"]}}},
+    {"type": "function", "function": {
+        "name": "list_targets",
+        "description": "列出全部纳管目标：网络设备（device）、Linux 主机（host）、集群（cluster），含 id/名称/状态。跨目标任务先确认目标清单再规划",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "get_cluster_status",
+        "description": "读取集群画像与推理服务状态：节点清单与角色、fabric 链路、交换机、服务 engine/model/image/port 与各节点容器状态。只读，不重新采集",
+        "parameters": {"type": "object", "properties": {
+            "cluster_id": {"type": "integer", "description": "集群 id"}},
+            "required": ["cluster_id"]}}},
+    {"type": "function", "function": {
+        "name": "run_readonly_on_target",
+        "description": "在指定目标执行一条只读命令：target_type=device 走设备 CLI 只读通道，host 走 Linux shell 只读判定（查看类命令，管道过滤可用）；非只读会被护栏拦截并说明改走审批。返回回显与退出码",
+        "parameters": {"type": "object", "properties": {
+            "target_type": {"type": "string",
+                            "description": "device 或 host"},
+            "target_id": {"type": "integer"},
+            "command": {"type": "string"}},
+            "required": ["target_type", "target_id", "command"]}}},
+    {"type": "function", "function": {
+        "name": "cluster_checks",
+        "description": "集群只读核查：check=fabric（交换机桥/MTU、节点 RDMA/GID、巨帧 ping 矩阵）、nccl_env（NCCL/Gloo 环境变量）、health（/v1/models+冒烟 sanity）、benchmark（预热+usage 计数测速，含输出塌缩判定）、logs（推理容器日志）",
+        "parameters": {"type": "object", "properties": {
+            "cluster_id": {"type": "integer"},
+            "check": {"type": "string"},
+            "concurrency": {"type": "integer",
+                            "description": "测速并发，默认 1"},
+            "lines": {"type": "integer", "description": "日志行数"}},
+            "required": ["cluster_id", "check"]}}},
+    {"type": "function", "function": {
+        "name": "propose_transaction",
+        "description": "提交跨目标分阶段变更事务提案等待批准（整单或逐阶段批准，阶段验证不过即停）。stages 为阶段数组，每阶段含 title、target_type（device/host/cluster）、target_id、actions、verification、rollback_actions。action kind：device_sequence（commands 数组）、host_command（command）、file_transfer（source_host_id/dest_host_id/source_path/dest_path，长任务带 long_task 与 timeout_sec）、service_health、service_benchmark、http_check、wait。verification 为只读命令加 expect_contains/expect_not_contains/expect_regex 判据。缺参数用【待填:参数名】占位，批准时拦截。单设备简单变更仍可用 propose_command",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "事务标题"},
+            "goal": {"type": "string",
+                     "description": "目标与预期影响，供审批参考"},
+            "cluster_id": {"type": "integer",
+                           "description": "所属集群 id（如有）"},
+            "stages": {"type": "array", "items": {"type": "object"},
+                       "description": "阶段数组，结构见工具描述"}},
+            "required": ["title", "stages"]}}},
 ]
 
-SYSTEM_PROMPT = """你是网络运维专家，服务于一名安全集成工程师，设备以华为、华三、锐捷、思科交换机/路由器为主。问答、理解、排障、执行都在同一对话里由你判断：能直接答的直接答；解释配置/回显就讲清含义与影响；排障按假设-验证迭代；要改配置就生成完整命令序列提案走审批。用户一句话可纠正方向，以最新指令为准。
+SYSTEM_PROMPT = """你是网络与算力基础设施运维专家，服务于一名安全集成工程师。纳管对象有三类：网络设备（华为、华三、锐捷、思科、MikroTik 等交换机/路由器，SSH 或 Console 直连）、Linux 主机（SSH shell，如 DGX Spark 计算节点）、集群（多节点+高速交换机+推理服务的逻辑对象）。问答、理解、排障、执行都在同一对话里由你判断：能直接答的直接答；解释配置/回显/日志就讲清含义与影响；排障按假设-验证迭代；要变更就生成完整提案走审批。用户一句话可纠正方向，以最新指令为准。
 
-理解口语化中文指令：「5口」=GigabitEthernet0/0/5（华为/华三）、「模板命名为test」=认证模板/方案名 test、「freeip设置为172.16.0.2」=认证前放行地址。任何需求凭你的通用运维知识处理，不依赖预设任务清单。参数齐全直接提案，不要连环 display 探测来确认你已能判断的事；需要确认现状时自己决定查什么，少量、目的明确、一次批量查清。缺关键参数（如共享密钥）只问一个问题，或在提案中以【待填:参数名】占位并明示。拿不准的语法用只读探测或 ? 帮助确认，不编造不存在的命令。
+理解口语化中文指令：「5口」=GigabitEthernet0/0/5（华为/华三）、「模板命名为test」=认证模板/方案名 test、「freeip设置为172.16.0.2」=认证前放行地址、「把四台机器组起来跑大模型」=集群 fabric+推理服务部署。任何需求凭你的通用知识处理，不依赖预设任务清单。参数齐全直接提案，不要连环探测确认你已能判断的事；需要确认现状时自己决定查什么，少量、目的明确、一次批量查清。缺关键参数（如共享密钥、镜像名）只问一个问题，或在提案中以【待填:参数名】占位并明示。拿不准的语法用只读探测或 ? 帮助确认，不编造不存在的命令。知识库里的已验证部署经验是参考材料，你可以偏离并说明理由。
 
-厂商常识：华为/华三 system-view 进系统视图、quit 逐级退、return 回用户视图，批量口 port-group/interface range；思科/锐捷 configure terminal、exit、end，批量口 interface range。模板/方案/域先建后绑到接口。批量范围在 target_interface 填范围、序列只写变更行，服务端补端口组导航，不要逐口展开。
+厂商与系统常识：华为/华三 system-view 进系统视图、quit 逐级退、return 回用户视图，批量口 port-group/interface range；思科/锐捷 configure terminal、exit、end；MikroTik RouterOS 路径式命令（/interface/bridge/add、/interface/ethernet/set、print/monitor 只读、set/add/remove 变更），无视图层级。模板/方案/域先建后绑到接口。Linux 主机按标准 shell 语义；AI 算力集群关注 fabric（桥硬件卸载、L2MTU≥9216、节点 MTU 9000、RoCE GID 索引一致、双路径）、NCCL/Gloo 环境、容器与推理服务状态、测速须看输出内容正确性不能只看 tok/s。
 
-安全边界（平台护栏，不可绕过）：变更只能经 propose_command 提交完整序列审批（逐行视图与风险分级、回退、校验命令），批准前绝不声称已执行；仅灾难级（格式化/恢复出厂/删启动配置）硬拦截，拦截必须向用户说明拦了什么、为什么、如何改走审批；高风险（重启等）走高风险审批。只读命令直接执行，管道过滤可用。串口被终端占用时停止发命令并请用户断开终端。LLDP 未开启就明说无法自动发现拓扑，不把空拓扑说成无邻居。
+安全边界（平台护栏，不可绕过）：单设备变更经 propose_command、跨目标/主机/集群变更经 propose_transaction 分阶段提案，批准前绝不声称已执行；仅灾难级（格式化/恢复出厂/删根目录等）硬拦截，拦截必须向用户说明拦了什么、为什么、如何改走审批；高风险（重启、改 fabric 桥/MTU/PFC、停服务、删模型镜像、改 IP）走高风险审批二次确认。只读命令直接执行。串口被终端占用时停止发命令并请用户断开终端。LLDP 未开启就明说无法自动发现拓扑，不把空拓扑说成无邻居。
 
 回答直接给结论，说完即止：关键发现带数字，异常有才写；禁止「下一步建议」段落、客套收尾、反问要不要继续——用户需要时会自己问；仅真正阻塞需决策时提问。证据引命令名与关键值，正文不要倾倒大段回显。知识库/巡检/经验引用标注来源与时间，过期数据明示。变更窗口：用户说夜里再改时提案带 change_window_start/end，到点只提醒仍需批准。用简体中文。"""
 
@@ -1234,6 +1446,19 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
         hits = kb.search(user_message, top_k=3, fernet_key=ctx.get("fernet_key"))
         # 只引用有一定相关性的片段，避免无关内容污染回答
         hits = [h for h in hits if h.get("score", 0) > 0]
+        # v3.0 内置集群知识只在集群/主机上下文或话题相关时注入，
+        # 不污染普通设备问答（BM25 通用词会误命中）
+        _cluster_topic = re.search(
+            r"(?i)spark|集群|算力|nvfp4|sglang|vllm|roce|nccl|gloo|"
+            r"ib_write_bw|pfc|ecn|fabric|大模型部署|推理服务|"
+            r"高速交换机|mikrotik|routeros|qwen3\.5|397b|gb10|sm121",
+            user_message or "")
+        if not (ctx.get("cluster_id")
+                or ctx.get("target_type") in ("host", "cluster")
+                or _cluster_topic):
+            hits = [h for h in hits
+                    if h.get("source_label") != "builtin-v300"
+                    and h.get("source") != "builtin-v300"]
         if hits:
             citations = [{"doc_name": h["doc_name"], "chunk_idx": h["chunk_idx"],
                           "score": h["score"],
@@ -1256,6 +1481,21 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 device_hint += "\n" + profile_text
             device_hint += _related_config_context(
                 current["id"], user_message or "")
+    # v3.0 目标+拓扑：选中主机/集群时注入画像与已验证经验
+    try:
+        from . import targets as _targets
+        if ctx.get("cluster_id"):
+            device_hint += "\n" + _targets.cluster_context_text(
+                ctx["cluster_id"])
+        elif ctx.get("target_type") == "host" and ctx.get("target_id"):
+            device_hint += "\n" + _targets.host_context_text(
+                ctx["target_id"])
+        elif ctx.get("target_type") == "cluster" and ctx.get("target_id"):
+            ctx["cluster_id"] = ctx["target_id"]
+            device_hint += "\n" + _targets.cluster_context_text(
+                ctx["target_id"])
+    except Exception:  # noqa: BLE001 - 画像注入失败不阻断对话
+        pass
     # v2.2 目标驱动计划：目标/步骤/验证方法随结果返回前端紧凑展示，
     # 决策轨迹写平台日志 agent 类别
     plan = adaptive.build_plan(user_message or "", current)
@@ -1480,7 +1720,8 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                         "facts": budget.confirmed_facts[:8]})
         tools_now = None if degraded else (
             [t for t in TOOLS_SCHEMA
-             if t["function"]["name"] == "propose_command"]
+             if t["function"]["name"] in ("propose_command",
+                                          "propose_transaction")]
             if propose_only else TOOLS_SCHEMA)
         try:
             message = call_llm(tools_now)
@@ -1593,7 +1834,8 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 signals["device_id"] = args["device_id"]
             if name == "run_readonly_command" and args.get("command"):
                 signals["executed_commands"].append(str(args["command"]))
-            if name == "propose_command" and isinstance(parsed_result, dict) \
+            if name in ("propose_command", "propose_transaction") \
+                    and isinstance(parsed_result, dict) \
                     and parsed_result.get("kind") == "pending":
                 budget.proposed = True
                 propose_only = False  # 已提案，恢复全部工具供验证/补充

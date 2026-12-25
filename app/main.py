@@ -74,6 +74,12 @@ def _startup():
         compliance.seed_rules()
     except Exception:  # noqa: BLE001
         pass
+    # v3.0 内置集群知识（已验证部署经验，幂等种子）
+    try:
+        from . import cluster_knowledge
+        cluster_knowledge.seed_builtin_knowledge()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from . import scheduler
         scheduler.start_scheduler(lambda: ADMIN_KEY["key"])
@@ -792,8 +798,17 @@ def load_demo(request: Request):
                                   source="demo")
         except Exception:  # noqa: BLE001 - 预置备份失败不阻断载入
             pass
+    # v3.0 演示 AI 算力集群（4 Mock Spark + Mock MikroTik 高速交换机）
+    demo_cluster = {}
+    try:
+        from . import targets as _targets
+        demo_cluster = _targets.seed_demo_cluster(
+            username=sess["username"])
+    except Exception:  # noqa: BLE001 - 演示集群失败不阻断设备载入
+        demo_cluster = {}
     db.audit(sess["username"], "载入演示设备", f"新增 {len(created)} 台")
-    return {"ok": True, "created": len(created)}
+    return {"ok": True, "created": len(created),
+            "demo_cluster": demo_cluster}
 
 
 # ------------------------------------------------------------------ 巡检中心
@@ -939,7 +954,8 @@ def _public_schedule(r: dict) -> dict:
 
 
 def _validate_schedule(body: ScheduleBody):
-    if body.kind not in ("inspection", "backup", "report_weekly", "report_monthly"):
+    if body.kind not in ("inspection", "backup", "report_weekly", "report_monthly",
+                        "cluster_inspection"):
         raise HTTPException(400, "计划类型不合法")
     if body.schedule_type not in ("daily", "weekly", "interval"):
         raise HTTPException(400, "调度方式只能是 daily/weekly/interval")
@@ -1792,6 +1808,9 @@ class ChatBody(BaseModel):
     history: list[dict] = []
     images: list[ChatImageBody] = []   # 截图粘贴，最多 4 张 png/jpg/webp
     device_id: int | None = None       # 工作台当前设备（整段配置默认下发目标）
+    target_type: str | None = None     # v3.0 当前目标类型 device|host|cluster
+    target_id: int | None = None       # v3.0 当前目标 id
+    cluster_id: int | None = None      # v3.0 当前集群 id（target_type=cluster 时）
     context: dict | None = None        # 剧本结果上下文（带入对话分析，服务端校验脱敏限长）
 
 
@@ -1799,7 +1818,10 @@ class ChatBody(BaseModel):
 def chat(body: ChatBody, request: Request):
     sess = current_session(request)
     ctx = {"username": sess["username"], "fernet_key": sess.get("fernet_key"),
-           "role": sess.get("role"), "device_id": body.device_id}
+           "role": sess.get("role"), "device_id": body.device_id,
+           "target_type": body.target_type, "target_id": body.target_id,
+           "cluster_id": body.cluster_id or (
+               body.target_id if body.target_type == "cluster" else None)}
     try:
         return agent.run_agent(ctx, body.history, body.message,
                                images=[i.model_dump() for i in body.images],
@@ -1939,6 +1961,322 @@ def set_approval_window(approval_id: int, body: ApprovalWindowBody,
 def workbench_device_status(device_id: int, request: Request):
     current_session(request)
     return _approval_call(approvals.device_status, device_id)
+
+
+# ------------------------------------------------------------------ v3.0 目标+拓扑
+# 纳管对象三类：网络设备（既有）/ Linux 主机 / 集群；跨目标分阶段
+# 审批事务与单设备审批并列，同一安全分级口径。
+
+def _target_call(fn, *args, **kwargs):
+    from . import targets as _targets
+    from . import transactions as _transactions
+    try:
+        return fn(*args, **kwargs)
+    except (_targets.TargetError, _transactions.TransactionError) as e:
+        raise HTTPException(e.status, e.detail) from e
+
+
+@app.get("/api/targets")
+def list_targets(request: Request):
+    current_session(request)
+    from . import targets as _targets
+    return {"targets": _targets.list_targets()}
+
+
+class HostBody(BaseModel):
+    name: str = ""
+    ip: str = ""
+    port: int = 22
+    username: str = ""
+    password: str = ""
+    key_path: str = ""
+    role: str = "worker"
+    group_name: str = "默认分组"
+    is_mock: bool = False
+    mock_key: str = ""
+    remark: str = ""
+
+
+@app.get("/api/hosts")
+def list_hosts(request: Request):
+    current_session(request)
+    from . import targets as _targets
+    return {"hosts": _targets.list_hosts()}
+
+
+@app.post("/api/hosts")
+def create_host(body: HostBody, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.create_host, body.model_dump(),
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+@app.put("/api/hosts/{host_id}")
+def update_host(host_id: int, body: HostBody, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.update_host, host_id, body.model_dump(),
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+@app.delete("/api/hosts/{host_id}")
+def delete_host(host_id: int, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.delete_host, host_id,
+                        username=sess["username"])
+
+
+@app.post("/api/hosts/{host_id}/test")
+def test_host(host_id: int, request: Request):
+    sess = current_session(request)
+    from . import targets as _targets
+    return _target_call(_targets.test_host, host_id,
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+@app.post("/api/hosts/{host_id}/profile/refresh")
+def refresh_host_profile(host_id: int, request: Request):
+    sess = current_session(request)
+    from . import targets as _targets
+    return _target_call(_targets.refresh_host_profile, host_id,
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+class ClusterBody(BaseModel):
+    name: str = ""
+    remark: str = ""
+    member_host_ids: list[int] = []
+    head_host_id: int | None = None
+    switch_device_id: int | None = None
+    fabric_ips: dict = {}
+    service: dict = {}
+    is_mock: bool = False
+    mock_key: str = ""
+
+
+@app.get("/api/clusters")
+def list_clusters(request: Request):
+    current_session(request)
+    from . import targets as _targets
+    return {"clusters": _targets.list_clusters()}
+
+
+@app.post("/api/clusters")
+def create_cluster(body: ClusterBody, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.create_cluster, body.model_dump(),
+                        username=sess["username"])
+
+
+@app.get("/api/clusters/{cluster_id}")
+def get_cluster(cluster_id: int, request: Request):
+    current_session(request)
+    from . import targets as _targets
+    return _target_call(_targets.get_cluster, cluster_id)
+
+
+@app.put("/api/clusters/{cluster_id}")
+def update_cluster(cluster_id: int, body: ClusterBody, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.update_cluster, cluster_id,
+                        body.model_dump(), username=sess["username"])
+
+
+@app.delete("/api/clusters/{cluster_id}")
+def delete_cluster(cluster_id: int, request: Request):
+    sess = require_admin(request)
+    from . import targets as _targets
+    return _target_call(_targets.delete_cluster, cluster_id,
+                        username=sess["username"])
+
+
+@app.post("/api/clusters/{cluster_id}/inspect")
+def inspect_cluster(cluster_id: int, request: Request):
+    sess = require_admin(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.cluster_inspection, cluster_id,
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+@app.post("/api/clusters/{cluster_id}/fabric-checks")
+def cluster_fabric_checks(cluster_id: int, request: Request):
+    sess = current_session(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.fabric_checks, cluster_id,
+                        fernet_key=sess.get("fernet_key"),
+                        username=sess["username"])
+
+
+@app.post("/api/clusters/{cluster_id}/service/status")
+def cluster_service_status(cluster_id: int, request: Request):
+    sess = current_session(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.service_status, cluster_id,
+                        fernet_key=sess.get("fernet_key"))
+
+
+@app.post("/api/clusters/{cluster_id}/service/health")
+def cluster_service_health(cluster_id: int, request: Request):
+    sess = current_session(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.service_health, cluster_id,
+                        fernet_key=sess.get("fernet_key"))
+
+
+class BenchmarkBody(BaseModel):
+    concurrency: int = 1
+    max_tokens: int = 128
+
+
+@app.post("/api/clusters/{cluster_id}/service/benchmark")
+def cluster_service_benchmark(cluster_id: int, body: BenchmarkBody,
+                              request: Request):
+    sess = current_session(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.service_benchmark, cluster_id,
+                        fernet_key=sess.get("fernet_key"),
+                        concurrency=body.concurrency,
+                        max_tokens=body.max_tokens)
+
+
+@app.post("/api/clusters/{cluster_id}/service/logs")
+def cluster_service_logs(cluster_id: int, request: Request,
+                         lines: int = 100):
+    sess = current_session(request)
+    from . import cluster_ops
+    return _target_call(cluster_ops.service_logs, cluster_id,
+                        fernet_key=sess.get("fernet_key"), lines=lines)
+
+
+def _service_lifecycle_proposal(cluster_id: int, action: str,
+                                request: Request):
+    """启停/重启/部署只生成审批事务，绝不直接执行。"""
+    sess = require_admin(request)
+    from . import cluster_ops, targets as _targets
+    from . import transactions as _transactions
+    cluster = _target_call(_targets.get_cluster, cluster_id)
+    if action == "deploy":
+        stages = cluster_ops.build_deploy_stages(cluster)
+        title = f"部署推理服务：{cluster['name']}"
+    else:
+        stages = cluster_ops.build_service_stages(cluster, action)
+        title = {"start": "启动", "stop": "停止",
+                 "restart": "重启"}[action] + f"推理服务：{cluster['name']}"
+    result = _target_call(
+        _transactions.create_transaction,
+        {"title": title, "goal": title, "cluster_id": cluster_id,
+         "stages": stages},
+        username=sess["username"], role=sess.get("role") or "readonly",
+        source="service")
+    return result
+
+
+@app.post("/api/clusters/{cluster_id}/service/start")
+def cluster_service_start(cluster_id: int, request: Request):
+    return _service_lifecycle_proposal(cluster_id, "start", request)
+
+
+@app.post("/api/clusters/{cluster_id}/service/stop")
+def cluster_service_stop(cluster_id: int, request: Request):
+    return _service_lifecycle_proposal(cluster_id, "stop", request)
+
+
+@app.post("/api/clusters/{cluster_id}/service/restart")
+def cluster_service_restart(cluster_id: int, request: Request):
+    return _service_lifecycle_proposal(cluster_id, "restart", request)
+
+
+@app.post("/api/clusters/{cluster_id}/service/deploy")
+def cluster_service_deploy(cluster_id: int, request: Request):
+    return _service_lifecycle_proposal(cluster_id, "deploy", request)
+
+
+class TransactionBody(BaseModel):
+    title: str = ""
+    goal: str = ""
+    cluster_id: int | None = None
+    stages: list[dict] = []
+
+
+@app.get("/api/transactions")
+def list_transactions(request: Request, status: str | None = None,
+                      cluster_id: int | None = None, limit: int = 100):
+    current_session(request)
+    from . import transactions as _transactions
+    return _transactions.list_transactions(status=status,
+                                           cluster_id=cluster_id,
+                                           limit=limit)
+
+
+@app.post("/api/transactions")
+def create_transaction(body: TransactionBody, request: Request):
+    sess = require_admin(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.create_transaction,
+                        body.model_dump(), username=sess["username"],
+                        role=sess.get("role") or "readonly",
+                        source="manual")
+
+
+@app.get("/api/transactions/{txn_id}")
+def get_transaction(txn_id: int, request: Request):
+    current_session(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.get_transaction, txn_id)
+
+
+class TransactionApproveBody(BaseModel):
+    mode: str = "all"                 # all 整单 | stage 逐阶段
+    stage_index: int | None = None
+    confirm_high_risk: bool = False
+
+
+@app.post("/api/transactions/{txn_id}/approve")
+def approve_transaction(txn_id: int, body: TransactionApproveBody,
+                        request: Request):
+    sess = require_admin(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.approve_transaction, txn_id,
+                        username=sess["username"],
+                        fernet_key=sess.get("fernet_key"), mode=body.mode,
+                        stage_index=body.stage_index,
+                        confirm_high_risk=body.confirm_high_risk)
+
+
+@app.post("/api/transactions/{txn_id}/reject")
+def reject_transaction(txn_id: int, request: Request,
+                       body: ApprovalRejectBody | None = None):
+    sess = require_admin(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.reject_transaction, txn_id,
+                        username=sess["username"],
+                        reason=(body.reason if body else ""))
+
+
+@app.post("/api/transactions/{txn_id}/cancel")
+def cancel_transaction(txn_id: int, request: Request):
+    sess = require_admin(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.cancel_transaction, txn_id,
+                        username=sess["username"])
+
+
+@app.post("/api/transactions/{txn_id}/rollback-proposal")
+def transaction_rollback(txn_id: int, request: Request):
+    sess = require_admin(request)
+    from . import transactions as _transactions
+    return _target_call(_transactions.propose_rollback, txn_id,
+                        username=sess["username"],
+                        role=sess.get("role") or "readonly")
 
 
 @app.get("/api/llm/status")

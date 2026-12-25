@@ -522,6 +522,70 @@ CREATE TABLE IF NOT EXISTS agent_experience (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_exp_sig ON agent_experience(signature, status);
 CREATE INDEX IF NOT EXISTS idx_agent_exp_device ON agent_experience(device_id, status);
+-- ===== v3.0 目标+拓扑：Linux 主机 / 集群 / 跨目标分阶段审批事务 =====
+CREATE TABLE IF NOT EXISTS hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
+    port INTEGER DEFAULT 22,
+    username TEXT DEFAULT '',
+    password_enc TEXT DEFAULT '',       -- Fernet 加密，永不回显
+    key_path TEXT DEFAULT '',           -- SSH 私钥路径（本机文件，不入库内容）
+    role TEXT DEFAULT 'worker',         -- head | worker | standalone
+    group_name TEXT DEFAULT '默认分组',
+    is_mock INTEGER DEFAULT 0,
+    mock_key TEXT DEFAULT '',
+    status TEXT DEFAULT 'unknown',
+    last_seen TEXT DEFAULT '',
+    profile_json TEXT DEFAULT '{}',     -- 主机画像快照（OS/GPU/内存/磁盘/接口/RDMA）
+    profile_at TEXT DEFAULT '',
+    remark TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clusters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    remark TEXT DEFAULT '',
+    switch_device_id INTEGER,           -- 高速交换机（devices 台账）
+    service_json TEXT DEFAULT '{}',     -- 推理服务：engine/model/image/port/container
+    profile_json TEXT DEFAULT '{}',     -- 集群画像快照（fabric/服务状态）
+    profile_at TEXT DEFAULT '',
+    is_mock INTEGER DEFAULT 0,
+    mock_key TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cluster_members (
+    cluster_id INTEGER NOT NULL REFERENCES clusters(id),
+    host_id INTEGER NOT NULL REFERENCES hosts(id),
+    role TEXT DEFAULT 'worker',         -- head | worker
+    fabric_ips_json TEXT DEFAULT '[]',  -- 高速网 IP（双路径）
+    PRIMARY KEY (cluster_id, host_id)
+);
+-- 跨目标分阶段审批事务：stages_json 为阶段数组（目标/动作/预期/验证/
+-- 风险/状态/输出），progress_json 为实时进度，summary_json 为完成汇总。
+CREATE TABLE IF NOT EXISTS approval_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    goal TEXT DEFAULT '',
+    cluster_id INTEGER,
+    source TEXT NOT NULL DEFAULT 'agent',  -- agent | manual | service
+    username TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    -- pending|partial|executing|executed|failed|rejected|expired|cancelled
+    risk_level TEXT DEFAULT 'medium',
+    stages_json TEXT DEFAULT '[]',
+    progress_json TEXT DEFAULT '{}',
+    summary_json TEXT DEFAULT '{}',
+    approver TEXT DEFAULT '',
+    decided_at TEXT DEFAULT '',
+    reject_reason TEXT DEFAULT '',
+    rollback_of INTEGER,                -- 由哪张事务单生成的回退单
+    cancel_requested INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
+    executed_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_txn_status ON approval_transactions(status);
 """
 
 # 老库平滑升级：需要补加的列（表, 列, DDL 类型与默认值）
@@ -583,6 +647,10 @@ MIGRATION_COLUMNS = [
     ("command_approvals", "window_end", "TEXT DEFAULT ''"),
     ("command_approvals", "window_set_at", "TEXT DEFAULT ''"),
     ("command_approvals", "window_reminded_for", "TEXT DEFAULT ''"),
+    # v3.0 经验记忆按目标/集群沉淀（设备经验 target_type=device 兼容旧数据）
+    ("agent_experience", "target_type", "TEXT DEFAULT 'device'"),
+    ("agent_experience", "target_id", "INTEGER"),
+    ("agent_experience", "cluster_id", "INTEGER"),
 ]
 
 DEFAULT_SETTINGS = {

@@ -484,6 +484,31 @@
     .wb-grid[data-wb-tab="status"] .wb-pane-chat,
     .wb-grid[data-wb-tab="status"] .wb-pane-term { display: none; }
   }
+  /* ===== v3.0 纳管分段 / 主机集群 / 跨目标事务 ===== */
+  .seg { display:inline-flex; border:1px solid #d9d9d9; border-radius:8px; overflow:hidden; margin-bottom:16px; background:#fff; }
+  .seg-btn { background:#fff; border-radius:0; padding:8px 20px; font-size:14px; color:#555; }
+  .seg-btn + .seg-btn { border-left:1px solid #e8e8e8; }
+  .seg-btn.active { background:#1668dc; color:#fff; font-weight:600; }
+  .kv-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px 18px; font-size:13.5px; line-height:1.7; }
+  .kv-grid b { color:#262626; }
+  .tx-card { border:1px solid #f0e6c8; background:#fffdf5; border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .tx-card.is-running { border-color:#adc6ff; background:#f6f9ff; }
+  .tx-card.is-failed { border-color:#ffa39e; background:#fff7f7; }
+  .tx-card.is-done { border-color:#d9f7be; background:#fcfff5; }
+  .tx-card.highlight { box-shadow:0 0 0 2px #faad14; }
+  .tx-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .tx-head .tx-title { font-weight:600; flex:1; min-width:140px; }
+  .stage-card { border:1px solid #eef0f3; border-left:3px solid #d9d9d9; border-radius:6px; padding:8px 10px; margin-top:8px; background:#fff; font-size:13px; }
+  .stage-card.is-running { border-left-color:#1668dc; }
+  .stage-card.is-executed,.stage-card.is-success,.stage-card.is-completed { border-left-color:#52c41a; }
+  .stage-card.is-failed { border-left-color:#f5222d; }
+  .stage-card code { font-family:Consolas,monospace; background:#f5f5f5; padding:1px 5px; border-radius:3px; word-break:break-all; }
+  .tx-progress { display:flex; align-items:center; gap:8px; color:#175ddc; font-size:12.5px; margin:8px 0 2px; }
+  .tx-progress-bar { flex:1; height:8px; background:#e6eefc; border-radius:4px; overflow:hidden; }
+  .tx-progress-bar > span { display:block; height:100%; background:#1668dc; transition:width .4s; }
+  .tx-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  .section-label { font-size:12.5px; color:#8c8c8c; margin:10px 0 6px; font-weight:600; }
+  .cluster-result pre { max-height:340px; overflow:auto; margin-top:8px; }
   @media (max-width: 760px) {
     .sidebar { width: 150px; }
     .main { padding: 14px; }
@@ -515,7 +540,7 @@
       <div class="who" id="who-box">—</div>
       <div class="nav-group active" data-group="overview"><span>总览</span></div>
       <div class="nav-group" data-group="workbench"><span>智能运维</span><span class="badge badge-pending" id="wb-pending-badge" title="待审批单">0</span></div>
-      <div class="nav-group" data-group="devices"><span>设备</span></div>
+      <div class="nav-group" data-group="devices"><span>纳管</span></div>
       <div class="nav-group" data-group="inspect"><span>巡检监控</span></div>
       <div class="nav-group" data-group="config"><span>配置拓扑</span></div>
       <div class="nav-group" data-group="alerts"><span>告警报表</span><span class="badge" id="alert-badge">0</span></div>
@@ -543,9 +568,15 @@
         <div class="card"><h3>大模型状态</h3><div id="dash-llm" class="muted">检测中…</div></div>
       </div>
 
-      <!-- ===== 设备纳管 ===== -->
+      <!-- ===== 纳管：网络设备 / Linux 主机 / 集群 ===== -->
       <div class="view" id="view-devices">
-        <h2>设备纳管</h2>
+        <h2>纳管</h2>
+        <div class="seg" role="tablist" aria-label="纳管对象类型">
+          <button type="button" class="seg-btn active" data-manage-tab="device" onclick="switchManageTab('device')">网络设备</button>
+          <button type="button" class="seg-btn" data-manage-tab="host" onclick="switchManageTab('host')">Linux 主机</button>
+          <button type="button" class="seg-btn" data-manage-tab="cluster" onclick="switchManageTab('cluster')">集群</button>
+        </div>
+        <div id="manage-pane-device">
         <div class="card">
           <div class="row" style="margin-bottom:12px">
             <button class="btn write-only" onclick="openDeviceModal()">添加设备</button>
@@ -579,6 +610,33 @@
             <span class="muted" id="scan-msg"></span>
           </div>
           <div id="scan-result"></div>
+        </div>
+        </div><!-- /manage-pane-device -->
+
+        <div id="manage-pane-host" style="display:none">
+          <div class="card">
+            <div class="row" style="margin-bottom:12px">
+              <button class="btn write-only" onclick="openHostModal()">添加主机</button>
+              <span style="flex:1"></span>
+              <input id="host-search" placeholder="搜索名称/IP/角色/分组" style="width:210px" oninput="renderHosts()">
+              <button class="btn-ghost" onclick="loadHosts(true)">刷新</button>
+            </div>
+            <table><thead><tr><th>状态</th><th>名称</th><th>IP:端口</th><th>账号</th><th>角色</th><th>分组</th><th>画像</th><th>操作</th></tr></thead>
+            <tbody id="host-rows"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table>
+          </div>
+        </div>
+
+        <div id="manage-pane-cluster" style="display:none">
+          <div class="card">
+            <div class="row" style="margin-bottom:12px">
+              <button class="btn write-only" onclick="openClusterModal()">添加集群</button>
+              <span style="flex:1"></span>
+              <button class="btn-ghost" onclick="loadClusters(true)">刷新</button>
+            </div>
+            <table><thead><tr><th>名称</th><th>成员</th><th>高速交换机</th><th>推理服务</th><th>操作</th></tr></thead>
+            <tbody id="cluster-rows"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table>
+          </div>
+          <div id="cluster-detail"></div>
         </div>
       </div>
 
@@ -894,8 +952,8 @@
       <div class="view" id="view-workbench">
         <div class="card wb-topcard">
           <div class="wb-topbar">
-            <select id="wb-device" onchange="onWorkbenchDeviceChange()" aria-label="当前设备"></select>
-            <span id="wb-conn-state"><span class="dot dot-unknown"></span>未选择设备</span>
+            <select id="wb-device" onchange="onWorkbenchDeviceChange()" aria-label="当前目标（网络设备 / Linux 主机 / 集群）"></select>
+            <span id="wb-conn-state"><span class="dot dot-unknown"></span>未选择目标</span>
             <span class="wb-status-summary" id="wb-status-summary"></span>
             <span style="flex:1"></span>
             <span class="wb-layout-modes" role="group" aria-label="工作台布局模式">
@@ -918,9 +976,9 @@
             <div class="muted" id="wb-topo-events" style="margin-top:6px;font-size:12.5px"></div>
           </details>
           <div id="wb-no-device" style="display:none;margin-top:10px">
-            <div class="info-banner" style="margin:0">暂无设备。
+            <div class="info-banner" style="margin:0">暂无纳管目标。
               <button class="btn btn-sm write-only" onclick="loadDemo(this)">载入演示设备</button>
-              <button class="btn-ghost btn-sm" onclick="switchView('devices')">去设备纳管</button>
+              <button class="btn-ghost btn-sm" onclick="switchView('devices')">去纳管</button>
             </div>
           </div>
         </div>
@@ -1029,7 +1087,7 @@
             <div class="card wb-pane-status" id="wb-approval-panel">
               <div class="wb-pane-head"><h3>待审批 <span class="tag tag-pending" id="wb-pending-count">0</span></h3>
                 <span id="wb-bulk-approval"></span>
-                <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 全部设备</label>
+                <label style="margin:0;font-size:13px"><input type="checkbox" id="wb-approval-all" onchange="loadApprovals()"> 全部目标</label>
                 <button class="btn-ghost btn-sm" onclick="loadApprovals(this)">刷新</button>
               </div>
               <div id="wb-approval-list"><p class="muted">加载中…</p></div>
@@ -1421,7 +1479,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v2.5.2</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
+          <p class="muted" style="margin-top:8px">NetOps Lite <span id="about-version">v3.0.0</span> · 单机版网络智能运维助手（离线可用，只监听本机）。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -1445,6 +1503,66 @@
 </div>
 
 <!-- ===== 弹窗 ===== -->
+<div class="modal-mask" id="host-modal">
+  <div class="modal">
+    <h3 id="host-modal-title">添加 Linux 主机</h3>
+    <input type="hidden" id="host-id">
+    <label>名称 *</label><input id="host-name" placeholder="如：spark-01">
+    <div class="grid">
+      <div><label>IP / 主机名 *</label><input id="host-ip" placeholder="如 192.168.1.11"></div>
+      <div><label>SSH 端口</label><input id="host-port" type="number" value="22"></div>
+    </div>
+    <label>登录账号</label><input id="host-username" placeholder="如 ubuntu">
+    <label>登录密码（加密存储；编辑时留空表示不修改）</label><input id="host-password" type="password">
+    <div class="grid">
+      <div><label>角色</label>
+        <select id="host-role">
+          <option value="">未指定</option><option value="head">head（主节点）</option>
+          <option value="worker">worker</option><option value="standalone">standalone（单机）</option>
+        </select></div>
+      <div><label>分组</label><input id="host-group" value="默认分组"></div>
+    </div>
+    <label>备注</label><input id="host-remark">
+    <label style="display:flex;align-items:center;gap:6px;margin-top:10px">
+      <input type="checkbox" id="host-is-mock" style="width:auto">演示主机（模拟数据，不连真机）</label>
+    <div class="row" style="margin-top:18px; justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeModal('host-modal')">取消</button>
+      <button class="btn" onclick="saveHost(this)">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="cluster-modal">
+  <div class="modal wide">
+    <h3 id="cluster-modal-title">添加集群</h3>
+    <input type="hidden" id="cluster-id">
+    <label>集群名称 *</label><input id="cluster-name" placeholder="如：Spark 四机集群">
+    <label>备注</label><input id="cluster-remark">
+    <label>成员主机（勾选，至少 1 台）</label>
+    <div class="picker" id="cluster-members"></div>
+    <div class="grid">
+      <div><label>Head 节点</label><select id="cluster-head"></select></div>
+      <div><label>高速交换机（已纳管网络设备，可空）</label><select id="cluster-switch"></select></div>
+    </div>
+    <h4 class="settings-sub">推理服务</h4>
+    <div class="grid">
+      <div><label>Engine</label>
+        <select id="cluster-svc-engine">
+          <option value="">未配置</option><option value="vllm">vLLM</option>
+          <option value="sglang">SGLang</option><option value="ollama">Ollama</option>
+          <option value="other">其他</option>
+        </select></div>
+      <div><label>服务端口</label><input id="cluster-svc-port" type="number" placeholder="如 8000"></div>
+    </div>
+    <label>模型</label><input id="cluster-svc-model" placeholder="如 Qwen3.5-397B-A17B">
+    <label>镜像</label><input id="cluster-svc-image" placeholder="如 vllm/vllm-openai:latest">
+    <div class="row" style="margin-top:18px; justify-content:flex-end">
+      <button class="btn-ghost" onclick="closeModal('cluster-modal')">取消</button>
+      <button class="btn" onclick="saveCluster(this)">保存</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="device-modal">
   <div class="modal">
     <h3 id="device-modal-title">添加设备</h3>
@@ -1588,7 +1706,7 @@
       <div><label>任务类型</label>
         <select id="sch-kind" onchange="onScheduleKindChange()">
           <option value="inspection">巡检</option><option value="backup">配置备份</option>
-          <option value="report_weekly">生成周报</option><option value="report_monthly">生成月报</option>
+          <option value="report_weekly">生成周报</option><option value="report_monthly">生成月报</option><option value="cluster_inspection">集群巡检</option>
         </select></div>
       <div><label>调度方式</label>
         <select id="sch-type" onchange="onScheduleTypeChange()">
@@ -1810,6 +1928,16 @@ let currentView = 'dashboard';
 let lastViewByGroup = {};
 let lastAlertCount = 0;
 let wbDeviceId = null;
+let hostCache = [];
+let clusterCache = [];
+let targetCache = [];            // /api/targets 三类目标（失败时由三类缓存拼装）
+let wbTarget = {type: 'device', id: null};  // 工作台当前目标
+let manageTab = 'device';
+let clusterDetailCache = null;
+let txCache = [];                // 跨目标事务（审批单）列表
+let txDetailCache = new Map();
+let txActionInFlight = new Set();
+let txPollTimer = null;
 let wbStatusCache = null;
 let wbPollTimer = null;
 let wbTickTimer = null;
@@ -1972,6 +2100,7 @@ function enterApp() {
   applyRole();
   loadDashboard();
   loadDevices().then(() => { loadTopology(); });
+  loadHostsClusters(false);
   loadInspections(); loadTemplates(); loadSchedules(); loadBackups();
   loadCompliance(); loadDeployJobs(); loadPlaybooks(); loadKbDocs();
   loadAlerts(); loadReports(); loadSettings();
@@ -1984,7 +2113,7 @@ function enterApp() {
 const NAV_GROUPS = [
   {key: 'overview', label: '总览', views: [['dashboard', '总览看板']]},
   {key: 'workbench', label: '智能运维', views: [['workbench', '智能运维工作台']]},
-  {key: 'devices', label: '设备', views: [['devices', '设备纳管'], ['console', 'Console 直连']]},
+  {key: 'devices', label: '纳管', views: [['devices', '纳管'], ['console', 'Console 直连']]},
   {key: 'inspect', label: '巡检监控', views: [['inspection', '巡检中心'], ['monitor', '性能监控'], ['playbooks', '故障剧本']]},
   {key: 'config', label: '配置拓扑', views: [['config', '配置管理'], ['topology', '拓扑图']]},
   {key: 'alerts', label: '告警报表', views: [['alerts', '告警中心'], ['reports', '报表中心'], ['kb', '知识库']]},
@@ -2036,7 +2165,7 @@ function switchView(name) {
   document.querySelectorAll('.view').forEach(el =>
     el.classList.toggle('active', el.id === 'view-' + name));
   if (name !== 'workbench') stopWorkbenchPolling();
-  const loaders = {dashboard: loadDashboard, workbench: () => loadWorkbench(), devices: loadDevices, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
+  const loaders = {dashboard: loadDashboard, workbench: () => loadWorkbench(), devices: () => { loadDevices(); loadHostsClusters(true); }, console: loadConsole, inspection: () => { loadInspections(); loadTemplates(); loadSchedules(); },
     config: () => { loadBackups(); loadCompliance(); loadDeployJobs(); }, topology: () => { loadTopology(); loadOverrides(); },
     monitor: () => {}, playbooks: loadPlaybooks, kb: loadKbDocs, alerts: loadAlerts, reports: loadReports,
     logs: () => loadLogs(1), settings: () => { loadSettings(); renderSettingsSchedules(); }};
@@ -2524,7 +2653,7 @@ async function deleteTemplate(id) {
   catch (e) { toast(e.message); }
 }
 /* 定时计划 */
-const SCHEDULE_KIND_LABEL = {inspection: '巡检', backup: '配置备份', report_weekly: '周报', report_monthly: '月报'};
+const SCHEDULE_KIND_LABEL = {inspection: '巡检', backup: '配置备份', report_weekly: '周报', report_monthly: '月报', cluster_inspection: '集群巡检'};
 function scheduleDeviceIds(s) {
   const v = parseMaybeJson(s.device_ids ?? s.device_ids_json, []) || [];
   return Array.isArray(v) ? v : [];
@@ -4836,7 +4965,9 @@ function handleChatResponse(r, composed, historyBefore) {
   });
   if (r.llm_available === false) showWbLlmHint('大模型未就绪，对话暂不可用；右侧手动命令与审批流不受影响。');
   else if ($('wb-llm-hint')) $('wb-llm-hint').style.display = 'none';
-  if (calls.some(t => t.status === 'pending')) { loadApprovals(true); loadWorkbenchStatus(true); }
+  if (calls.some(t => t.status === 'pending') || r.transaction || r.transaction_id) {
+    loadApprovals(true); loadWorkbenchStatus(true);
+  }
   refreshApprovalBadge();
 }
 async function switchChannelAndRetry(btn) {
@@ -4862,7 +4993,7 @@ async function switchChannelAndRetry(btn) {
   try {
     const r = await postJson('/api/chat',
       {message: failed.wire, history: failed.history,
-       images: failed.images, device_id: dev ? dev.id : null,
+       images: failed.images, ...chatTargetPayload(),
        context: failed.context || null});
     thinking.remove();
     handleChatResponse(r, failed, failed.history);
@@ -4979,7 +5110,7 @@ async function sendChat() {
   try {
     const r = await postJson('/api/chat',
       {message: composed.wire, history: historyBefore, images: composed.images,
-       device_id: dev ? dev.id : null, context: composed.context});
+       ...chatTargetPayload(), context: composed.context});
     clearInterval(thinkTimer);
     thinking.remove();
     handleChatResponse(r, composed, historyBefore);
@@ -5031,9 +5162,33 @@ let wbPendingCache = [];
 function wbDevice() {
   return deviceCache.find(d => String(d.id) === String(wbDeviceId)) || null;
 }
-function gotoWorkbench(deviceId) {
-  if (deviceId != null) wbDeviceId = deviceId;
+function gotoWorkbench(deviceId, targetType) {
+  if (deviceId != null) setWbTarget(targetType || 'device', deviceId);
   switchView('workbench');
+}
+function setWbTarget(type, id) {
+  wbTarget = {type: type || 'device', id: id == null ? null : Number(id)};
+  wbDeviceId = wbTarget.type === 'device' ? wbTarget.id : null;
+}
+function chatTargetPayload() {
+  const t = wbTarget || {type: 'device', id: wbDeviceId};
+  return {
+    device_id: t.type === 'device' ? t.id : null,
+    target_type: t.id == null ? null : t.type,
+    target_id: t.id,
+    cluster_id: t.type === 'cluster' ? t.id : null,
+  };
+}
+function wbTargetInfo() {
+  const t = wbTarget || {};
+  const hit = (targetCache || []).find(x => x.type === t.type && String(x.id) === String(t.id));
+  if (hit) return hit;
+  if (t.type === 'host') { const h = hostCache.find(x => String(x.id) === String(t.id));
+    return h ? {type: 'host', id: h.id, name: h.name, detail: h.ip || '', status: h.status} : null; }
+  if (t.type === 'cluster') { const c = clusterCache.find(x => String(x.id) === String(t.id));
+    return c ? {type: 'cluster', id: c.id, name: c.name, detail: '', status: (c.service || {}).status} : null; }
+  const d = wbDevice();
+  return d ? {type: 'device', id: d.id, name: d.name, detail: d.ip || d.serial_port || '', status: d.status} : null;
 }
 function switchWbTab(name) {
   $('wb-grid').dataset.wbTab = name;
@@ -5041,30 +5196,53 @@ function switchWbTab(name) {
     el.classList.toggle('active', el.dataset.wbTab === name));
   if (name === 'chat' && chatPinnedBottom) scrollChatToBottom(false);
 }
+function composeTargets() {
+  if (targetCache && targetCache.length) return targetCache;
+  const out = [];
+  deviceCache.forEach(d => out.push({type: 'device', id: d.id, name: d.name,
+    detail: (d.connection_type === 'console' ? 'Console ' + (d.serial_port || '') : 'SSH ' + (d.ip || '—'))
+      + (d.is_mock ? ' · 演示' : ''), status: d.status}));
+  hostCache.forEach(h => out.push({type: 'host', id: h.id, name: h.name,
+    detail: (h.ip || '—') + (h.role ? ' · ' + h.role : '') + (h.is_mock ? ' · 演示' : ''), status: h.status}));
+  clusterCache.forEach(c => out.push({type: 'cluster', id: c.id, name: c.name,
+    detail: ((c.members || []).length ? (c.members || []).length + ' 节点' : '')
+      + ((c.service || {}).engine ? ' · ' + c.service.engine : ''), status: (c.service || {}).status}));
+  return out;
+}
 function fillWorkbenchDevices() {
   const sel = $('wb-device'); if (!sel) return;
-  sel.innerHTML = deviceCache.map(d => {
-    const kind = d.connection_type === 'console' ? 'Console' : 'SSH';
-    const addr = d.connection_type === 'console' ? (d.serial_port || '未填串口') : (d.ip || '—');
-    return `<option value="${d.id}">${esc(d.name)}［${kind}${d.is_mock ? ' · 演示' : ''}］（${esc(addr)}）</option>`;
-  }).join('') || '<option value="">暂无设备</option>';
-  if (wbDeviceId != null && deviceCache.some(d => String(d.id) === String(wbDeviceId))) {
-    sel.value = String(wbDeviceId);
-  } else if (deviceCache.length) {
-    wbDeviceId = deviceCache[0].id;
-    sel.value = String(wbDeviceId);
+  const targets = composeTargets();
+  const groups = [['device', '网络设备'], ['host', 'Linux 主机'], ['cluster', '集群']];
+  sel.innerHTML = groups.map(([type, label]) => {
+    const items = targets.filter(t => t.type === type);
+    if (!items.length) return '';
+    return `<optgroup label="${label}">` + items.map(t =>
+      `<option value="${type}:${esc(t.id)}">${esc(t.name)}${t.detail ? '（' + esc(t.detail) + '）' : ''}</option>`).join('') + '</optgroup>';
+  }).join('') || '<option value="">暂无纳管目标</option>';
+  const cur = wbTarget && wbTarget.id != null ? `${wbTarget.type}:${wbTarget.id}` : '';
+  if (cur && targets.some(t => `${t.type}:${t.id}` === cur)) {
+    sel.value = cur;
+  } else if (targets.length) {
+    const first = targets.find(t => t.type === 'device') || targets[0];
+    setWbTarget(first.type, first.id);
+    sel.value = `${first.type}:${first.id}`;
   } else {
-    wbDeviceId = null;
+    setWbTarget('device', null);
   }
-  $('wb-no-device').style.display = deviceCache.length ? 'none' : 'block';
-  sel.disabled = !deviceCache.length;
-  $('btn-wb-exec').disabled = !deviceCache.length;
-  $('wb-cmd-input').disabled = !deviceCache.length;
+  const noEl = $('wb-no-device');
+  if (noEl) noEl.style.display = targets.length ? 'none' : 'block';
+  sel.disabled = !targets.length;
+  const isDevice = wbTarget.type === 'device' && wbTarget.id != null;
+  $('btn-wb-exec').disabled = !isDevice;
+  $('wb-cmd-input').disabled = !isDevice;
+  $('wb-cmd-input').placeholder = isDevice
+    ? '手动命令 / 整段配置（Enter 执行，Shift+Enter 换行）'
+    : '手动命令仅对网络设备开放；主机/集群请在对话区下达，变更走跨目标审批单';
 }
 async function loadWorkbench(btn) {
   const run = async () => {
     bindWorkbenchTerm();
-    await loadDevices();
+    await Promise.all([loadDevices(), loadHostsClusters(false)]);
     fillWorkbenchDevices();
     renderWbTermMode();
     wbTrendDeviceId = null;
@@ -5074,7 +5252,11 @@ async function loadWorkbench(btn) {
   if (btn) await busy(btn, run, '刷新中…'); else await run();
 }
 function onWorkbenchDeviceChange() {
-  wbDeviceId = $('wb-device').value ? Number($('wb-device').value) : null;
+  const v = $('wb-device').value || '';
+  const idx = v.indexOf(':');
+  if (idx > 0) setWbTarget(v.slice(0, idx), Number(v.slice(idx + 1)));
+  else setWbTarget('device', v ? Number(v) : null);
+  fillWorkbenchDevices();
   renderWbTermMode();
   loadWorkbenchStatus(true);
   loadApprovals(true);
@@ -5082,10 +5264,25 @@ function onWorkbenchDeviceChange() {
 async function loadWorkbenchStatus(silent) {
   const dev = wbDevice();
   if (!dev) {
-    $('wb-conn-state').innerHTML = '<span class="dot dot-unknown"></span>未选择设备';
-    $('wb-status-summary').innerHTML = '<span class="muted">暂无设备，先载入演示设备或添加真实设备。</span>';
+    const info = wbTargetInfo();
+    if (info && wbTarget.type !== 'device') {
+      const typeLabel = wbTarget.type === 'cluster' ? '集群' : 'Linux 主机';
+      const st = String(info.status || '').toLowerCase();
+      const dotCls = ['online', 'running', 'ok', 'healthy'].includes(st) ? 'dot-online'
+        : ['offline', 'stopped', 'error', 'failed'].includes(st) ? 'dot-offline' : 'dot-unknown';
+      $('wb-conn-state').innerHTML = `<span class="dot ${dotCls}"></span>${esc(typeLabel)} · ${esc(info.name || '')}`;
+      $('wb-status-summary').innerHTML = `<span>${esc(info.detail || '')}</span>`
+        + (info.status ? `<span>状态 <b>${esc(info.status)}</b></span>` : '')
+        + '<span class="muted">对话自动带当前目标，变更生成跨目标审批单。</span>';
+      const trends = $('wb-trends-wrap'); if (trends) trends.style.display = 'none';
+      renderWbTermMode();
+      return;
+    }
+    $('wb-conn-state').innerHTML = '<span class="dot dot-unknown"></span>未选择目标';
+    $('wb-status-summary').innerHTML = '<span class="muted">暂无纳管目标，先载入演示设备或在纳管页添加。</span>';
     return;
   }
+  const trendsEl = $('wb-trends-wrap'); if (trendsEl) trendsEl.style.display = '';
   try {
     const s = await api('/api/workbench/device-status/' + encodeURIComponent(dev.id));
     wbStatusCache = s;
@@ -5165,6 +5362,18 @@ async function checkWbLlm() {
 /* 终端区：Console 设备接共享 WebSocket 终端，SSH 设备显示命令转录流 */
 function renderWbTermMode() {
   const dev = wbDevice();
+  if (!dev && wbTarget && wbTarget.type !== 'device') {
+    $('wb-transcript').style.display = 'block';
+    $('wb-console-term').style.display = 'none';
+    $('wb-console-btns').style.display = 'none';
+    $('wb-console-keys').style.display = 'none';
+    $('wb-term-title').textContent = wbTarget.type === 'cluster' ? '集群执行记录' : '主机执行记录';
+    $('wb-term-status').innerHTML = '<span class="dot dot-unknown"></span>—';
+    const conflict = $('wb-term-conflict');
+    conflict.style.display = 'none'; conflict.innerHTML = '';
+    renderWbTranscript();
+    return;
+  }
   const isConsole = !!(dev && dev.connection_type === 'console');
   $('wb-transcript').style.display = isConsole ? 'none' : 'block';
   $('wb-console-term').style.display = isConsole ? 'block' : 'none';
@@ -5182,7 +5391,7 @@ function renderWbTermMode() {
       + `<div style="margin-top:8px"><button class="btn-danger btn-sm write-only" onclick="disconnectConsoleTerm()">断开原终端连接</button></div></div>`;
   } else if (isConsole && wsHere) {
     conflict.style.display = 'block';
-    conflict.innerHTML = `<div class="info-banner" style="margin:0">终端已连接，与「设备 → Console 直连」页共享同一串口会话，两处输出同步。终端直连为管理员交互会话；下方手动命令框仍走分级审批，但串口被占用期间不能同时执行，需先断开终端。</div>`;
+    conflict.innerHTML = `<div class="info-banner" style="margin:0">终端已连接，与「纳管 → Console 直连」页共享同一串口会话，两处输出同步。终端直连为管理员交互会话；下方手动命令框仍走分级审批，但串口被占用期间不能同时执行，需先断开终端。</div>`;
   } else {
     conflict.style.display = 'none';
     conflict.innerHTML = '';
@@ -5206,8 +5415,10 @@ function wbTranscriptAppend(deviceId, text) {
 function renderWbTranscript() {
   const el = $('wb-transcript'); if (!el) return;
   const dev = wbDevice();
+  const info = wbTargetInfo();
   el.textContent = (dev && wbTranscripts[String(dev.id)])
-    || (dev ? `[${dev.name} 命令转录：手动命令与 Agent 只读命令的输入/输出会按时间追加到这里]\n` : '[暂无设备]\n');
+    || (dev ? `[${dev.name} 命令转录：手动命令与 Agent 只读命令的输入/输出会按时间追加到这里]\n`
+      : info ? `[${info.name}：跨目标审批单的执行进度与汇总见右下审批区]\n` : '[暂无目标]\n');
   el.scrollTop = el.scrollHeight;
 }
 function clearWorkbenchTerm() {
@@ -5227,7 +5438,7 @@ async function execWorkbenchCommand() {
   const input = $('wb-cmd-input');
   const command = input.value.trim();
   const targetInterface = ($('wb-target-interface') || {}).value || '';
-  if (!dev) { toast('请先选择设备'); return; }
+  if (!dev) { toast('手动命令仅对网络设备开放；主机/集群请在对话区下达'); return; }
   if (!command) return;
   if (consoleWs && String(consoleTermDeviceId) === String(dev.id)) {
     toast('串口正被终端会话占用：请先断开终端，再用手动命令框走分级审批执行');
@@ -5274,7 +5485,7 @@ async function execWorkbenchCommand() {
     log(`[被拒绝] ${e.message}\n`);
     toast(e.message);
   } finally {
-    $('btn-wb-exec').disabled = !deviceCache.length;
+    $('btn-wb-exec').disabled = !(wbTarget.type === 'device' && wbTarget.id != null);
     $('btn-wb-exec').textContent = '执行';
     refreshApprovalBadge();
   }
@@ -5330,26 +5541,44 @@ async function loadApprovals(btn) {
   const run = async () => {
     const showAll = $('wb-approval-all') && $('wb-approval-all').checked;
     const qs = new URLSearchParams({status: 'pending', limit: '100'});
-    if (!showAll && wbDeviceId != null) qs.set('device_id', wbDeviceId);
-    const [pending, all] = await Promise.all([
+    if (!showAll && wbTarget.type === 'device' && wbDeviceId != null) qs.set('device_id', wbDeviceId);
+    const [pendingR, allR, txR] = await Promise.allSettled([
       api('/api/approvals?' + qs),
       api('/api/approvals?limit=30'),
+      api('/api/transactions'),
     ]);
+    if (pendingR.status === 'rejected' && txR.status === 'rejected') throw pendingR.reason;
+    const pending = pendingR.status === 'fulfilled' ? pendingR.value : {items: []};
+    const all = allR.status === 'fulfilled' ? allR.value : {items: []};
     const openMeta = new Set([...document.querySelectorAll(
       '#wb-approval-list [data-approval-row] .approval-meta[open]')]
       .map(el => el.closest('[data-approval-row]').dataset.approvalRow));
     const historyWasOpen = !!document.querySelector(
       '#wb-approval-history-details[open]');
-    wbPendingCache = pending.items || [];
+    const checkedTx = new Set([...document.querySelectorAll('.tx-confirm-high:checked')]
+      .map(el => el.dataset.txId));
+    wbPendingCache = (!showAll && wbTarget.type !== 'device') ? [] : (pending.items || []);
     wbHistoryCache = (all.items || []).filter(a => a.status !== 'pending').slice(0, 10);
     syncApprovalMirrors(wbPendingCache, wbHistoryCache);
-    const globalPending = pending.pending_count ?? wbPendingCache.length;
+    /* 跨目标事务：字段缺失/接口未就绪时容错为空，不影响单设备审批 */
+    txCache = txR.status === 'fulfilled'
+      ? ((txR.value && (txR.value.transactions || txR.value.items)) || []) : txCache;
+    await refreshTxDetails();
+    const txPending = txCache.filter(txIsPending).length;
+    const globalPending = (pending.pending_count ?? wbPendingCache.length) + txPending;
     $('wb-pending-count').textContent = globalPending;
     setApprovalBadges(globalPending);
     renderBulkApprovalButton();
-    $('wb-approval-list').innerHTML = wbPendingCache.length
-      ? wbPendingCache.map(a => approvalRowHtml(a, 'queue')).join('')
-      : `<p class="muted">${showAll ? '暂无待审批命令' : '当前设备暂无待审批命令'}</p>`;
+    const txHtml = renderTransactionsHtml(showAll);
+    const approvalHtml = wbPendingCache.map(a => approvalRowHtml(a, 'queue')).join('');
+    $('wb-approval-list').innerHTML = (txHtml || approvalHtml)
+      ? ((txHtml && approvalHtml) ? '<div class="section-label">跨目标审批单</div>' : '') + txHtml
+        + ((txHtml && approvalHtml) ? '<div class="section-label">单设备审批单</div>' : '') + approvalHtml
+      : `<p class="muted">${showAll ? '暂无待审批单' : '当前目标暂无待审批单'}</p>`;
+    checkedTx.forEach(id => {
+      const box = document.querySelector(`.tx-confirm-high[data-tx-id="${id}"]`);
+      if (box) { box.checked = true; onTxHighRiskCheck(box); }
+    });
     openMeta.forEach(id => {
       const meta = document.querySelector(
         `#wb-approval-list [data-approval-row="${id}"] .approval-meta`);
@@ -5360,6 +5589,7 @@ async function loadApprovals(btn) {
       const historyEl = $('wb-approval-history-details');
       if (historyEl) historyEl.open = true;
     }
+    manageTxPolling();
   };
   if (btn && btn !== true) await busy(btn, run, '刷新中…');
   else { try { await run(); } catch (e) { if (!silent) toast(e.message); } }
@@ -5373,8 +5603,16 @@ function setApprovalBadges(count) {
 }
 async function refreshApprovalBadge() {
   try {
-    const r = await api('/api/approvals?status=pending&limit=1');
-    setApprovalBadges(r.pending_count ?? 0);
+    const [r, tx] = await Promise.allSettled([
+      api('/api/approvals?status=pending&limit=1'),
+      api('/api/transactions'),
+    ]);
+    let count = r.status === 'fulfilled' ? (r.value.pending_count ?? 0) : 0;
+    if (tx.status === 'fulfilled') {
+      const list = (tx.value && (tx.value.transactions || tx.value.items)) || [];
+      count += list.filter(txIsPending).length;
+    }
+    setApprovalBadges(count);
   } catch (e) { /* 角标失败静默 */ }
 }
 async function focusApproval(approvalId) {
@@ -5608,7 +5846,595 @@ function startWorkbenchPolling() {
 function stopWorkbenchPolling() {
   if (wbPollTimer) clearInterval(wbPollTimer);
   if (wbTickTimer) clearInterval(wbTickTimer);
-  wbPollTimer = wbTickTimer = null;
+  if (txPollTimer) clearInterval(txPollTimer);
+  wbPollTimer = wbTickTimer = txPollTimer = null;
+}
+
+/* ===== v3.0 纳管：Linux 主机 / 集群 / 跨目标事务 ===== */
+function switchManageTab(tab) {
+  manageTab = tab;
+  document.querySelectorAll('[data-manage-tab]').forEach(el =>
+    el.classList.toggle('active', el.dataset.manageTab === tab));
+  ['device', 'host', 'cluster'].forEach(t => {
+    const el = $('manage-pane-' + t);
+    if (el) el.style.display = t === tab ? '' : 'none';
+  });
+  if (tab === 'host') loadHosts(false);
+  if (tab === 'cluster') loadClusters(false);
+}
+async function loadHostsClusters(notify) {
+  await Promise.allSettled([loadHosts(notify), loadClusters(notify), loadTargets()]);
+  fillWorkbenchDevices();
+}
+async function loadTargets() {
+  try {
+    const r = await api('/api/targets');
+    targetCache = (r && r.targets) || [];
+  } catch (e) { targetCache = []; /* 接口未就绪时由三类缓存拼装 */ }
+}
+function genericStatusTag(status) {
+  const st = String(status || '').toLowerCase();
+  if (!st) return '<span class="tag tag-gray">未知</span>';
+  const cls = ['online', 'running', 'ok', 'healthy', 'up'].includes(st) ? 'tag-ok'
+    : ['offline', 'stopped', 'error', 'failed', 'down'].includes(st) ? 'tag-crit'
+    : ['pending', 'starting', 'stopping', 'degraded', 'partial'].includes(st) ? 'tag-warn' : 'tag-gray';
+  const label = {online: '在线', offline: '离线', running: '运行中', stopped: '已停止',
+    ok: '正常', healthy: '健康', error: '异常', failed: '失败', unknown: '未知'}[st] || status;
+  return `<span class="tag ${cls}">${esc(label)}</span>`;
+}
+function resultPreHtml(r) {
+  if (r == null) return '<p class="muted">无返回内容</p>';
+  const summary = r.summary || r.message || r.detail || '';
+  const body = r.output || r.result || r.data || null;
+  let html = '';
+  if (summary && typeof summary === 'string') html += `<p style="line-height:1.7">${esc(summary)}</p>`;
+  const payload = body != null ? body : r;
+  html += `<pre>${esc(typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2))}</pre>`;
+  return html;
+}
+
+/* ----- Linux 主机 ----- */
+async function loadHosts(notify) {
+  try {
+    const r = await api('/api/hosts');
+    hostCache = (r && (r.hosts || r.items)) || (Array.isArray(r) ? r : []);
+    renderHosts();
+  } catch (e) {
+    if (notify) toast('主机列表加载失败：' + e.message);
+    const el = $('host-rows');
+    if (el && !hostCache.length) el.innerHTML = `<tr><td colspan="8" class="muted">主机接口暂不可用：${esc(e.message)}</td></tr>`;
+  }
+}
+function hostProfileSummary(h) {
+  const p = (h && h.profile) || {};
+  if (typeof p === 'string') return p;
+  const bits = [];
+  if (p.os) bits.push(p.os);
+  if (p.cpu) bits.push(p.cpu);
+  if (p.memory_gb != null) bits.push(p.memory_gb + 'GB 内存');
+  if (p.gpu) bits.push(p.gpu);
+  if (p.docker) bits.push('Docker ' + p.docker);
+  return bits.join(' · ');
+}
+function renderHosts() {
+  const el = $('host-rows'); if (!el) return;
+  const kw = (($('host-search') || {}).value || '').trim().toLowerCase();
+  const rows = hostCache.filter(h => !kw
+    || [h.name, h.ip, h.role, h.group_name, h.username].join(' ').toLowerCase().includes(kw));
+  el.innerHTML = rows.map(h => `<tr>
+    <td>${genericStatusTag(h.status)}</td>
+    <td>${esc(h.name)} ${h.is_mock ? '<span class="tag tag-mock">演示</span>' : ''}</td>
+    <td>${esc(h.ip || '—')}${h.port ? ':' + esc(h.port) : ''}</td>
+    <td>${esc(h.username || '—')}</td><td>${esc(h.role || '—')}</td><td>${esc(h.group_name || '—')}</td>
+    <td class="muted">${esc(hostProfileSummary(h) || '暂无画像')}</td>
+    <td><div class="row">
+      <button class="btn-ghost btn-sm" onclick="gotoWorkbench(${Number(h.id)},'host')">工作台</button>
+      <button class="btn-ghost btn-sm write-only" onclick="testHost(${Number(h.id)},this)">测试连接</button>
+      <button class="btn-ghost btn-sm write-only" onclick="refreshHostProfile(${Number(h.id)},this)">刷新画像</button>
+      ${h.profile ? `<button class="btn-ghost btn-sm" onclick="showHostProfile(${Number(h.id)})">画像</button>` : ''}
+      <button class="btn-ghost btn-sm write-only" onclick="openHostModal(${Number(h.id)})">编辑</button>
+      <button class="btn-danger btn-sm write-only" onclick="deleteHost(${Number(h.id)})">删除</button>
+    </div></td></tr>`).join('')
+    || '<tr><td colspan="8" class="muted">暂无主机，点「添加主机」纳管</td></tr>';
+}
+function openHostModal(id) {
+  const h = hostCache.find(x => String(x.id) === String(id));
+  $('host-modal-title').textContent = h ? '编辑 Linux 主机' : '添加 Linux 主机';
+  $('host-id').value = h ? h.id : '';
+  $('host-name').value = h ? (h.name || '') : '';
+  $('host-ip').value = h ? (h.ip || '') : '';
+  $('host-port').value = h ? (h.port || 22) : 22;
+  $('host-username').value = h ? (h.username || '') : '';
+  $('host-password').value = '';
+  $('host-role').value = h ? (h.role || '') : '';
+  $('host-group').value = h ? (h.group_name || '默认分组') : '默认分组';
+  $('host-remark').value = h ? (h.remark || '') : '';
+  $('host-is-mock').checked = !!(h && h.is_mock);
+  $('host-modal').style.display = 'block';
+}
+async function saveHost(btn) {
+  const id = $('host-id').value;
+  const body = {
+    name: $('host-name').value.trim(), ip: $('host-ip').value.trim(),
+    port: parseInt($('host-port').value) || 22,
+    username: $('host-username').value.trim(), password: $('host-password').value,
+    role: $('host-role').value, group_name: $('host-group').value.trim() || '默认分组',
+    remark: $('host-remark').value.trim(), is_mock: $('host-is-mock').checked,
+  };
+  if (!body.name) { toast('请填写主机名称'); return; }
+  if (!body.ip) { toast('请填写主机 IP'); return; }
+  await busy(btn, async () => {
+    await api(id ? '/api/hosts/' + id : '/api/hosts',
+      {method: id ? 'PUT' : 'POST', body: JSON.stringify(body)});
+    closeModal('host-modal'); toast('主机已保存');
+    await loadHostsClusters(false);
+  }, '保存中…');
+}
+async function deleteHost(id) {
+  const h = hostCache.find(x => String(x.id) === String(id));
+  if (!confirm(`确认删除主机「${h ? h.name : id}」？`)) return;
+  try {
+    await api('/api/hosts/' + id, {method: 'DELETE'});
+    toast('已删除'); await loadHostsClusters(false);
+  } catch (e) { toast(e.message); }
+}
+async function testHost(id, btn) {
+  await busy(btn, async () => {
+    const r = await postJson(`/api/hosts/${id}/test`, {});
+    const ok = r.ok !== false && !r.error;
+    showContent('主机连通性测试', `<p>${ok ? '<span class="tag tag-ok">成功</span>' : '<span class="tag tag-crit">失败</span>'}</p>`
+      + resultPreHtml(r));
+    loadHosts(false);
+  }, '测试中…');
+}
+async function refreshHostProfile(id, btn) {
+  await busy(btn, async () => {
+    const r = await postJson(`/api/hosts/${id}/profile/refresh`, {});
+    toast('画像已刷新');
+    await loadHosts(false);
+    const h = hostCache.find(x => String(x.id) === String(id));
+    if (h && h.profile) showHostProfile(id);
+    else if (r && (r.profile || r.output)) showContent('主机画像', resultPreHtml(r.profile || r));
+  }, '采集中…');
+}
+function showHostProfile(id) {
+  const h = hostCache.find(x => String(x.id) === String(id));
+  if (!h) return;
+  const p = h.profile || {};
+  if (typeof p === 'string') { showContent('主机画像 · ' + h.name, `<pre>${esc(p)}</pre>`); return; }
+  const kv = [['操作系统', p.os], ['CPU', p.cpu], ['内存', p.memory_gb != null ? p.memory_gb + ' GB' : ''],
+    ['磁盘可用', p.disk_free_gb != null ? p.disk_free_gb + ' GB' : ''], ['GPU', p.gpu],
+    ['驱动', p.driver], ['CUDA', p.cuda], ['Docker', p.docker]]
+    .filter(([, v]) => v != null && v !== '')
+    .map(([k, v]) => `<div>${esc(k)}：<b>${esc(v)}</b></div>`).join('');
+  const listHtml = (title, arr) => {
+    if (!Array.isArray(arr) || !arr.length) return '';
+    return `<h4 class="settings-sub">${esc(title)}</h4><table><tbody>` + arr.map(x =>
+      `<tr><td>${esc(typeof x === 'string' ? x
+        : [x.name, x.speed, x.mtu ? 'MTU ' + x.mtu : '', x.state || x.status || ''].filter(Boolean).join(' · ')
+          || JSON.stringify(x))}</td></tr>`).join('') + '</tbody></table>';
+  };
+  showContent('主机画像 · ' + h.name,
+    `<div class="kv-grid">${kv || '<span class="muted">暂无画像字段</span>'}</div>`
+    + listHtml('网络接口', p.interfaces) + listHtml('RDMA', p.rdma));
+}
+
+/* ----- 集群 ----- */
+async function loadClusters(notify) {
+  try {
+    const r = await api('/api/clusters');
+    clusterCache = (r && (r.clusters || r.items)) || (Array.isArray(r) ? r : []);
+    renderClusters();
+  } catch (e) {
+    if (notify) toast('集群列表加载失败：' + e.message);
+    const el = $('cluster-rows');
+    if (el && !clusterCache.length) el.innerHTML = `<tr><td colspan="5" class="muted">集群接口暂不可用：${esc(e.message)}</td></tr>`;
+  }
+}
+function clusterServiceText(c) {
+  const svc = (c && c.service) || {};
+  const bits = [svc.engine, svc.model, svc.port ? ':' + svc.port : ''].filter(Boolean).join(' · ');
+  return (bits ? esc(bits) + ' ' : '') + (svc.status ? genericStatusTag(svc.status) : '<span class="muted">未配置</span>');
+}
+function renderClusters() {
+  const el = $('cluster-rows'); if (!el) return;
+  el.innerHTML = clusterCache.map(c => {
+    const members = c.members || [];
+    const memberText = members.map(m =>
+      `${esc(m.host_name || ('主机 #' + m.host_id))}${m.role ? '（' + esc(m.role) + '）' : ''}`).join('、');
+    return `<tr>
+    <td>${esc(c.name)}${c.remark ? `<div class="muted">${esc(c.remark)}</div>` : ''}</td>
+    <td>${members.length} 台${memberText ? `<div class="muted">${memberText}</div>` : ''}</td>
+    <td>${esc(c.switch_name || (c.switch_device_id ? '设备 #' + c.switch_device_id : '—'))}</td>
+    <td>${clusterServiceText(c)}</td>
+    <td><div class="row">
+      <button class="btn-ghost btn-sm" onclick="showClusterDetail(${Number(c.id)},this)">详情</button>
+      <button class="btn-ghost btn-sm" onclick="gotoWorkbench(${Number(c.id)},'cluster')">工作台</button>
+      <button class="btn-ghost btn-sm write-only" onclick="openClusterModal(${Number(c.id)})">编辑</button>
+      <button class="btn-danger btn-sm write-only" onclick="deleteCluster(${Number(c.id)})">删除</button>
+    </div></td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">暂无集群，点「添加集群」组建</td></tr>';
+}
+function syncClusterHeadOptions(keepValue) {
+  const picked = [...document.querySelectorAll('.cluster-member-pick:checked')]
+    .map(el => Number(el.value));
+  const sel = $('cluster-head');
+  const cur = keepValue != null ? String(keepValue) : sel.value;
+  sel.innerHTML = picked.map(id => {
+    const h = hostCache.find(x => String(x.id) === String(id));
+    return `<option value="${id}">${esc(h ? h.name : '主机 #' + id)}</option>`;
+  }).join('') || '<option value="">（先勾选成员主机）</option>';
+  if (cur && picked.some(id => String(id) === cur)) sel.value = cur;
+}
+async function openClusterModal(id) {
+  if (!hostCache.length) await loadHosts(false);
+  const c = clusterCache.find(x => String(x.id) === String(id));
+  $('cluster-modal-title').textContent = c ? '编辑集群' : '添加集群';
+  $('cluster-id').value = c ? c.id : '';
+  $('cluster-name').value = c ? (c.name || '') : '';
+  $('cluster-remark').value = c ? (c.remark || '') : '';
+  const memberIds = new Set(((c && c.members) || []).map(m => String(m.host_id)));
+  $('cluster-members').innerHTML = hostCache.length
+    ? hostCache.map(h => `<label><input type="checkbox" class="cluster-member-pick" value="${h.id}"
+        ${memberIds.has(String(h.id)) ? 'checked' : ''} onchange="syncClusterHeadOptions()"> ${esc(h.name)}（${esc(h.ip || '—')}）</label>`).join('')
+    : '<span class="muted">暂无主机，请先在「Linux 主机」页纳管</span>';
+  const headMember = ((c && c.members) || []).find(m => m.role === 'head');
+  syncClusterHeadOptions(c ? (c.head_host_id ?? (headMember && headMember.host_id)) : null);
+  $('cluster-switch').innerHTML = '<option value="">（不关联）</option>' + deviceCache.map(d =>
+    `<option value="${d.id}">${esc(d.name)}（${esc(d.ip || d.serial_port || '—')}）</option>`).join('');
+  if (c && c.switch_device_id) $('cluster-switch').value = String(c.switch_device_id);
+  const svc = (c && c.service) || {};
+  $('cluster-svc-engine').value = svc.engine || '';
+  $('cluster-svc-model').value = svc.model || '';
+  $('cluster-svc-image').value = svc.image || '';
+  $('cluster-svc-port').value = svc.port || '';
+  $('cluster-modal').style.display = 'block';
+}
+async function saveCluster(btn) {
+  const id = $('cluster-id').value;
+  const memberIds = [...document.querySelectorAll('.cluster-member-pick:checked')]
+    .map(el => Number(el.value));
+  const body = {
+    name: $('cluster-name').value.trim(), remark: $('cluster-remark').value.trim(),
+    member_host_ids: memberIds,
+    head_host_id: $('cluster-head').value ? Number($('cluster-head').value) : null,
+    switch_device_id: $('cluster-switch').value ? Number($('cluster-switch').value) : null,
+    service: {
+      engine: $('cluster-svc-engine').value,
+      model: $('cluster-svc-model').value.trim(),
+      image: $('cluster-svc-image').value.trim(),
+      port: $('cluster-svc-port').value ? Number($('cluster-svc-port').value) : null,
+    },
+  };
+  if (!body.name) { toast('请填写集群名称'); return; }
+  if (!memberIds.length) { toast('请至少勾选一台成员主机'); return; }
+  await busy(btn, async () => {
+    await api(id ? '/api/clusters/' + id : '/api/clusters',
+      {method: id ? 'PUT' : 'POST', body: JSON.stringify(body)});
+    closeModal('cluster-modal'); toast('集群已保存');
+    await loadHostsClusters(false);
+    if (clusterDetailCache && String(clusterDetailCache.id) === String(id)) showClusterDetail(Number(id));
+  }, '保存中…');
+}
+async function deleteCluster(id) {
+  const c = clusterCache.find(x => String(x.id) === String(id));
+  if (!confirm(`确认删除集群「${c ? c.name : id}」？成员主机本身不会被删除。`)) return;
+  try {
+    await api('/api/clusters/' + id, {method: 'DELETE'});
+    toast('已删除');
+    if (clusterDetailCache && String(clusterDetailCache.id) === String(id)) {
+      clusterDetailCache = null; $('cluster-detail').innerHTML = '';
+    }
+    await loadHostsClusters(false);
+  } catch (e) { toast(e.message); }
+}
+async function showClusterDetail(id, btn) {
+  const run = async () => {
+    let detail = null;
+    try { detail = await api('/api/clusters/' + id); } catch (e) { /* 退回列表缓存 */ }
+    const c = (detail && (detail.cluster || detail)) || clusterCache.find(x => String(x.id) === String(id)) || {id};
+    clusterDetailCache = {...c, id};
+    renderClusterDetail(clusterDetailCache);
+    const el = $('cluster-detail');
+    if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});
+  };
+  if (btn) await busy(btn, run, '加载中…'); else await run();
+}
+function renderClusterDetail(c) {
+  const el = $('cluster-detail'); if (!el) return;
+  const profile = c.profile || {};
+  const nodes = profile.nodes || c.members || [];
+  const fabric = profile.fabric || c.fabric || null;
+  const svc = profile.service || c.service || {};
+  const nodeRows = (Array.isArray(nodes) ? nodes : []).map(n => {
+    const h = hostCache.find(x => String(x.id) === String(n.host_id ?? n.id));
+    const name = n.host_name || n.name || (h && h.name) || ('主机 #' + (n.host_id ?? n.id ?? '—'));
+    const prof = n.profile || (h && h.profile) || {};
+    return `<tr><td>${esc(name)}</td><td>${esc(n.role || (h && h.role) || '—')}</td>
+      <td>${genericStatusTag(n.status || (h && h.status))}</td>
+      <td class="muted">${esc(typeof prof === 'string' ? prof
+        : [prof.os, prof.gpu, prof.memory_gb != null ? prof.memory_gb + 'GB' : '', prof.docker ? 'Docker ' + prof.docker : '']
+          .filter(Boolean).join(' · ') || '—')}</td></tr>`;
+  }).join('');
+  const fabricHtml = fabric == null ? '<span class="muted">暂无 fabric 数据，点「巡检」采集</span>'
+    : typeof fabric === 'string' ? esc(fabric)
+    : `<div class="kv-grid">${Object.entries(fabric).map(([k, v]) =>
+        `<div>${esc(k)}：<b>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</b></div>`).join('') || '<span class="muted">—</span>'}</div>`;
+  el.innerHTML = `<div class="card">
+    <div class="row"><h3 style="margin:0;flex:1">集群详情 · ${esc(c.name || ('#' + c.id))}</h3>
+      <button class="btn-ghost btn-sm" onclick="gotoWorkbench(${Number(c.id)},'cluster')">在工作台对话</button>
+      <button class="btn-ghost btn-sm" onclick="showClusterDetail(${Number(c.id)},this)">刷新</button></div>
+    <div class="kv-grid" style="margin-top:10px">
+      <div>高速交换机：<b>${esc(c.switch_name || (c.switch_device_id ? '设备 #' + c.switch_device_id : '未关联'))}</b></div>
+      <div>推理服务：<b>${esc([svc.engine, svc.model].filter(Boolean).join(' · ') || '未配置')}</b>
+        ${svc.port ? ' :' + esc(svc.port) : ''} ${svc.status ? genericStatusTag(svc.status) : ''}</div>
+      ${svc.image ? `<div>镜像：<b>${esc(svc.image)}</b></div>` : ''}
+      ${c.remark ? `<div>备注：<b>${esc(c.remark)}</b></div>` : ''}
+    </div>
+    <h4 class="settings-sub">节点</h4>
+    <table><thead><tr><th>节点</th><th>角色</th><th>状态</th><th>画像摘要</th></tr></thead>
+    <tbody>${nodeRows || '<tr><td colspan="4" class="muted">暂无节点数据</td></tr>'}</tbody></table>
+    <h4 class="settings-sub">Fabric（高速互联）</h4>
+    ${fabricHtml}
+    <div class="row" style="margin-top:14px">
+      <button class="btn-ghost btn-sm" onclick="clusterReadonly(${Number(c.id)},'inspect',this)">巡检</button>
+      <button class="btn-ghost btn-sm" onclick="clusterReadonly(${Number(c.id)},'service/status',this)">服务状态</button>
+      <button class="btn-ghost btn-sm" onclick="clusterReadonly(${Number(c.id)},'service/health',this)">健康检查</button>
+      <button class="btn-ghost btn-sm" onclick="clusterReadonly(${Number(c.id)},'service/benchmark',this)">测速</button>
+      <span style="flex:1"></span>
+      <button class="btn btn-sm write-only" onclick="clusterServiceAction(${Number(c.id)},'start',this)">启动服务</button>
+      <button class="btn-ghost btn-sm write-only" onclick="clusterServiceAction(${Number(c.id)},'restart',this)">重启服务</button>
+      <button class="btn-danger btn-sm write-only" onclick="clusterServiceAction(${Number(c.id)},'stop',this)">停止服务</button>
+    </div>
+    <p class="muted" style="margin-top:8px">启动 / 停止 / 重启只生成跨目标审批单，批准后才执行。</p>
+    <div id="cluster-action-result" class="cluster-result"></div>
+  </div>`;
+}
+async function clusterReadonly(id, action, btn) {
+  const label = {inspect: '巡检', 'service/status': '服务状态',
+    'service/health': '健康检查', 'service/benchmark': '测速'}[action] || action;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/clusters/${id}/${action}`, {});
+    const box = $('cluster-action-result');
+    if (box) box.innerHTML = `<h4 class="settings-sub">${esc(label)}结果</h4>` + resultPreHtml(r);
+    if (action === 'inspect') { await loadClusters(false); }
+  }, label + '中…');
+}
+async function clusterServiceAction(id, action, btn) {
+  const label = {start: '启动', stop: '停止', restart: '重启'}[action] || action;
+  const c = clusterCache.find(x => String(x.id) === String(id)) || clusterDetailCache || {};
+  if (!confirm(`为集群「${c.name || id}」生成${label}推理服务的审批单？\n只建单、不直接执行，批准后按阶段执行。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/clusters/${id}/service/${action}`, {});
+    const tx = (r && (r.transaction || r)) || {};
+    toast(`已生成跨目标审批单${tx.id ? ' #' + tx.id : ''}，请在工作台审批区批准`);
+    setWbTarget('cluster', id);
+    switchView('workbench');
+    await loadApprovals(true);
+    if (tx.id) focusTransaction(tx.id);
+  }, '建单中…');
+}
+
+/* ----- 跨目标事务（分阶段审批单） ----- */
+const TX_STATUS = {pending: ['待审批', 'tag-pending'], awaiting_approval: ['待审批', 'tag-pending'],
+  partially_approved: ['部分批准', 'tag-warn'], approved: ['执行中', 'tag-info'],
+  running: ['执行中', 'tag-info'], executing: ['执行中', 'tag-info'],
+  executed: ['已完成', 'tag-ok'], completed: ['已完成', 'tag-ok'], success: ['已完成', 'tag-ok'],
+  failed: ['失败', 'tag-crit'], partial: ['部分完成', 'tag-warn'],
+  partially_failed: ['部分失败', 'tag-warn'], rejected: ['已拒绝', 'tag-crit'],
+  expired: ['已过期', 'tag-gray'], rolled_back: ['已回滚', 'tag-gray']};
+const TX_TERMINAL = ['executed', 'completed', 'success', 'failed', 'partial',
+  'partially_failed', 'rejected', 'expired', 'rolled_back'];
+function txIsPending(tx) {
+  return ['pending', 'awaiting_approval', 'partially_approved'].includes(String(tx && tx.status || '').toLowerCase());
+}
+function txIsRunning(tx) {
+  return ['approved', 'running', 'executing'].includes(String(tx && tx.status || '').toLowerCase());
+}
+function txMerged(tx) {
+  const detail = txDetailCache.get(Number(tx.id));
+  return detail ? {...tx, ...detail} : tx;
+}
+async function refreshTxDetails() {
+  const need = txCache.filter(tx => txIsPending(tx) || txIsRunning(tx)
+    || !txDetailCache.has(Number(tx.id))).slice(0, 12);
+  await Promise.allSettled(need.map(async tx => {
+    const d = await api('/api/transactions/' + tx.id);
+    if (d) txDetailCache.set(Number(tx.id), d.transaction || d);
+  }));
+}
+function txRiskLevel(tx) {
+  const levels = [tx.risk, tx.risk_level, ...(tx.stages || []).map(st => st.risk || st.risk_level)]
+    .map(x => String(x || '').toLowerCase());
+  if (levels.includes('catastrophic')) return 'catastrophic';
+  if (levels.includes('high')) return 'high';
+  if (levels.includes('medium')) return 'medium';
+  if (levels.includes('low')) return 'low';
+  return '';
+}
+function txVisibleForTarget(tx, showAll) {
+  if (showAll) return true;
+  const t = wbTarget || {};
+  if (t.id == null) return true;
+  if (t.type === 'cluster') return String(tx.cluster_id ?? '') === String(t.id);
+  return (tx.stages || []).some(st => String(st.target_type || '') === t.type
+    && String(st.target_id ?? '') === String(t.id))
+    || (t.type === 'device' && tx.cluster_id == null && !(tx.stages || []).length);
+}
+function renderTransactionsHtml(showAll) {
+  const merged = txCache.map(txMerged).filter(tx => txVisibleForTarget(tx, showAll));
+  const active = merged.filter(tx => !TX_TERMINAL.includes(String(tx.status || '').toLowerCase()));
+  const terminal = merged.filter(tx => TX_TERMINAL.includes(String(tx.status || '').toLowerCase())).slice(0, 5);
+  return [...active, ...terminal].map(txCardHtml).join('');
+}
+function txProgressHtml(tx) {
+  const p = tx.progress || {};
+  const stages = tx.stages || [];
+  const doneStages = stages.filter(st =>
+    ['executed', 'success', 'completed', 'skipped'].includes(String(st.status || '').toLowerCase())).length;
+  let pct = p.percent != null ? Number(p.percent)
+    : stages.length ? Math.round(doneStages / stages.length * 100) : 0;
+  if (TX_TERMINAL.includes(String(tx.status || '').toLowerCase())
+      && ['executed', 'completed', 'success'].includes(String(tx.status).toLowerCase())) pct = 100;
+  pct = Math.max(0, Math.min(100, isNaN(pct) ? 0 : pct));
+  if (!txIsRunning(tx) && !p.message && pct === 0) return '';
+  const bits = [];
+  if (p.stage != null || p.total_stages != null) bits.push(`阶段 ${p.stage ?? '—'}/${p.total_stages ?? stages.length ?? '—'}`);
+  else if (stages.length) bits.push(`阶段 ${doneStages}/${stages.length}`);
+  if (p.line != null || p.total_lines != null) bits.push(`第 ${p.line ?? '—'}/${p.total_lines ?? '—'} 行`);
+  if (p.message) bits.push(p.message);
+  const runningStage = stages.find(st => String(st.status || '').toLowerCase() === 'running');
+  if (runningStage && !p.message) bits.push('当前：' + (runningStage.title || runningStage.target_name || '执行中'));
+  return `<div class="tx-progress">${txIsRunning(tx) ? '<span class="activity-spinner"></span>' : ''}
+    <span>${pct}%</span><span class="tx-progress-bar"><span style="width:${pct}%"></span></span>
+    <span>${esc(bits.join(' · '))}</span></div>`;
+}
+function stageCardHtml(tx, st, idx) {
+  const stStatus = String(st.status || 'pending').toLowerCase();
+  const [stLabel, stCls] = TX_STATUS[stStatus] || [st.status || '待执行', 'tag-gray'];
+  const actions = st.actions || [];
+  const verify = st.verification || {};
+  const canStageApprove = isAdmin() && txIsPending(tx)
+    && ['pending', 'awaiting_approval', ''].includes(stStatus)
+    && !txActionInFlight.has(Number(tx.id));
+  const stageIndex = st.index != null ? st.index : idx;
+  return `<div class="stage-card is-${esc(stStatus)}">
+    <div class="row" style="gap:6px">
+      <b>阶段 ${esc(stageIndex)}${st.title ? ' · ' + esc(st.title) : ''}</b>
+      <span class="tag ${stCls}">${esc(stLabel)}</span>
+      ${riskTagHtml(String(st.risk || st.risk_level || '').toLowerCase())}
+      <span class="muted">${esc({device: '网络设备', host: 'Linux 主机', cluster: '集群'}[st.target_type] || st.target_type || '')}
+        ${esc(st.target_name || (st.target_id != null ? '#' + st.target_id : ''))}</span>
+      <span style="flex:1"></span>
+      ${canStageApprove ? `<button class="btn-ghost btn-xs tx-approve-btn" data-tx-id="${Number(tx.id)}"
+        ${['high', 'catastrophic'].includes(txRiskLevel(tx)) ? 'disabled' : ''}
+        onclick="approveTransaction(${Number(tx.id)},'stage',${Number(stageIndex)},this)">批准本阶段</button>` : ''}
+    </div>
+    ${actions.length ? `<div style="margin-top:6px">${actions.map((a, i) =>
+      `<div>${i + 1}. ${a.kind ? `<span class="tag tag-gray">${esc(a.kind)}</span> ` : ''}<code>${esc(maskCommandForDisplay(a.command || ''))}</code>${a.expected ? `<div class="muted" style="margin-left:16px">预期：${esc(a.expected)}</div>` : ''}</div>`).join('')}</div>` : ''}
+    ${verify.command ? `<div class="muted" style="margin-top:5px">验证：<code>${esc(maskCommandForDisplay(verify.command))}</code>${verify.expect_contains ? ` 应包含「${esc(verify.expect_contains)}」` : ''}</div>` : ''}
+    ${st.error ? `<div class="approval-warning">失败：${esc(st.error)}</div>` : ''}
+    ${st.output ? `<details class="approval-meta" style="padding-left:0"><summary>阶段输出 <span class="activity-chevron">›</span></summary>
+      <div class="approval-meta-body"><pre style="max-height:220px;overflow:auto">${esc(String(st.output).slice(0, 8000))}</pre></div></details>` : ''}
+  </div>`;
+}
+function txCardHtml(tx) {
+  const status = String(tx.status || 'pending').toLowerCase();
+  const [label, cls] = TX_STATUS[status] || [tx.status || '待审批', 'tag-pending'];
+  const risk = txRiskLevel(tx);
+  const highRisk = risk === 'high' || risk === 'catastrophic';
+  const busyTx = txActionInFlight.has(Number(tx.id));
+  const cardCls = txIsRunning(tx) ? 'is-running'
+    : ['failed', 'partially_failed'].includes(status) ? 'is-failed'
+    : ['executed', 'completed', 'success'].includes(status) ? 'is-done' : '';
+  const summary = typeof tx.summary === 'string' ? tx.summary
+    : (tx.summary && (tx.summary.headline || tx.summary.message)) || '';
+  const canRollback = isAdmin() && TX_TERMINAL.includes(status)
+    && !['rejected', 'expired', 'rolled_back'].includes(status) && !busyTx;
+  return `<div class="tx-card ${cardCls}" id="tx-card-${Number(tx.id)}" data-tx-card="${Number(tx.id)}">
+    <div class="tx-head">
+      <span class="tx-title">${esc(tx.title || tx.goal || ('跨目标审批单 #' + tx.id))}</span>
+      <span class="tag ${cls}">${esc(label)}</span>${riskTagHtml(risk)}
+      <span class="muted">#${esc(tx.id)}${tx.cluster_id ? ' · 集群 #' + esc(tx.cluster_id) : ''}</span>
+    </div>
+    ${tx.goal && tx.title ? `<div class="muted" style="margin-top:4px">${esc(tx.goal)}</div>` : ''}
+    ${txProgressHtml(tx)}
+    ${(tx.stages || []).map((st, i) => stageCardHtml(tx, st, i)).join('')
+      || '<p class="muted" style="margin-top:6px">阶段明细加载中或暂无</p>'}
+    ${summary ? `<div class="approval-summary ${['failed', 'partially_failed', 'rejected'].includes(status) ? 'is-fail' : 'is-ok'}" style="margin-left:0">${esc(summary)}</div>` : ''}
+    ${tx.expires_at && txIsPending(tx) ? `<div class="muted" style="margin-top:6px">过期 ${esc(tx.expires_at)}（<span data-expires="${esc(tx.expires_at)}">${esc(approvalCountdown(tx.expires_at))}</span>）</div>` : ''}
+    ${isAdmin() && txIsPending(tx) ? `<div class="tx-actions">
+      ${highRisk ? `<label style="margin:0;font-size:13px;color:#a8071a"><input type="checkbox" class="tx-confirm-high"
+        data-tx-id="${Number(tx.id)}" onchange="onTxHighRiskCheck(this)"> 高风险二次确认：已知可能中断服务，确认批准</label>` : ''}
+      <span style="flex:1"></span>
+      <button class="btn btn-xs tx-approve-btn" data-tx-id="${Number(tx.id)}" ${busyTx || highRisk ? 'disabled' : ''}
+        onclick="approveTransaction(${Number(tx.id)},'all',null,this)">${busyTx ? '处理中…' : '整单批准'}</button>
+      <button class="btn-danger btn-xs" ${busyTx ? 'disabled' : ''}
+        onclick="rejectTransaction(${Number(tx.id)},this)">拒绝</button>
+    </div>` : (!isAdmin() && txIsPending(tx) ? '<div class="muted" style="margin-top:8px">仅管理员可审批</div>' : '')}
+    ${canRollback ? `<div class="tx-actions"><button class="btn-ghost btn-xs"
+      onclick="rollbackTransaction(${Number(tx.id)},this)">生成回退提案</button>
+      <span class="muted">只建回退审批单，不直接执行</span></div>` : ''}
+  </div>`;
+}
+function onTxHighRiskCheck(box) {
+  const id = box.dataset.txId;
+  document.querySelectorAll(`.tx-approve-btn[data-tx-id="${id}"]`)
+    .forEach(btn => { btn.disabled = !box.checked; });
+}
+function manageTxPolling() {
+  const anyRunning = txCache.some(txIsRunning) || txActionInFlight.size > 0;
+  if (anyRunning && !txPollTimer && currentView === 'workbench') {
+    txPollTimer = setInterval(() => {
+      if (currentView !== 'workbench') { clearInterval(txPollTimer); txPollTimer = null; return; }
+      loadApprovals(true);
+    }, 2000);
+  } else if (!anyRunning && txPollTimer) {
+    clearInterval(txPollTimer); txPollTimer = null;
+  }
+}
+async function focusTransaction(txId) {
+  switchWbTab('status');
+  let card = $('tx-card-' + txId);
+  if (!card && $('wb-approval-all') && !$('wb-approval-all').checked) {
+    $('wb-approval-all').checked = true;
+    await loadApprovals(true);
+    card = $('tx-card-' + txId);
+  }
+  if (!card) return;
+  card.scrollIntoView({behavior: 'smooth', block: 'center'});
+  card.classList.add('highlight');
+  setTimeout(() => card.classList.remove('highlight'), 2600);
+}
+async function approveTransaction(id, mode, stageIndex, btn) {
+  id = Number(id);
+  const tx = txMerged(txCache.find(x => Number(x.id) === id) || {id});
+  const risk = txRiskLevel(tx);
+  const highRisk = risk === 'high' || risk === 'catastrophic';
+  const box = document.querySelector(`.tx-confirm-high[data-tx-id="${id}"]`);
+  if (highRisk && !(box && box.checked)) { toast('高风险审批单须先勾选二次确认'); return; }
+  const scope = mode === 'stage' ? `阶段 ${stageIndex}` : `整单（${(tx.stages || []).length} 个阶段）`;
+  if (!confirm(`批准跨目标审批单 #${id} 的${scope}？\n${tx.title || tx.goal || ''}\n批准后按阶段顺序执行，进度在审批区实时显示。`)) return;
+  txActionInFlight.add(id);
+  manageTxPolling();
+  await loadApprovals(true);
+  try {
+    const r = await postJson(`/api/transactions/${id}/approve`,
+      {mode, stage_index: stageIndex, confirm_high_risk: highRisk});
+    const fresh = (r && (r.transaction || r)) || {};
+    if (fresh.id) txDetailCache.set(id, fresh);
+    const st = String(fresh.status || '').toLowerCase();
+    toast(['executed', 'completed', 'success'].includes(st) ? `审批单 #${id} 已完成`
+      : ['failed', 'partially_failed'].includes(st) ? `审批单 #${id} 执行失败，汇总见审批区`
+      : `审批单 #${id} 已批准，执行进度见审批区`);
+  } catch (e) {
+    toast('批准失败：' + e.message);
+  } finally {
+    txActionInFlight.delete(id);
+    await loadApprovals(true);
+    refreshApprovalBadge();
+    loadWorkbenchStatus(true);
+  }
+}
+async function rejectTransaction(id, btn) {
+  const reason = prompt(`拒绝跨目标审批单 #${id}，可填写拒绝理由（可留空）：`, '');
+  if (reason === null) return;
+  await busy(btn, async () => {
+    await postJson(`/api/transactions/${id}/reject`, {reason: reason.trim()});
+    toast('已拒绝，未执行');
+    await loadApprovals(true); refreshApprovalBadge();
+  }, '处理中…');
+}
+async function rollbackTransaction(id, btn) {
+  if (!confirm(`为跨目标审批单 #${id} 生成回退提案？\n只建单、不直接执行，仍需批准。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/transactions/${id}/rollback-proposal`, {});
+    const tx = (r && (r.transaction || r)) || {};
+    toast(`已生成回退审批单${tx.id ? ' #' + tx.id : ''}，请核对阶段后批准`);
+    if ($('wb-approval-all')) $('wb-approval-all').checked = true;
+    await loadApprovals(true); refreshApprovalBadge();
+    if (tx.id) focusTransaction(tx.id);
+  }, '建单中…');
 }
 
 /* ===== 故障剧本 ===== */
@@ -5690,7 +6516,7 @@ function bringPlaybookToChat() {
     toast('暂无剧本结果可带入'); return;
   }
   pendingPlaybookContext = lastPlaybookResult.context;
-  if (lastPlaybookResult.device_id) wbDeviceId = lastPlaybookResult.device_id;
+  if (lastPlaybookResult.device_id) setWbTarget('device', lastPlaybookResult.device_id);
   switchView('workbench');
   switchWbTab('chat');
   appendChat('assistant',

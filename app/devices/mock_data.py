@@ -528,10 +528,178 @@ end""",
     ],
 }
 MOCK_BY_KEY[MOCK_CISCO_DEVICE["mock_key"]] = MOCK_CISCO_DEVICE
+
+# MikroTik RouterOS 演示数据（v3.0.0）：同思科口径不进 MOCK_DEVICES
+# （不改变演示设备计数/拓扑），供 dry-run 预演与按需播种使用。
+# 回显按 RouterOS 7.x 高速交换机（CRS804 类）形态模拟，未真机验证。
+MOCK_MIKROTIK_DEVICE = {
+    "mock_key": "mock_mikrotik_crs",
+    "name": "高速交换机-MikroTik（预演模拟）",
+    "vendor": "mikrotik",
+    "model": "CRS804",
+    "ip": "10.0.0.6",
+    "group_name": "演示环境",
+    "outputs": {
+        "version": """                   uptime: 42d7h15m3s
+                  version: 7.19.4 (stable)
+               build-time: 2025-08-12 10:04:21
+            factory-software: 7.15.3
+                 free-memory: 3584.2MiB
+                total-memory: 4096.0MiB
+                         cpu: ARM64
+                   cpu-count: 4
+               cpu-frequency: 2000MHz
+                    cpu-load: 6%
+              free-hdd-space: 96.4MiB
+             total-hdd-space: 128.0MiB
+        architecture-name: arm64
+                   board-name: CRS804
+                    platform: MikroTik""",
+        "cpu": """ # CPU LOAD  IRQ
+ 0 cpu0  5%    0%
+ 1 cpu1  7%    0%
+ 2 cpu2  4%    0%
+ 3 cpu3  8%    0%""",
+        "memory": """                   uptime: 42d7h15m3s
+                  version: 7.19.4 (stable)
+                 free-memory: 3584.2MiB
+                total-memory: 4096.0MiB
+                    cpu-load: 6%""",
+        "interfaces": """Flags: D - DYNAMIC; X - DISABLED; R - RUNNING; S - SLAVE
+ #    NAME            TYPE     ACTUAL-MTU  L2MTU  MAX-L2MTU  MAC-ADDRESS
+ 0  R bridge1         bridge       1500  1596       9216  48:A9:8A:12:34:01
+ 1 RS qsfp28-1-1      ether        9000  9216       9216  48:A9:8A:12:34:11
+ 2 RS qsfp28-1-2      ether        9000  9216       9216  48:A9:8A:12:34:12
+ 3 RS qsfp28-2-1      ether        9000  9216       9216  48:A9:8A:12:34:21
+ 4 RS qsfp28-2-2      ether        9000  9216       9216  48:A9:8A:12:34:22
+ 5  S ether1          ether        1500  1596       9216  48:A9:8A:12:34:31""",
+        "routes": """Flags: D - DYNAMIC; A - ACTIVE; c - CONNECT, s - STATIC
+ #     DST-ADDRESS       GATEWAY        DISTANCE
+ 0  As 0.0.0.0/0         10.0.0.254            1
+ 1  DAc 10.0.0.0/24       bridge1               0""",
+        "log": """2026-12-24 09:12:03 system,info,account user admin logged in from 10.0.0.100 via ssh
+2026-12-24 09:15:44 interface,info qsfp28-2-1 link up (speed 100G, full duplex)
+2026-12-25 08:00:01 system,info router rebooted""",
+        "lldp": """ # INTERFACE    MAC-ADDRESS        IDENTITY       PLATFORM  BOARD
+ 0 qsfp28-1-1   00:1A:2B:3C:4D:02  AGG-RJ         MikroTik  CRS504
+ 1 qsfp28-1-2   00:1A:2B:3C:4D:03  ACC-H3C        H3C       S5130S""",
+        "environment": """ # NAME          TYPE  VALUE
+ 0 cpu-temperature        52C
+ 1 board-temperature1     41C
+ 2 psu1-voltage           12.1V
+ 3 psu2-voltage           12.0V
+ 4 fan1-speed             4200RPM""",
+        "optical": """Flags: X - DISABLED, R - RUNNING, S - SLAVE
+ #    NAME        MTU  MAC-ADDRESS        ARP     SWITCH
+ 0 RS qsfp28-1-1  9000 48:A9:8A:12:34:11  enabled switch1
+ 1 RS qsfp28-1-2  9000 48:A9:8A:12:34:12  enabled switch1
+ 2 RS qsfp28-2-1  9000 48:A9:8A:12:34:21  enabled switch1
+ 3 RS qsfp28-2-2  9000 48:A9:8A:12:34:22  enabled switch1""",
+        "dhcp": """Flags: X - DISABLED, I - INVALID
+ #   NAME      INTERFACE  RELAY  ADDRESS-POOL  LEASE-TIME
+ 0   dhcp1     bridge1           pool1         1d""",
+        "stp": """Flags: X - DISABLED, R - RUNNING
+ #    NAME     MTU  ACTUAL-MTU  L2MTU  MAC-ADDRESS        PROTOCOL-MODE  VLAN-FILTERING
+ 0  R bridge1  1500       1500   1596  48:A9:8A:12:34:01  rstp           yes""",
+        "arp": """Flags: D - DYNAMIC, C - COMPLETE
+ #    ADDRESS      MAC-ADDRESS        INTERFACE
+ 0 DC 10.0.0.1     00:1A:2B:3C:4D:01  bridge1
+ 1 DC 10.0.0.254   00:1A:2B:3C:4D:FE  bridge1""",
+        "mac": """Flags: D - DYNAMIC, L - LOCAL
+ #    MAC-ADDRESS        VID  ON-INTERFACE  BRIDGE
+ 0 DL 00:1A:2B:3C:4D:02  100  qsfp28-1-1    bridge1
+ 1 DL 00:1A:2B:3C:4D:03  100  qsfp28-1-2    bridge1""",
+        # 模板外常用只读回显（MockTransport 按命令映射）
+        "bridge_port": """Flags: X - DISABLED, I - INACTIVE, D - DYNAMIC,
+H - HW-OFFLOAD, F - FAST-FORWARD
+ #    INTERFACE   BRIDGE   HW  PVID  PRIORITY  PATH-COST  HORIZON
+ 0  H qsfp28-1-1  bridge1  yes    1        128         10  none
+ 1  H qsfp28-1-2  bridge1  yes    1        128         10  none
+ 2  H qsfp28-2-1  bridge1  yes    1        128         10  none
+ 3  H qsfp28-2-2  bridge1  yes    1        128         10  none
+ 4    ether1      bridge1  yes    1        128         10  none""",
+        "bridge_vlan": """Flags: X - DISABLED, D - DYNAMIC
+ #   BRIDGE   VLAN-IDS  CURRENT-TAGGED          CURRENT-UNTAGGED
+ 0   bridge1  100       qsfp28-1-1,qsfp28-1-2,qsfp28-2-1,qsfp28-2-2
+ 1   bridge1  200       qsfp28-1-1              """,
+        "identity": """name: CRS804""",
+        "ip_address": """Flags: D - DYNAMIC, X - DISABLED, I - INVALID
+ #   ADDRESS         NETWORK    INTERFACE
+ 0   10.0.0.6/24     10.0.0.0   bridge1""",
+    },
+    "configs": [
+        """# 2026-12-25 10:00:00 by RouterOS 7.19.4
+# software id = ABCD-1234
+#
+# model = CRS804
+/interface bridge
+add name=bridge1 protocol-mode=rstp vlan-filtering=yes
+/interface ethernet
+set [ find default-name=qsfp28-1-1 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-1-2 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-2-1 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-2-2 ] l2mtu=9216 mtu=9000
+/interface bridge port
+add bridge=bridge1 interface=qsfp28-1-1
+add bridge=bridge1 interface=qsfp28-1-2
+add bridge=bridge1 interface=qsfp28-2-1
+add bridge=bridge1 interface=qsfp28-2-2
+/interface bridge vlan
+add bridge=bridge1 tagged=qsfp28-1-1,qsfp28-1-2,qsfp28-2-1,qsfp28-2-2 vlan-ids=100
+/ip address
+add address=10.0.0.6/24 interface=bridge1 network=10.0.0.0
+/ip route
+add dst-address=0.0.0.0/0 gateway=10.0.0.254
+/system identity
+set name=CRS804
+""",
+        """# 2026-12-25 11:00:00 by RouterOS 7.19.4
+# software id = ABCD-1234
+#
+# model = CRS804
+/interface bridge
+add name=bridge1 protocol-mode=rstp vlan-filtering=yes
+/interface ethernet
+set [ find default-name=qsfp28-1-1 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-1-2 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-2-1 ] l2mtu=9216 mtu=9000
+set [ find default-name=qsfp28-2-2 ] l2mtu=9216 mtu=9000
+/interface bridge port
+add bridge=bridge1 interface=qsfp28-1-1
+add bridge=bridge1 interface=qsfp28-1-2
+add bridge=bridge1 interface=qsfp28-2-1
+add bridge=bridge1 interface=qsfp28-2-2
+/interface bridge vlan
+add bridge=bridge1 tagged=qsfp28-1-1,qsfp28-1-2,qsfp28-2-1,qsfp28-2-2 vlan-ids=100
+add bridge=bridge1 tagged=qsfp28-1-1 vlan-ids=200
+/ip address
+add address=10.0.0.6/24 interface=bridge1 network=10.0.0.0
+/ip route
+add dst-address=0.0.0.0/0 gateway=10.0.0.254
+/system identity
+set name=CRS804
+""",
+    ],
+}
+MOCK_BY_KEY[MOCK_MIKROTIK_DEVICE["mock_key"]] = MOCK_MIKROTIK_DEVICE
+# 集群演示种子（app/targets.py）使用的 mock_key 别名，指向同一设备数据
+MOCK_BY_KEY["mock_mikrotik_crs804"] = MOCK_MIKROTIK_DEVICE
+TRAFFIC_PROFILES["mock_mikrotik_crs"] = {
+    "qsfp28-1-1": (960_000_000_000, 880_000_000_000, 7_600_000_000,
+                   7_200_000_000, 0, 0),
+    "qsfp28-1-2": (410_000_000_000, 380_000_000_000, 4_100_000_000,
+                   3_600_000_000, 0, 0),
+    "qsfp28-2-1": (19_000_000_000, 22_000_000_000, 350_000_000,
+                   410_000_000, 0, 0),
+    "qsfp28-2-2": (380_000_000_000, 360_000_000_000, 3_900_000_000,
+                   3_400_000_000, 0, 0),
+}
+TRAFFIC_PROFILES["mock_mikrotik_crs804"] = TRAFFIC_PROFILES["mock_mikrotik_crs"]
 # dry-run 预演按厂商选代表 Mock 数据（隔离状态，不碰演示设备）
 MOCK_KEY_BY_VENDOR = {
     "huawei": "mock_huawei_core",
     "h3c": "mock_h3c_acc",
     "ruijie": "mock_ruijie_agg",
     "cisco": "mock_cisco_sw",
+    "mikrotik": "mock_mikrotik_crs",
 }

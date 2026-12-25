@@ -130,6 +130,27 @@ def _execute_schedule(schedule: dict, fernet_key, username: str):
         return True, (f"巡检完成（#{detail.get('inspection_id')}）："
                       f"{s.get('device_count', 0)} 台设备，异常 {s.get('anomaly_count', 0)} 条"
                       f"（严重 {s.get('crit_count', 0)} / 警告 {s.get('warn_count', 0)}）"), detail
+    if kind == "cluster_inspection":
+        # v3.0 集群巡检计划：device_ids_json 复用为集群 id 列表，空=全部集群
+        from . import cluster_ops, db as _db
+
+        cluster_ids = device_ids or [r["id"] for r in
+                                     _db.query("SELECT id FROM clusters")]
+        results, anomaly_total = [], 0
+        for cluster_id in cluster_ids:
+            try:
+                detail = cluster_ops.cluster_inspection(
+                    cluster_id, fernet_key=fernet_key, username=username)
+                anomaly_total += len(detail.get("anomalies") or [])
+                results.append({"cluster_id": cluster_id, "ok": True,
+                                "anomalies": len(detail.get("anomalies")
+                                                 or [])})
+            except Exception as e:  # noqa: BLE001
+                results.append({"cluster_id": cluster_id, "ok": False,
+                                "error": str(e)[:200]})
+        ok = all(r["ok"] for r in results)
+        return ok, (f"集群巡检完成：{len(results)} 个集群，"
+                    f"异常 {anomaly_total} 条"), {"clusters": results}
     if kind == "backup":
         from . import inspection
 
