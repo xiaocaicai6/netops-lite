@@ -87,8 +87,48 @@ _DANGEROUS_ENV_VARS = {
     "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "OPENSSL_CONF", "OPENSSL_ENGINES",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
     "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CEILING_DIRECTORIES",
+    # 配置目录/目标切换类：HOME 决定 curl/git/kubectl/docker/ssh/wget
+    # 读哪份配置（配置里可藏 pager/ProxyCommand/凭据/目标集群），
+    # 其余为各工具的配置/目标/凭据定位变量，改向即换目标或注入配置
+    "HOME", "CURL_HOME", "WGETRC", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+    "GIT_NAMESPACE", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "KUBECONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
+    "GCONV_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "XDG_STATE_HOME", "SSH_AUTH_SOCK", "SSH_ASKPASS", "GIT_ASKPASS",
+    "SUDO_ASKPASS", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+    "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE",
+    "AZURE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG", "ANSIBLE_CONFIG", "PIP_CONFIG_FILE",
+    "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_CACHE_DIR",
+    "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "GNUPGHOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "KRB5_CONFIG", "KRB5CCNAME",
+    "HISTFILE", "INPUTRC", "TERMINFO", "TERMINFO_DIRS", "TZDIR",
+    "LOCPATH", "HOSTALIASES", "TMPDIR", "EDITOR", "VISUAL",
+    "SUDO_EDITOR", "BROWSER", "LESS", "GOCACHE", "GOMODCACHE",
+    "HELM_HOME", "HELM_CONFIG_HOME", "MINIKUBE_HOME", "TF_CLI_CONFIG_FILE",
+    "VAULT_ADDR", "CONSUL_HTTP_ADDR", "NOMAD_ADDR",
 }
-_BARE_DEVICE_RE = r"/dev/(?:sd|nvme|mmcblk|vd|hd|xvd)[a-z0-9]*"
+# 配置/目标类环境变量前缀（GIT_TRACE 写文件、DOCKER_* 换 daemon、
+# PIP_* 改源/缓存、ANSIBLE_* 注入配置等）；CUDA_*/NCCL_* 等计算
+# 环境变量不在此列，正常巡检保持直达
+_DANGEROUS_ENV_PREFIXES = (
+    "GIT_", "DOCKER_", "PIP_", "ANSIBLE_", "XDG_", "NPM_CONFIG_",
+    "KUBERNETES_", "HELM_", "TF_VAR_", "AWS_", "AZURE_", "GCLOUD_",
+)
+# 裸块设备通用判定：物理盘/分区、NVMe、eMMC、virtio、device-mapper
+# （dm-*、mapper/*）、loop/ram/md/nbd/zram/pmem、/dev/disk/by-* 与
+# /dev/block/* 符号链接、/dev/root。loop/ram 虽可能是镜像/内存盘，
+# 直写同样毁数据，按灾难级同口径（至少不低于高风险）。
+_BARE_DEVICE_RE = (
+    r"/dev/(?:(?:sd|nvme|mmcblk|vd|hd|xvd)[a-z0-9]*"
+    r"|dm-\d+|loop\d+(?:p\d+)?|ram\d+|md\d+|nbd\d+|sr\d+|fd\d+"
+    r"|zram\d+|pmem\d+|dax\d+\.\d+|root"
+    r"|mapper/.+|disk/by-[^/]+/.+|block/.+)")
+
+
+def _is_bare_device(path: str) -> bool:
+    return bool(path) and re.fullmatch(_BARE_DEVICE_RE, path) is not None
 
 
 def _result(classification, risk, reason):
@@ -340,6 +380,91 @@ def _construct_candidates(segment: str, spans: list[dict]) -> list[dict]:
     return candidates
 
 
+# 无害特殊变量：退出码/PID/参数个数/脚本名/选项旗标/后台 PID，
+# 展开结果是数字或固定短串，不可能变成写选项或额外参数
+_HARMLESS_SPECIAL_VARS = set("?#$!0-")
+
+
+def _variable_expansions(segment: str) -> list[str]:
+    """段内未解析变量展开列表（引号感知）。
+
+    单引号内不展开（awk '{print $1}'、grep '$HOME' 不误伤）；
+    双引号与裸写展开（ls "$HOME"、find /tmp $A 都算）。赋值段与
+    后续段靠此关联：A=-delete; find /tmp $A 的第二段含展开，
+    展开值无法静态核实，一律判变更走审批。$?/$$/$#/$0 等无害
+    特殊变量豁免；$@/$*/$1/${arr[@]} 等未知展开不豁免；
+    $((1+2)) 纯算术豁免，含标识符/赋值/下标的算术不豁免。"""
+    found = []
+    i, n = 0, len(segment)
+    quote = None
+    while i < n:
+        ch = segment[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch in ("'", '"') and quote is None:
+            # $'...' ANSI-C 引号内不展开，按单引号处理
+            quote = ch
+            i += 1
+            continue
+        if ch == '"' and quote == '"':
+            quote = None
+            i += 1
+            continue
+        if ch == "`" and quote != "'":
+            # 反引号内是子命令，构造层已判变更，跳过其内容
+            end = segment.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if ch != "$":
+            i += 1
+            continue
+        nxt = segment[i + 1:i + 2]
+        if nxt == "(":
+            if segment[i + 2:i + 3] == "(":
+                # 算术展开 $((...))：纯数字/运算符豁免
+                end = segment.find("))", i + 3)
+                inner = segment[i + 3:end if end >= 0 else n]
+                if re.search(r"[A-Za-z_]|\[|\+\+|--|(?<![=!<>])=(?!=)",
+                             inner):
+                    found.append("$((...))")
+                i = (end + 2) if end >= 0 else n
+                continue
+            i += 2  # 命令替换构造层已判变更
+            continue
+        if nxt == "{":
+            end = segment.find("}", i + 2)
+            inner = segment[i + 2:end if end >= 0 else n]
+            # ${#VAR}/${#@} 长度、${?}/${$}/${0} 等无害形态豁免
+            if re.fullmatch(r"#[A-Za-z_][A-Za-z0-9_]*(\[[@*]\])?",
+                            inner) or inner in (
+                    "#", "#@", "#*", "?", "$", "!", "0", "-"):
+                i = (end + 1) if end >= 0 else n
+                continue
+            found.append("${" + inner + "}")
+            i = (end + 1) if end >= 0 else n
+            continue
+        if nxt and (nxt.isalpha() or nxt == "_"):
+            j = i + 1
+            while j < n and (segment[j].isalnum() or segment[j] == "_"):
+                j += 1
+            found.append(segment[i:j])
+            i = j
+            continue
+        if nxt and nxt in "@*123456789":
+            found.append("$" + nxt)
+            i += 2
+            continue
+        # $?/$$/$#/$0/$-/$! 无害；$ 后跟其他字符是字面 $
+        i += 2 if nxt in _HARMLESS_SPECIAL_VARS else 1
+    return found
+
+
 def _tokenize(segment: str, spans: list[dict]):
     """去注释、去重定向跨度、去后台 & 后分词；引号不闭合返回 None。"""
     cleaned = list(_strip_comments(segment))
@@ -406,13 +531,26 @@ def _split_args(rest, short_arg_taking=frozenset(),
 
 
 def _dangerous_env_name(name: str, value: str = "") -> bool:
-    if name in _DANGEROUS_ENV_VARS:
-        return True
-    if name.startswith(("LD_", "DYLD_")):
-        return True
     if name.endswith("_PAGER") or name in ("PAGER", "GIT_PAGER"):
         return value not in ("cat", "")
+    if name in _DANGEROUS_ENV_VARS:
+        return True
+    if name.startswith(("LD_", "DYLD_") + _DANGEROUS_ENV_PREFIXES):
+        return True
     return False
+
+
+def _unknown_long_token(rest, allowed) -> str | None:
+    """首个不在精确白名单内的长选项 token。
+
+    GNU getopt_long 接受唯一前缀缩写（sed --in-p、journalctl --rot、
+    git config --edi 都会被工具展开执行），故特殊动词的长选项只认
+    精确全名：缩写与未知长选项一律判变更走审批，不逐个堵写选项。"""
+    for token in rest:
+        if token.startswith("--") and len(token) > 2:
+            if _long_name(token) not in allowed:
+                return token
+    return None
 
 
 # ------------------------------------------------------------ 包装层解析
@@ -572,13 +710,26 @@ def _catastrophic_label(segment: str):
         return "格式化文件系统"
     if verb == "wipefs":
         return "擦除文件系统签名"
-    if verb in ("shred", "blkdiscard") and any(
-            re.fullmatch(_BARE_DEVICE_RE, t) for t in rest):
-        return "擦除裸块设备"
+    if verb in ("shred", "blkdiscard", "mkswap", "mke2fs") and any(
+            _is_bare_device(t) for t in rest):
+        return "擦除/格式化裸块设备"
+    if verb == "badblocks" and any(
+            t.startswith("-") and "w" in t[1:] and not t.startswith("--")
+            for t in rest) and any(_is_bare_device(t) for t in rest):
+        return "badblocks 破坏性写测试裸块设备"
     if verb == "dd":
-        if any(re.match(r"of=" + _BARE_DEVICE_RE + r"$", t)
+        if any(t.startswith("of=") and _is_bare_device(t[3:])
                for t in rest):
             return "dd 直写裸块设备"
+        return None
+    if verb in ("cp", "mv", "install", "rsync", "tee"):
+        # 拷贝/tee 的目标是裸块设备即直写设备（cp img /dev/dm-0、
+        # tee /dev/disk/by-id/…）；tee 的每个位置参数都是写目标，
+        # 其余动词看最后一个位置参数
+        positionals = [t for t in rest if not t.startswith("-")]
+        targets = positionals if verb == "tee" else positionals[-1:]
+        if any(_is_bare_device(t) for t in targets):
+            return "直写裸块设备"
         return None
     if verb == "chmod":
         positionals, _, chars = _split_args(rest)
@@ -742,6 +893,17 @@ def _high_risk_label(segment: str):
         return "shell 内联执行任意命令"
     if verb in ("su", "runuser", "pkexec", "eval"):
         return "切换用户/任意代码执行"
+    if verb == "shred":
+        return "shred 不可逆擦除文件"
+    if verb == "dd" and any(
+            t.startswith("of=") and t[3:] not in (
+                "/dev/null", "/dev/stdout", "/dev/stderr", "-")
+            for t in rest):
+        return "dd 直写文件/设备"
+    if verb in ("fdisk", "sfdisk", "cfdisk", "sgdisk", "parted",
+                "hdparm", "nvme", "smartctl") and any(
+            _is_bare_device(t) for t in rest):
+        return "分区/磁盘工具操作裸块设备"
     return None
 
 
@@ -849,6 +1011,8 @@ def _classify_date(rest):
 
 
 def _classify_route(rest):
+    if _unknown_long_token(rest, {"family", "flush", "help", "version"}):
+        return _change("high", "route 未识别/缩写长选项，保守按变更")
     positionals, flags, chars = _split_args(rest, short_arg_taking={"A"},
                                             long_arg_taking={"family"})
     if "f" in chars or _has_long(rest, {"flush"}):
@@ -863,6 +1027,10 @@ def _classify_route(rest):
 
 
 def _classify_arp(rest):
+    if _unknown_long_token(rest, {"delete", "set", "file", "verbose",
+                                  "numeric", "hw-type", "protocol",
+                                  "device", "help", "version"}):
+        return _change("high", "arp 未识别/缩写长选项，保守按变更")
     # -d 删除 / -s 设置 / -f 从文件设置；-i/-H 等带值选项的值不算旗标
     positionals, flags, chars = _split_args(
         rest, short_arg_taking=set("iApHtfd"))
@@ -878,17 +1046,39 @@ def _classify_arp(rest):
 
 
 def _classify_ss(rest):
-    # -K/--kill 杀连接；-D/--diag 把诊断写文件；-k 小写是查询别误判
-    _, _, chars = _split_args(rest, short_arg_taking={"F"})
+    # -K/--kill 杀连接；-D/--diag 把诊断写文件；-N/--netns 换目标
+    # 命名空间；-k 小写是查询别误判。长选项只认精确全名，缩写
+    # （--ki/--dia=）与未知一律变更。
+    if _unknown_long_token(rest, {
+            "kill", "diag", "netns", "tcp", "udp", "dccp", "sctp",
+            "raw", "unix", "packet", "vsock", "xdp", "tipc", "listening",
+            "all", "numeric", "resolve", "processes", "extended",
+            "memory", "info", "options", "summary", "ipv4", "ipv6",
+            "family", "query", "filter", "no-header", "header",
+            "context", "bpf", "events", "help", "version"}):
+        return _change("high", "ss 未识别/缩写长选项，保守按变更")
+    _, _, chars = _split_args(rest, short_arg_taking=set("fAFN"))
     if "K" in chars or _has_long(rest, {"kill"}):
         return _change("high", "ss -K 强制关闭连接")
     if "D" in chars or _has_long(rest, {"diag"}):
         return _change("medium", "ss 诊断输出写文件")
+    if "N" in chars or _has_long(rest, {"netns"}):
+        return _change("medium", "ss 切换目标命名空间，保守按变更")
     return _readonly("ss 查询")
 
 
 def _classify_dmesg(rest):
-    _, _, chars = _split_args(rest, short_arg_taking=set("flsFn"))
+    if _unknown_long_token(rest, {
+            "clear", "read-clear", "console-off", "console-on",
+            "console-level", "human", "follow", "follow-new", "decode",
+            "color", "ctime", "reltime", "notime", "time-format",
+            "since", "until", "level", "facility", "kernel",
+            "userspace", "buffer-size", "raw", "file", "syslog",
+            "json", "nopager", "show-delta", "delta", "force-prefix",
+            "noescape", "help", "version"}):
+        return _change("medium", "dmesg 未识别/缩写长选项，保守按变更")
+    # -f follow 不带值：-fc 簇里的 c 是清除，不能当 -f 的值吞掉
+    _, _, chars = _split_args(rest, short_arg_taking=set("lsFn"))
     if chars & set("cCDEn") or _has_long(
             rest, {"clear", "read-clear", "console-off", "console-on",
                    "console-level"}):
@@ -897,6 +1087,22 @@ def _classify_dmesg(rest):
 
 
 def _classify_journalctl(rest):
+    if _unknown_long_token(rest, {
+            "vacuum-size", "vacuum-time", "vacuum-files", "rotate",
+            "flush", "sync", "setup-keys", "update-catalog",
+            "relinquish-var", "force", "since", "until", "cursor",
+            "after-cursor", "show-cursor", "lines", "reverse",
+            "follow", "no-tail", "pager-end", "output", "file",
+            "directory", "root", "image", "machine", "namespace",
+            "unit", "user-unit", "identifier", "priority", "facility",
+            "grep", "case-sensitive", "boot", "list-boots",
+            "list-fields", "field", "catalog", "no-catalog", "no-pager",
+            "no-hostname", "no-full", "full", "all", "quiet", "merge",
+            "system", "user", "disk-usage", "verify", "interval",
+            "output-fields", "exclude-identifier", "dmesg", "kernel",
+            "invocation", "list-namespaces", "help", "version"}):
+        return _change("medium",
+                       "journalctl 未识别/缩写长选项，保守按变更")
     for token in rest:
         if token.startswith("--"):
             name = _long_name(token)
@@ -904,6 +1110,18 @@ def _classify_journalctl(rest):
                     "rotate", "flush", "sync", "setup-keys",
                     "update-catalog", "relinquish-var"):
                 return _change("medium", "journalctl 日志维护写操作")
+            if name in ("machine", "root", "image"):
+                return _change("medium",
+                               "journalctl 切换目标机器/根目录，保守按变更")
+        elif token.startswith("-") and token != "-" and \
+                not token.startswith("--"):
+            # -M machine 目标切换（簇内 M 带值，其后是值不是旗标）
+            for ch in token[1:]:
+                if ch == "M":
+                    return _change("medium",
+                                   "journalctl 切换目标机器，保守按变更")
+                if ch in "ungptFoDSUMD":
+                    break
     return _readonly("journalctl 查看")
 
 
@@ -924,6 +1142,22 @@ def _classify_nvidia_smi(rest):
         "-dgi", "-cci", "-dci", "-gom", "-dm",
     }
     query_subs = {"topo", "nvlink", "dmon", "pmon", "stats", "conmon"}
+    if _unknown_long_token(rest, write_longs | {
+            "help", "version", "list-gpus", "query-gpu",
+            "query-compute-apps", "query-accounted-apps",
+            "query-retired-pages", "query-supported-clocks", "query",
+            "display", "id", "loop", "loop-ms", "format", "unit",
+            "verbose", "quiet", "dmon", "pmon", "stats", "conmon",
+            "topo", "nvlink", "query-gpu-power", "query-gpu-clocks",
+            "query-gpu-temperature", "query-gpu-utilization",
+            "query-gpu-memory", "query-gpu-ecc", "query-gpu-pcie",
+            "query-gpu-performance", "query-gpu-encoder",
+            "query-gpu-decoder", "query-gpu-accounting",
+            "query-gpu-inforom", "query-gpu-voltages",
+            "query-gpu-fbc", "query-gpu-gom", "query-gpu-mig",
+            "query-gpu-remapped-rows", "query-gpu-c2c"}):
+        return _change("high",
+                       "nvidia-smi 未识别/缩写长选项，保守按变更")
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -969,8 +1203,10 @@ def _classify_mlnx_qos(rest):
         if token.startswith("-i") and len(token) > 2:
             i += 1
             continue
-        if token in ("-h", "--help", "-v", "--version") or \
-                token.startswith("--interface"):
+        if token in ("-h", "--help", "-v", "--version"):
+            i += 1
+            continue
+        if token == "--interface" or token.startswith("--interface="):
             i += 1 if "=" in token else 2
             continue
         return _change("high", "mlnx_qos 修改 RoCE QoS/PFC 参数")
@@ -978,16 +1214,22 @@ def _classify_mlnx_qos(rest):
 
 
 def _classify_rdma(rest):
+    if _unknown_long_token(rest, {"netns", "json", "pretty", "help",
+                                  "version", "verbose", "stats"}):
+        return _change("high", "rdma 未识别/缩写长选项，保守按变更")
     positionals = []
     i = 0
     while i < len(rest):
         token = rest[i]
-        if token in ("-N", "--netns"):
-            i += 2
-            continue
+        if token in ("-N", "--netns") or \
+                token.startswith(("--netns=", "-N")) and token != "-N":
+            return _change("high", "rdma 切换目标命名空间，保守按变更")
         if token.startswith("-") and token != "-":
-            i += 1
-            continue
+            if token.startswith("--") or all(
+                    ch in "jphVv" for ch in token[1:]):
+                i += 1
+                continue
+            return _change("high", "rdma 未识别选项，保守按变更")
         positionals.append(token)
         i += 1
     if not positionals:
@@ -1018,10 +1260,15 @@ def _classify_ethtool(rest):
             name = _long_name(token)
             if name.startswith("set-") or name in write_longs:
                 return _change("high", "ethtool 修改网卡参数")
-            if name.startswith("show-") or name in (
-                    "driver", "statistics", "register-dump",
-                    "eeprom-dump", "dump-module-eeprom", "json",
-                    "help", "version"):
+            if name in (
+                    "show-eee", "show-pause", "show-features",
+                    "show-offload", "show-coalesce", "show-ring",
+                    "show-channels", "show-nfc", "show-fec",
+                    "show-priv-flags", "show-phy-tunable",
+                    "show-tunable", "show-module-eeprom",
+                    "show-time-stamping", "driver", "statistics",
+                    "register-dump", "eeprom-dump",
+                    "dump-module-eeprom", "json", "help", "version"):
                 continue
             return _change("high", "ethtool 未识别参数，保守按变更")
         if token.startswith("-") and token != "-":
@@ -1035,6 +1282,11 @@ def _classify_ethtool(rest):
 
 
 def _classify_sysctl(rest):
+    if _unknown_long_token(rest, {
+            "load", "system", "write", "file", "all", "binary",
+            "deprecated", "ignore", "names", "values", "pattern",
+            "quiet", "help", "version"}):
+        return _change("high", "sysctl 未识别/缩写长选项，保守按变更")
     _, _, chars = _split_args(rest, short_arg_taking={"r"})
     if chars & set("pwf") or _has_long(
             rest, {"load", "write", "system", "file"}):
@@ -1045,36 +1297,115 @@ def _classify_sysctl(rest):
     return _readonly("sysctl 查询")
 
 
-# ip 对象/动作缩写归一（iproute2 唯一前缀匹配的常用形态；
-# 单字母 s 按 set 判变更，show 的缩写是 sh，宁可走审批不误放行）
+# ip 对象/动作缩写归一（iproute2 唯一前缀匹配；动作宇宙按对象
+# 划分，单字母按该对象内唯一性判定，如 ip addr a=add、
+# ip link s 在 set/show 间歧义按变更、ip addr s=show）。
+# 未知动作绝不回落隐式 show：attach/update/repl/chan/dele/flus
+# 等不在只读白名单（含缩写展开）一律变更；隐式 show 只认已知
+# 选择器关键词或带数字/点/冒号/斜杠的选择器值（接口名/IP/前缀）。
 _IP_OBJECTS = {
     "address", "addrlabel", "l2tp", "link", "maddress", "monitor",
     "mroute", "mrule", "neighbour", "neighbor", "netconf", "netns",
     "nexthop", "ntable", "route", "rule", "tcp_metrics", "token",
-    "tunnel", "tuntap", "vrf", "xfrm", "fou", "ila", "macsec", "seg6",
-    "ioam", "stats",
+    "tunnel", "tuntap", "vrf", "xfrm", "fou", "ila", "macsec",
+    "ioam", "stats", "mdb", "netns",
 }
 _IP_OBJECT_ALIASES = {"a": "address", "ad": "address", "add": "address",
                       "addr": "address", "l": "link", "r": "route",
                       "n": "neighbour", "neigh": "neighbour",
                       "maddr": "maddress", "nh": "nexthop",
                       "tcpm": "tcp_metrics"}
-_IP_READONLY_ACTIONS = {
-    "show", "sh", "sho", "list", "li", "lis", "l", "get", "ge", "g",
-    "help", "h", "monitor", "identify", "pids", "save",
+_IP_READONLY_ACTIONS = {"show", "list", "get", "count", "identify",
+                        "pids", "monitor", "help", "save", "xstats"}
+_IP_OBJECT_ACTIONS = {
+    "address": {"show", "add", "delete", "flush", "save", "restore"},
+    "addrlabel": {"show", "list", "add", "delete", "flush"},
+    "link": {"show", "add", "delete", "set", "change", "property",
+             "xstats"},
+    "route": {"show", "list", "get", "add", "delete", "change",
+              "replace", "append", "prepend", "flush", "save",
+              "restore"},
+    "rule": {"show", "list", "add", "delete", "flush", "save",
+             "restore"},
+    "neighbour": {"show", "list", "get", "add", "delete", "change",
+                  "replace", "flush"},
+    "neighbor": {"show", "list", "get", "add", "delete", "change",
+                 "replace", "flush"},
+    "netns": {"list", "show", "add", "delete", "attach", "exec",
+              "set", "identify", "pids", "monitor"},
+    "tunnel": {"show", "list", "add", "change", "delete", "prl"},
+    "tuntap": {"show", "list", "add", "delete", "change"},
+    "vrf": {"show", "list", "exec", "identify"},
+    "nexthop": {"show", "list", "get", "add", "change", "delete",
+                "replace", "flush"},
+    "maddress": {"show", "list", "add", "delete", "change"},
+    "mroute": {"show", "list", "flush", "change"},
+    "mrule": {"show", "list", "add", "delete", "flush"},
+    "netconf": {"show", "list"},
+    "ntable": {"show", "list", "change"},
+    "token": {"show", "list", "get", "set", "delete", "flush"},
+    "fou": {"show", "list", "add", "delete", "change"},
+    "ila": {"show", "list", "add", "delete", "change"},
+    "macsec": {"show", "add", "delete", "set", "change"},
+    "stats": {"show", "list", "set"},
+    "mdb": {"show", "add", "delete", "change"},
+    "tcp_metrics": {"show", "list", "flush", "delete"},
+    "l2tp": {"show", "add", "delete", "change"},
+    "ioam": {"show", "list", "add", "delete", "change"},
+    "xfrm": {"show", "list", "get", "count", "add", "update",
+             "delete", "deleteall", "flush", "allocspi", "monitor"},
+    "monitor": {"show", "list"},
 }
-_IP_CHANGE_ACTIONS = {
-    "add", "ad", "a", "delete", "del", "de", "d", "set", "se", "s",
-    "flush", "fl", "flu", "f", "change", "cha", "ch", "c", "replace",
-    "rep", "re", "append", "app", "ap", "prepend", "pre", "pr",
-    "exec", "exe", "ex", "create", "cre", "destroy", "modify",
-    "restore", "prl",
+_IP_SELECTOR_KEYWORDS = {
+    "dev", "scope", "label", "table", "via", "src", "dst", "proto",
+    "type", "metric", "realm", "tos", "dsfield", "cache", "cloned",
+    "exact", "match", "root", "to", "from", "priority", "fwmark",
+    "iif", "oif", "uidrange", "ipproto", "sport", "dport", "tun_id",
+    "goto", "suppress_prefixlength", "suppress_ifgroup", "realms",
+    "protocol", "nud", "proxy", "group", "master", "up", "down",
+    "dynamic", "permanent", "tentative", "deprecated", "dadfailed",
+    "temporary", "mngtmpaddr", "nodad", "home", "secondary",
+    "primary", "all", "default", "local", "broadcast", "multicast",
+    "anycast", "unicast", "throw", "unreachable", "prohibit",
+    "blackhole", "id", "vrf", "nhid", "encap", "mode", "level",
+    "spi", "reqid", "mark", "if_id", "name", "pid", "file", "on",
+    "off", "altname", "address", "peer", "mtu", "state", "kind",
+    "parent", "lo", "global", "host", "link", "nowhere", "reachable",
+    "stale", "delay", "probe", "failed", "incomplete", "noarp",
+    "permanent", "none", "main", "unspec", "kernel", "boot",
+    "static", "ra", "dhcp", "zebra", "bird", "babel", "bgp", "ospf",
+    "rip", "isis", "eigrp", "nhrp", "mrt", "keepalived", "openr",
 }
+_IP_GLOBAL_LONGS = {
+    "brief", "json", "pretty", "stats", "statistics", "details",
+    "oneline", "resolve", "timestamp", "all", "color", "human",
+    "human-readable", "iec", "force", "family", "loops", "rcvbuf",
+    "version", "help", "batch", "netns",
+}
+
+
+def _ip_action_verdict(obj: str, token: str):
+    """动作词判定：True 只读 / False 变更 / None 不是动作词。"""
+    actions = _IP_OBJECT_ACTIONS.get(
+        obj, {"show", "list", "get", "add", "delete", "set", "change",
+              "replace", "flush", "exec", "create", "destroy",
+              "modify", "update", "attach"})
+    if token in actions:
+        return token in _IP_READONLY_ACTIONS
+    if not token.isalpha():
+        return None
+    candidates = [a for a in actions if a.startswith(token)]
+    if not candidates:
+        return None
+    # 缩写候选全只读才只读；含变更候选（含歧义）一律变更
+    return all(a in _IP_READONLY_ACTIONS for a in candidates)
 
 
 def _classify_ip(rest):
     i = 0
-    # 全局选项（-br/-j/-s/-4/-c 等）；-b 批量文件执行命令判变更
+    # 全局选项：-b/--batch 批量执行、-n/--netns 换目标命名空间判
+    # 变更；长选项只认精确全名（--bat/--netn 缩写不放行）；
+    # 未知全局选项保守按变更
     while i < len(rest):
         token = rest[i]
         if not token.startswith("-") or token == "-":
@@ -1082,13 +1413,39 @@ def _classify_ip(rest):
         name = token.lstrip("-").split("=", 1)[0]
         if name in ("b", "batch"):
             return _change("high", "ip -b 批量执行文件内命令")
+        if name in ("n", "netns"):
+            return _change("high", "ip 切换目标命名空间，保守按变更")
+        if token.startswith("--"):
+            if name not in _IP_GLOBAL_LONGS:
+                return _change("high",
+                               "ip 未识别/缩写长选项，保守按变更")
+            if name in ("family", "loops", "rcvbuf") and "=" not in token:
+                i += 2
+            else:
+                i += 1
+            continue
+        # 单横线：长名（-brief/-json/-family）或短簇（-br/-j/-s/-4）
+        if name in _IP_GLOBAL_LONGS:
+            if name in ("family", "loops", "rcvbuf"):
+                i += 2
+            else:
+                i += 1
+            continue
         if name in ("V", "version", "h", "help") and i == len(rest) - 1:
             return _readonly("ip 版本/帮助查询")
-        if name in ("f", "family", "l", "loops", "rc", "rcvbuf",
-                    "n", "netns") and "=" not in token:
+        if name == "rc":  # -rc rcvbuf
             i += 2
             continue
-        i += 1
+        cluster = token[1:].split("=", 1)[0]
+        if cluster and all(ch in "brjpsdot aHiec460hV".replace(" ", "")
+                           for ch in cluster):
+            i += 1
+            continue
+        if cluster and cluster[-1] in "fl" and all(
+                ch in "brjpsdotaHiec460hVfl" for ch in cluster):
+            i += 2  # -f family / -l loops 带值
+            continue
+        return _change("high", "ip 未识别全局选项，保守按变更")
     if i >= len(rest):
         return _readonly("ip 查询")
     obj = rest[i]
@@ -1100,27 +1457,46 @@ def _classify_ip(rest):
             obj = matches[0]
         else:
             return _change("high", "ip 未识别对象，保守按变更")
-    positionals = [t for t in rest[i + 1:] if not t.startswith("-")]
+    tail = rest[i + 1:]
+    if _unknown_long_token(tail, _IP_GLOBAL_LONGS):
+        return _change("high", "ip 未识别/缩写长选项，保守按变更")
+    positionals = [t for t in tail if not t.startswith("-")]
     if not positionals:
         return _readonly("ip 网络状态查询")
-    # xfrm state/policy、l2tp tunnel/session、ioam namespace 等
-    # 子对象后才是动作词
-    actions = positionals[:1]
-    if positionals[0] in ("state", "policy", "tunnel", "session",
-                          "namespace") and len(positionals) > 1:
-        actions = positionals[1:2]
-    action = actions[0]
-    if action in _IP_CHANGE_ACTIONS:
-        return _change("high", "ip 修改网络配置")
-    if action in _IP_READONLY_ACTIONS:
+    if obj == "monitor":
+        # ip monitor [all|link|address|route|file …] 是监听查看
+        return _readonly("ip monitor 监听")
+    # 子对象后才是动作：xfrm state/policy、l2tp tunnel/session、
+    # ioam namespace
+    action_index = 0
+    if obj == "xfrm" and positionals[0] in ("state", "policy"):
+        action_index = 1
+    elif obj == "l2tp" and positionals[0] in ("tunnel", "session"):
+        action_index = 1
+    elif obj == "ioam" and positionals[0] == "namespace":
+        action_index = 1
+    elif obj == "xfrm" and positionals[0] == "monitor":
+        return _readonly("ip xfrm monitor 监听")
+    if action_index >= len(positionals):
         return _readonly("ip 网络状态查询")
-    # 无动作词（ip link eth0 / ip route 8.8.8.8）为隐式 show；
-    # 但第二位置出现变更动作词的写法保守判变更
-    if len(positionals) > 1 and positionals[1] in _IP_CHANGE_ACTIONS \
-            and positionals[1] in ("set", "add", "del", "delete",
-                                   "flush", "exec"):
+    action = positionals[action_index]
+    verdict = _ip_action_verdict(obj, action)
+    if verdict is True:
+        return _readonly("ip 网络状态查询")
+    if verdict is False:
         return _change("high", "ip 修改网络配置")
-    return _readonly("ip 网络状态查询")
+    # 不是已知动作：只认隐式 show 的选择器形态，其余未知动作
+    # （attach/update/未知词）一律变更，不回落隐式 show
+    if action in _IP_SELECTOR_KEYWORDS or re.search(r"[0-9.:/]", action):
+        # 选择器后出现变更动作词的写法保守判变更
+        for later in positionals[action_index + 1:]:
+            if _ip_action_verdict(obj, later) is False and later in (
+                    "set", "add", "delete", "flush", "exec", "update",
+                    "attach", "change", "replace"):
+                return _change("high", "ip 修改网络配置")
+        return _readonly("ip 网络状态查询")
+    return _change("high",
+                   f"ip {obj} 未识别动作 {action}，保守按变更走审批")
 
 
 def _classify_find(rest):
@@ -1131,6 +1507,16 @@ def _classify_find(rest):
             return _change("high", "find 批量删除/执行命令")
         if token in write_actions:
             return _change("medium", "find 输出写文件")
+        if token.startswith("--") and token not in ("--help",
+                                                    "--version"):
+            return _change("medium",
+                           "find 未识别长选项，保守按变更")
+        # 写谓词缩写/近似形态（-del/-exe/-fprin）保守按变更，
+        # 正常谓词（-name/-type/-mtime/-print）不受影响
+        if token.startswith("-") and len(token) >= 4 and any(
+                action.startswith(token)
+                for action in exec_actions | write_actions):
+            return _change("high", "find 写谓词缩写形态，保守按变更")
     return _readonly("find 查找")
 
 
@@ -1235,6 +1621,14 @@ def _classify_sed(rest):
             name = _long_name(token)
             if name == "in-place":
                 return _change("medium", "sed 原地改文件")
+            if name not in ("expression", "file", "line-length",
+                            "null-data", "quiet", "silent",
+                            "regexp-extended", "extended-regexp",
+                            "separate", "unbuffered", "help", "version",
+                            "debug", "posix", "sandbox",
+                            "follow-symlinks", "binary"):
+                return _change("medium",
+                               "sed 未识别/缩写长选项，保守按变更")
             if name == "expression":
                 if "=" in token:
                     scripts.append(token.split("=", 1)[1])
@@ -1247,6 +1641,9 @@ def _classify_sed(rest):
             if name == "file":
                 return _change("medium",
                                "sed -f 脚本文件内容无法核实，保守按变更")
+            if name == "line-length" and "=" not in token:
+                i += 2
+                continue
             i += 1
             continue
         # 短旗标簇：-ni/-in/-i.bak 都含 i；-e/-f 带值
@@ -1268,6 +1665,9 @@ def _classify_sed(rest):
             if ch == "l":
                 consumed_next = pos == len(token[1:]) - 1
                 break
+            if ch not in "nErsuzb":
+                return _change("medium",
+                               f"sed 未识别选项 -{ch}，保守按变更")
         i += 2 if consumed_next else 1
     for script in scripts:
         reason = _sed_script_write(script)
@@ -1281,6 +1681,8 @@ def _awk_program_write(program: str):
     masked = re.sub(r'"(?:\\.|[^"\\])*"', '""', program)
     masked = re.sub(r"(^|[{;(!~,\n])\s*/(?:\\.|[^/\\\n])*/",
                     r"\1/RE/", masked)
+    if re.search(r"@(load|include)\b", masked):
+        return "awk @load/@include 加载扩展/脚本文件"
     if re.search(r"\bsystem\s*\(", masked):
         return "awk system() 执行命令"
     if re.search(r"\bgetline\b", masked):
@@ -1326,9 +1728,19 @@ def _classify_awk(rest):
             continue
         if token.startswith("--"):
             name = _long_name(token)
-            if name in ("file", "include", "load"):
+            if name in ("file", "include", "load", "exec", "profile",
+                        "pretty-print", "dump-variables", "debug"):
                 return _change("medium",
-                               "awk 脚本/扩展文件无法核实，保守按变更")
+                               "awk 脚本/扩展文件或写文件选项，保守按变更")
+            if name not in ("source", "assign", "field-separator",
+                            "lint", "lint-old", "non-decimal-data",
+                            "optimize", "posix", "traditional",
+                            "version", "help", "copyright",
+                            "interval-regexps", "use-lc-numeric",
+                            "sandbox", "characters-as-bytes", "csv",
+                            "bignum", "gen-pot", "source-list"):
+                return _change("medium",
+                               "awk 未识别/缩写长选项，保守按变更")
             if name == "source":
                 if "=" in token:
                     programs.append(token.split("=", 1)[1])
@@ -1343,9 +1755,20 @@ def _classify_awk(rest):
             continue
         consumed_next = False
         for pos, ch in enumerate(token[1:]):
-            if ch in "fil":
+            if ch in "filEdDopg":
                 return _change("medium",
-                               "awk 脚本/扩展文件无法核实，保守按变更")
+                               "awk 脚本/扩展文件或写文件选项，保守按变更")
+            if ch == "W":
+                # -W version/help 只读，其余 -W exec/load/profile 等
+                # 是长选项别名通道，一律保守按变更
+                value = token[1:][pos + 1:] or (
+                    rest[i + 1] if i + 1 < len(rest) else "")
+                if value.split("=", 1)[0] in ("version", "help",
+                                              "copyright"):
+                    consumed_next = pos == len(token[1:]) - 1
+                    break
+                return _change("medium",
+                               "awk -W 选项可注入执行/写文件，保守按变更")
             if ch == "e":
                 if pos < len(token[1:]) - 1:
                     programs.append(token[1:][pos + 1:])
@@ -1357,6 +1780,12 @@ def _classify_awk(rest):
             if ch in "Fv":
                 consumed_next = pos == len(token[1:]) - 1
                 break
+            if ch == "L":
+                # -L lint 可带可选值（-L[=fatal]），簇内剩余是值
+                break
+            if ch not in "bcChMnNOrStV":
+                return _change("medium",
+                               f"awk 未识别选项 -{ch}，保守按变更")
         i += 2 if consumed_next else 1
     for program in programs:
         reason = _awk_program_write(program)
@@ -1366,7 +1795,19 @@ def _classify_awk(rest):
 
 
 def _classify_sort(rest):
-    if _has_long(rest, {"output", "compress-program"}):
+    if _unknown_long_token(rest, {
+            "output", "compress-program", "temporary-directory",
+            "files0-from", "parallel", "buffer-size", "key",
+            "field-separator", "month-sort", "check", "check-silent",
+            "debug", "merge", "stable", "unique", "reverse",
+            "numeric-sort", "human-numeric-sort", "general-numeric-sort",
+            "version-sort", "random-sort", "random-source",
+            "ignore-leading-blanks", "dictionary-order", "ignore-case",
+            "ignore-nonprinting", "traditional", "zero-terminated",
+            "sort", "classify", "help", "version"}):
+        return _change("medium", "sort 未识别/缩写长选项，保守按变更")
+    if _has_long(rest, {"output", "compress-program",
+                        "temporary-directory"}):
         return _change("medium", "sort 输出写文件/执行压缩程序")
     _, _, chars = _split_args(rest, short_arg_taking=set("ktST"))
     if "o" in chars:
@@ -1375,6 +1816,11 @@ def _classify_sort(rest):
 
 
 def _classify_uniq(rest):
+    if _unknown_long_token(rest, {
+            "count", "repeated", "unique", "all-repeated", "group",
+            "skip-fields", "skip-chars", "check-chars", "ignore-case",
+            "zero-terminated", "help", "version"}):
+        return _change("medium", "uniq 未识别/缩写长选项，保守按变更")
     positionals, _, _ = _split_args(
         rest, short_arg_taking=set("fsw"),
         long_arg_taking={"skip-fields", "skip-chars", "check-chars"})
@@ -1384,6 +1830,8 @@ def _classify_uniq(rest):
 
 
 def _classify_sar(rest):
+    if _unknown_long_token(rest, {"help", "version"}):
+        return _change("medium", "sar 未识别/缩写长选项，保守按变更")
     _, _, chars = _split_args(rest, short_arg_taking=set("fPIn"))
     if "o" in chars:
         return _change("medium", "sar -o 采样数据写文件")
@@ -1405,7 +1853,76 @@ def _classify_curl(rest):
         "connect-timeout", "retry", "write-out", "range", "time-cond",
         "cacert", "cert", "key", "request", "method", "url",
         "limit-rate", "speed-limit", "speed-time", "form", "data",
+        "capath", "proxy-user", "proxy-header", "local-port",
+        "keepalive-time", "expect100-timeout", "max-redirs",
+        "retry-delay", "retry-max-time", "dns-servers",
+        "unix-socket", "abstract-unix-socket", "tls-max",
+        "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3", "ciphers",
+        "tls13-ciphers", "pinnedpubkey", "cert-type", "key-type",
+        "pass", "engine", "oauth2-bearer", "aws-sigv4", "noproxy",
+        "socks5", "socks5-hostname", "preproxy", "proxy-cacert",
+        "proxy-cert", "proxy-key", "proxy-tlsv1", "service-name",
+        "delegation", "krb", "login-options", "mail-auth",
+        "ftp-port", "ftp-account", "ftp-alternative-to-user",
+        "ftp-method", "ftp-ssl-ccc-mode", "tftp-blksize",
+        "tftp-no-options", "resolve", "connect-timeout",
+        "happy-eyeballs-timeout-ms", "max-filesize", "speed-limit",
+        "limit-rate", "upload-file", "data-binary", "data-raw",
+        "data-urlencode", "data-ascii", "form-string", "form-escape",
+        "json", "quote", "config", "libcurl", "trace", "trace-ascii",
+        "dump-header", "cookie-jar", "output", "output-dir",
+        "remote-name", "remote-name-all", "create-dirs", "etag-save",
+        "alt-svc", "hsts", "mail-from", "mail-rcpt", "body-data",
+        "body-file", "post-data", "post-file", "ftp-create-dirs",
     }
+    # 长选项只认精确全名：--out=/tmp、--conf、--upload-fil 等缩写
+    # 会被 curl 展开执行，未知/缩写一律变更
+    if _unknown_long_token(rest, arg_longs | write_longs | {
+            "silent", "show-error", "fail", "fail-with-body",
+            "fail-early", "location", "location-trusted", "include",
+            "head", "verbose", "insecure", "http1.0", "http1.1",
+            "http2", "http2-prior-knowledge", "http3", "http3-only",
+            "compressed", "compressed-ssh", "ipv4", "ipv6",
+            "no-buffer", "progress-bar", "progress-meter",
+            "remote-time", "globoff", "path-as-is", "raw",
+            "ssl-reqd", "ssl", "anyauth", "basic", "digest",
+            "negotiate", "ntlm", "ntlm-wb", "proxy-anyauth",
+            "proxy-basic", "proxy-digest", "proxy-negotiate",
+            "proxy-ntlm", "proxy-insecure", "tlsauthtype",
+            "tcp-nodelay", "tcp-fastopen", "no-keepalive",
+            "retry-all-errors", "retry-connrefused", "parallel",
+            "parallel-immediate", "parallel-max", "next",
+            "disable", "disable-eprt", "disable-epsv", "eprt",
+            "epsv", "ftp-pasv", "ftp-skip-pasv-ip", "ftp-ssl",
+            "ftp-ssl-control", "ftp-ssl-reqd", "crlf", "use-ascii",
+            "append", "list-only", "no-clobber", "remote-header-name",
+            "junk-session-cookies", "location", "post301", "post302",
+            "post303", "proto", "proto-redir", "proto-default",
+            "curves", "signature-hashes", "cert-status",
+            "false-start", "no-alpn", "no-npn", "tls-earlydata",
+            "doh-insecure", "doh-cert-status", "ech", "help",
+            "version", "manual", "verbose", "trace-time",
+            "trace-ids", "trace-config", "styled-output",
+            "no-progress-meter", "no-styled-output", "clobber",
+            "create-file-mode", "variable", "expand-header",
+            "expand-json", "expand-output", "expand-url",
+            "expand-variable", "url-query", "get", "head",
+            "request-target", "suppress-connect-headers",
+            "proxy-http2", "http2", "https-proxy", "socks5-basic",
+            "socks5-gssapi", "socks5-gssapi-service",
+            "socks5-gssapi-nec", "haproxy-protocol", "interface",
+            "dns-interface", "dns-ipv4-addr", "dns-ipv6-addr",
+            "local-port", "tcp-keepcnt", "tcp-keepidle",
+            "tcp-keepintvl", "keepalive-time", "no-keepalive",
+            "expect100-timeout", "max-time", "connect-timeout",
+            "retry", "retry-delay", "retry-max-time", "range",
+            "time-cond", "limit-rate", "speed-limit", "speed-time",
+            "max-redirs", "max-filesize", "buffer", "no-buffer",
+            "write-out", "header", "user-agent", "user", "referer",
+            "cookie", "proxy", "interface", "resolve", "connect-to",
+            "cacert", "capath", "cert", "key", "request", "method",
+            "url", "form", "data"}):
+        return _change("medium", "curl 未识别/缩写长选项，保守按变更")
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -1439,6 +1956,9 @@ def _classify_curl(rest):
                                  else "")
                 if ch == "O":
                     return _change("medium", "curl -O 下载文件到磁盘")
+                if ch == "J":
+                    return _change("medium",
+                                   "curl -J 按远端文件名写文件")
                 if ch == "o":
                     if value != "-":
                         return _change("medium", "curl -o 输出写文件")
@@ -1466,6 +1986,47 @@ def _classify_curl(rest):
 
 
 def _classify_wget(rest):
+    if _unknown_long_token(rest, {
+            "post-data", "post-file", "body-data", "body-file",
+            "save-cookies", "output-file", "append-output",
+            "save-headers", "method", "output-document", "spider",
+            "recursive", "mirror", "page-requisites", "convert-links",
+            "input-file", "execute", "config", "no-config", "header",
+            "user-agent", "user", "password", "timeout", "tries",
+            "wait", "waitretry", "random-wait", "directory-prefix",
+            "load-cookies", "keep-session-cookies", "bind-address",
+            "limit-rate", "quota", "no-dns-cache",
+            "restrict-file-names", "ignore-case", "accept", "reject",
+            "domains", "exclude-domains", "follow-ftp", "follow-tags",
+            "ignore-tags", "relative", "no-parent",
+            "no-host-directories", "cut-dirs", "no-directories",
+            "protocol-directories", "auth-no-challenge",
+            "no-http-keep-alive", "no-cache", "no-cookies",
+            "max-redirect", "retry-connrefused", "ciphers",
+            "secure-protocol", "certificate", "private-key",
+            "ca-certificate", "ca-directory", "random-file",
+            "egd-file", "inet4-only", "inet6-only", "prefer-family",
+            "family", "dns-timeout", "connect-timeout", "read-timeout",
+            "quiet", "verbose", "debug", "help", "version",
+            "no-clobber", "continue", "timestamping", "server-response",
+            "content-disposition", "no-check-certificate",
+            "ask-password", "http-user", "http-password",
+            "proxy-user", "proxy-password", "proxy", "no-proxy",
+            "use-proxy", "base", "force-html", "level", "span-hosts",
+            "include-directories", "exclude-directories",
+            "accept-regex", "reject-regex", "regex-type",
+            "no-iri", "local-encoding", "remote-encoding",
+            "unlink", "keep-badhash", "no-remove-listing",
+            "preserve-permissions", "retr-symlinks", "max-threads",
+            "chunk-size", "start-pos", "report-speed", "xattr",
+            "no-xattr", "hsts-file", "no-hsts", "warc-file",
+            "warc-header", "warc-max-size", "warc-cdx",
+            "warc-dedup", "no-warc-compression", "warc-tempdir",
+            "warc-cdx-dedup", "metalink-over-http",
+            "metalink-index", "preferred-location",
+            "trust-server-names", "content-on-error",
+            "auth-no-challenge", "no-http-keep-alive"}):
+        return _change("medium", "wget 未识别/缩写长选项，保守按变更")
     stdout = False
     spider = False
     i = 0
@@ -1478,8 +2039,12 @@ def _classify_wget(rest):
                 rest[i + 1] if i + 1 < len(rest) else "")
             if name in ("post-data", "post-file", "body-data",
                         "body-file", "save-cookies", "output-file",
-                        "append-output", "save-headers"):
-                return _change("medium", "wget 写请求/写文件")
+                        "append-output", "save-headers", "execute",
+                        "config", "hsts-file", "warc-file"):
+                # --execute 注入 wgetrc 命令（output_document/
+                # post_data 等），--config 读任意配置文件同理
+                return _change("medium",
+                               "wget 写请求/写文件/注入配置")
             if name == "method":
                 if value.upper() not in ("GET", "HEAD"):
                     return _change("medium", "HTTP 写请求")
@@ -1514,6 +2079,9 @@ def _classify_wget(rest):
                         return _change("low", "下载文件到磁盘")
                     consumed_next = not tail
                     break
+                if ch == "e":
+                    return _change("medium",
+                                   "wget -e 注入 wgetrc 命令")
                 if ch in "oa":
                     return _change("medium", "wget 日志写文件")
                 if ch in "rmpk":
@@ -1538,12 +2106,16 @@ def _classify_git(rest):
             return _readonly("git 版本/帮助查询")
         if token == "-c" or token.startswith("-c") and len(token) > 2:
             return _change("medium", "git -c 配置覆盖可注入执行程序")
+        if token == "--exec-path" or \
+                token.startswith("--exec-path="):
+            return _change("medium",
+                           "git --exec-path 可执行植入的子命令程序")
         if token in ("-C", "--git-dir", "--work-tree", "--namespace",
-                     "--exec-path", "--super-prefix"):
+                     "--super-prefix"):
             i += 2
             continue
         if token.startswith(("--git-dir=", "--work-tree=",
-                             "--namespace=", "--exec-path=")) or \
+                             "--namespace=")) or \
                 token in ("--bare", "--no-pager", "--literal-pathspecs",
                           "--glob-pathspecs", "--noglob-pathspecs",
                           "--icase-pathspecs", "--no-optional-locks"):
@@ -1559,8 +2131,21 @@ def _classify_git(rest):
     for token in args:
         if token == "--output" or token.startswith("--output="):
             return _change("medium", "git --output 写文件")
-        if token in ("--ext-diff", "--textconv"):
+        if token in ("--ext-diff", "--textconv",
+                     "--open-files-in-pager"):
             return _change("medium", "git 外部 diff/转换程序执行")
+        if token.startswith("--"):
+            name = _long_name(token)
+            # 写长选项缩写（--out=/tmp、--ext-dif）会被 git 展开；
+            # --output-indicator-* 是 diff 标记字符设置，不是写文件
+            if len(name) >= 3 and name not in (
+                    "output-indicator-new", "output-indicator-old",
+                    "output-indicator-context") and any(
+                    write.startswith(name) for write in (
+                        "output", "ext-diff", "textconv",
+                        "open-files-in-pager")):
+                return _change("medium",
+                               "git 写长选项缩写形态，保守按变更")
     if sub in ("status", "rev-parse", "ls-files", "ls-tree", "cat-file",
                "describe", "merge-base", "name-rev", "for-each-ref",
                "show-ref", "count-objects", "check-ignore",
@@ -1577,6 +2162,16 @@ def _classify_git(rest):
             long_arg_taking={"contains", "no-contains", "merged",
                              "no-merged", "points-at", "format",
                              "sort", "set-upstream-to", "track"})
+        if _unknown_long_token(args, {
+                "delete", "move", "copy", "force", "track", "no-track",
+                "set-upstream-to", "unset-upstream",
+                "edit-description", "list", "all", "remotes",
+                "verbose", "show-current", "contains", "no-contains",
+                "merged", "no-merged", "points-at", "format", "sort",
+                "color", "no-color", "column", "no-column",
+                "ignore-case", "abbrev", "no-abbrev", "help"}):
+            return _change("medium",
+                           "git branch 未识别/缩写长选项，保守按变更")
         if chars & set("dDmMcCf") or _has_long(args, {
                 "delete", "move", "copy", "force", "track", "no-track",
                 "set-upstream-to", "unset-upstream",
@@ -1590,6 +2185,9 @@ def _classify_git(rest):
             return _change("medium", "git branch 带位置参数为新建分支")
         return _readonly("git branch 只读子命令")
     if sub == "remote":
+        if _unknown_long_token(args, {"verbose", "help"}):
+            return _change("medium",
+                           "git remote 未识别/缩写长选项，保守按变更")
         positionals = [t for t in args if not t.startswith("-")]
         if not positionals:
             return _readonly("git remote 只读子命令")
@@ -1597,17 +2195,40 @@ def _classify_git(rest):
             return _readonly("git remote 只读子命令")
         return _change("medium", "git remote 变更远端配置")
     if sub == "config":
+        if _unknown_long_token(args, {
+                "get", "get-all", "get-regexp", "list", "get-urlmatch",
+                "get-color", "get-colorbool", "unset", "unset-all",
+                "add", "replace-all", "edit", "rename-section",
+                "remove-section", "null", "name-only", "show-origin",
+                "show-scope", "type", "fixed-value", "default",
+                "file", "global", "system", "local", "worktree",
+                "blob", "bool", "int", "bool-or-int", "path",
+                "expiry-date", "color", "help"}):
+            return _change("medium",
+                           "git config 未识别/缩写长选项，保守按变更")
+        # 写选项优先于查询选项（--list --edit 不能按查询放行）
+        if _has_long(args, {"unset", "unset-all", "add",
+                            "replace-all", "edit", "rename-section",
+                            "remove-section"}) or "-e" in args:
+            return _change("medium", "git config 修改配置")
         if _has_long(args, {"get", "get-all", "get-regexp", "list",
-                            "get-urlmatch", "get-color", "get-colorbool"}) \
-                or "-l" in args:
+                            "get-urlmatch", "get-color",
+                            "get-colorbool"}) or "-l" in args:
             return _readonly("git config 查询")
         positionals = [t for t in args if not t.startswith("-")]
-        if len(positionals) <= 1 and not _has_long(args, {
-                "unset", "unset-all", "add", "replace-all", "edit",
-                "rename-section", "remove-section"}):
+        if len(positionals) <= 1:
             return _readonly("git config 查询")
         return _change("medium", "git config 修改配置")
     if sub == "tag":
+        if _unknown_long_token(args, {
+                "delete", "annotate", "sign", "force", "edit",
+                "message", "file", "list", "contains", "no-contains",
+                "merged", "no-merged", "points-at", "format", "sort",
+                "color", "no-color", "column", "no-column",
+                "ignore-case", "verify", "help", "cleanup",
+                "local-user", "trailer"}):
+            return _change("medium",
+                           "git tag 未识别/缩写长选项，保守按变更")
         positionals, _, chars = _split_args(
             args, short_arg_taking=set("mF"))
         if chars & set("dasf") or _has_long(
@@ -1629,6 +2250,11 @@ def _classify_git(rest):
             return _readonly("git reflog 只读子命令")
         return _change("medium", "git reflog 变更引用日志")
     if sub == "symbolic-ref":
+        if _unknown_long_token(args, {"delete", "short", "quiet",
+                                      "help"}):
+            return _change("medium",
+                           "git symbolic-ref 未识别/缩写长选项，"
+                           "保守按变更")
         positionals = [t for t in args if not t.startswith("-")]
         if len(positionals) <= 1 and "-d" not in args and \
                 not _has_long(args, {"delete"}):
@@ -1637,36 +2263,202 @@ def _classify_git(rest):
     return _change("medium", f"git {sub} 非只读子命令")
 
 
+# 子命令工具的全局/目标切换选项：--host/--server/--kubeconfig/
+# --as/--context 等换目标或身份，即便子命令只读也判变更走审批；
+# 全局选项只认精确全名白名单，缩写/未知（如 pip --log=、
+# docker --hos=）一律变更。目标长选项在子命令后出现同样拦截
+# （systemctl status docker --host=x、kubectl get pods --as=admin）。
+_TOOL_TARGET_LONGS = {
+    "docker": {"host", "context", "config"},
+    "systemctl": {"host", "machine", "root", "image"},
+    "kubectl": {"server", "kubeconfig", "context", "cluster", "user",
+                "as", "as-group", "as-uid", "token",
+                "certificate-authority", "client-certificate",
+                "client-key", "proxy-url", "tls-server-name",
+                "cache-dir", "insecure-skip-tls-verify"},
+    "ray": {"address"},
+    "pip": {"log", "python", "cache-dir", "config-file", "index-url",
+            "extra-index-url", "find-links", "trusted-host", "cert",
+            "client-cert", "proxy", "target", "prefix", "root",
+            "build", "src", "download", "cache"},
+    "pip3": {"log", "python", "cache-dir", "config-file", "index-url",
+             "extra-index-url", "find-links", "trusted-host", "cert",
+             "client-cert", "proxy", "target", "prefix", "root",
+             "build", "src", "download", "cache"},
+}
+_TOOL_GLOBAL_LONGS = {
+    "docker": {"debug", "log-level", "tls", "tlsverify", "tlscacert",
+               "tlscert", "tlskey", "version", "help"},
+    "systemctl": {"user", "system", "runtime", "type", "state",
+                  "property", "lines", "output", "since", "until",
+                  "no-pager", "no-legend", "no-ask-password", "full",
+                  "all", "recursive", "reverse", "plain", "quiet",
+                  "verbose", "help", "version", "failed", "job-mode",
+                  "show-types", "legend", "no-wall",
+                  "check-inhibitors", "force", "fail",
+                  "ignore-dependencies", "ignore-requirements",
+                  "kill-who", "kill-signal", "signal", "preset-mode",
+                  "dry-run", "whoami", "value", "timestamp",
+                  "transport", "now", "no-block", "wait",
+                  "read-only", "mkdir", "offline"},
+    "kubectl": {"namespace", "request-timeout", "match-server-version",
+                "disable-compression", "v", "vmodule",
+                "log-flush-frequency", "warnings-as-errors", "help",
+                "version"},
+    "ray": {"help", "version"},
+    "pip": {"quiet", "verbose", "version", "help",
+            "disable-pip-version-check", "no-color", "no-input",
+            "isolated", "require-virtualenv",
+            "no-python-version-warning", "no-warn-script-location",
+            "debug"},
+    "pip3": {"quiet", "verbose", "version", "help",
+             "disable-pip-version-check", "no-color", "no-input",
+             "isolated", "require-virtualenv",
+             "no-python-version-warning", "no-warn-script-location",
+             "debug"},
+}
+_TOOL_GLOBAL_ARG_LONGS = {
+    "docker": {"log-level", "tlscacert", "tlscert", "tlskey"},
+    "systemctl": {"type", "state", "property", "lines", "output",
+                  "since", "until", "job-mode", "kill-who",
+                  "kill-signal", "signal", "preset-mode", "transport"},
+    "kubectl": {"namespace", "request-timeout", "v", "vmodule",
+                "log-flush-frequency"},
+    "ray": set(),
+    "pip": set(),
+    "pip3": set(),
+}
+# 全局短选项：(无值字符集, 带值字符集, 目标切换字符集)
+_TOOL_GLOBAL_SHORTS = {
+    "docker": (set("Dvh"), set(), set("H")),
+    "systemctl": (set("alqfh"), set("tpno"), set("HM")),
+    "kubectl": (set("h"), set("nv"), set("s")),
+    "ray": (set("h"), set(), set()),
+    "pip": (set("qvVh"), set(), set()),
+    "pip3": (set("qvVh"), set(), set()),
+}
+_TOOL_READONLY_ARG_LONGS = {
+    "docker": {"format", "filter", "all", "quiet", "no-trunc", "size",
+               "latest", "last", "since", "until", "timestamps",
+               "follow", "details", "tail", "type", "digests",
+               "tree", "verbose", "help", "no-trunc", "dangling"},
+    "systemctl": {"lines", "output", "since", "until", "no-pager",
+                  "full", "all", "type", "state", "property",
+                  "value", "plain", "no-legend", "recursive",
+                  "reverse", "failed", "quiet", "verbose",
+                  "show-types", "help", "version", "user", "system",
+                  "runtime", "no-ask-password", "legend",
+                  "timestamp", "job-mode", "dry-run", "transport",
+                  "whoami", "check-inhibitors", "no-wall", "force",
+                  "fail", "ignore-dependencies",
+                  "ignore-requirements", "kill-who", "kill-signal",
+                  "signal", "preset-mode", "now", "no-block", "wait",
+                  "read-only", "mkdir", "offline"},
+    "kubectl": {"output", "selector", "field-selector", "sort-by",
+                "show-labels", "all-namespaces", "namespace", "watch",
+                "watch-only", "ignore-not-found", "chunk-size",
+                "container", "tail", "since", "since-time",
+                "previous", "timestamps", "follow", "all-containers",
+                "prefix", "ignore-errors", "max-log-requests",
+                "limit-bytes", "raw", "template", "no-headers",
+                "server-print", "dry-run", "filename", "kustomize",
+                "recursive", "local", "help", "version",
+                "request-timeout", "match-server-version",
+                "disable-compression", "v", "vmodule",
+                "warnings-as-errors", "show-kind",
+                "show-managed-fields", "include-uninitialized",
+                "export", "prune", "validate", "grace-period",
+                "force", "cascade", "timeout", "wait", "for",
+                "resource-version", "output-version",
+                "log-flush-frequency", "short", "client",
+                "output-version", "subresource", "all",
+                "ignore-not-found", "chunk-size"},
+    "ray": {"help", "verbose"},
+    "pip": {"outdated", "uptodate", "format", "not-required",
+            "exclude-editable", "include-editable", "path", "pre",
+            "user", "local", "all", "files", "verbose", "quiet",
+            "no-color", "disable-pip-version-check", "no-input",
+            "isolated", "require-virtualenv", "help", "version",
+            "no-python-version-warning", "no-warn-script-location",
+            "debug"},
+    "pip3": {"outdated", "uptodate", "format", "not-required",
+             "exclude-editable", "include-editable", "path", "pre",
+             "user", "local", "all", "files", "verbose", "quiet",
+             "no-color", "disable-pip-version-check", "no-input",
+             "isolated", "require-virtualenv", "help", "version",
+             "no-python-version-warning", "no-warn-script-location",
+             "debug"},
+}
+
+
 def _classify_subcommand_tool(verb, rest):
-    """docker/systemctl/kubectl/ray/pip：全局选项后看子命令。"""
-    global_arg = {
-        "docker": {"-H", "--host", "--context", "--config", "--log-level"},
-        "systemctl": {"-H", "--host", "-M", "--machine", "-t", "--type",
-                      "--state", "-p", "--property", "-n", "--lines",
-                      "-o", "--output", "--since", "--until"},
-        "kubectl": {"--context", "--kubeconfig", "-n", "--namespace",
-                    "--cluster", "--user", "-s", "--server"},
-        "ray": set(),
-        "pip": {"--index-url", "--proxy", "--timeout"},
-        "pip3": {"--index-url", "--proxy", "--timeout"},
-    }[verb]
+    """docker/systemctl/kubectl/ray/pip：全局选项后看子命令。
+
+    全局选项逐个核实：目标切换/写语义（docker --host、kubectl
+    --server/--as、systemctl --host、pip --log/--python/--cache-dir）
+    判变更，未知/缩写全局选项判变更；只读子命令的参数长选项
+    同样只认精确白名单。"""
+    target_longs = _TOOL_TARGET_LONGS[verb]
+    # 目标/写长选项在任意位置出现都拦截（子命令前后皆然）
+    for token in rest:
+        if token.startswith("--") and \
+                _long_name(token) in target_longs:
+            return _change(
+                "medium",
+                f"{verb} --{_long_name(token)} 切换目标/身份或写文件，"
+                "保守按变更走审批")
     i = 0
     while i < len(rest):
         token = rest[i]
         if token in ("--version", "--help", "-h") or \
-                (verb == "docker" and token in ("-v",)):
+                (verb == "docker" and token in ("-v",)) or \
+                (verb in ("pip", "pip3") and token in ("-V",)):
             return _readonly(f"{verb} 版本/帮助查询")
-        if token in global_arg:
-            i += 2
+        if token.startswith("--"):
+            name = _long_name(token)
+            if name not in _TOOL_GLOBAL_LONGS[verb]:
+                return _change(
+                    "medium",
+                    f"{verb} 未识别/缩写全局长选项 {token}，保守按变更")
+            if "=" not in token and \
+                    name in _TOOL_GLOBAL_ARG_LONGS[verb]:
+                i += 2
+            else:
+                i += 1
             continue
         if token.startswith("-") and token != "-":
-            i += 1
+            plain, arg_taking, target = _TOOL_GLOBAL_SHORTS[verb]
+            consumed_next = False
+            for pos, ch in enumerate(token[1:]):
+                if ch in target:
+                    return _change(
+                        "medium",
+                        f"{verb} -{ch} 切换目标/身份，保守按变更")
+                if ch in arg_taking:
+                    consumed_next = pos == len(token[1:]) - 1
+                    break
+                if ch not in plain:
+                    return _change(
+                        "medium",
+                        f"{verb} 未识别全局选项 -{ch}，保守按变更")
+            i += 2 if consumed_next else 1
             continue
         break
     if i >= len(rest):
         # systemctl/docker 无子命令为列表/帮助，只读
         return _readonly(f"{verb} 状态查询")
     sub, args = rest[i], rest[i + 1:]
+    if _unknown_long_token(args, _TOOL_READONLY_ARG_LONGS[verb]):
+        # 非只读子命令本身已是变更；只读子命令带未知/缩写长选项
+        # 同样不直达（kubectl get --serve=、docker ps --form=）
+        if sub in _READONLY_SUBCOMMANDS[verb] or (
+                verb == "docker" and sub in (
+                    "network", "volume", "system", "container",
+                    "image")) or (
+                verb == "kubectl" and sub in ("config", "auth")):
+            return _change(
+                "medium",
+                f"{verb} {sub} 未识别/缩写长选项，保守按变更")
     if verb == "kubectl" and sub == "config":
         positionals = [t for t in args if not t.startswith("-")]
         if positionals and positionals[0] in (
@@ -1696,11 +2488,177 @@ def _classify_subcommand_tool(verb, rest):
 
 
 def _classify_ctl(verb, rest):
+    # --host/--machine 换目标机器；hostnamectl --pretty=Name 等
+    # 带值形态是设置；未知/缩写长选项保守按变更
+    for token in rest:
+        if token.startswith("--"):
+            name = _long_name(token)
+            if name in ("host", "machine"):
+                return _change("medium",
+                               f"{verb} 切换目标机器，保守按变更")
+            if name == "adjust-system-clock":
+                return _change("medium", "timedatectl 同步系统时钟")
+            if name in ("static", "transient", "pretty", "icon-name",
+                        "chassis", "deployment", "location") and \
+                    "=" in token:
+                return _change("medium", f"{verb} 设置系统标识")
+            if name not in ("help", "version", "no-ask-password",
+                            "static", "transient", "pretty",
+                            "icon-name", "chassis", "deployment",
+                            "location", "no-convert", "transport",
+                            "adjust-system-clock"):
+                return _change(
+                    "medium",
+                    f"{verb} 未识别/缩写长选项，保守按变更")
+        elif token.startswith("-") and token != "-":
+            for ch in token[1:]:
+                if ch in "HM":
+                    return _change("medium",
+                                   f"{verb} 切换目标机器，保守按变更")
+                if ch != "h":
+                    return _change(
+                        "medium",
+                        f"{verb} 未识别选项 -{ch}，保守按变更")
     positionals = [t for t in rest if not t.startswith("-")]
     if not positionals or positionals[0] in _CTL_READONLY:
         return _readonly("系统信息查询")
     return _change("medium", "修改系统设置")
 
+
+
+# 白名单动词逐参数审查（H3）：第二位置参数写文件、簇选项藏写
+# 旗标、长选项缩写等形态逐动词校验，拿不准判变更走审批。
+def _classify_xxd(rest):
+    if _unknown_long_token(rest, {"help", "version"}):
+        return _change("medium", "xxd 未识别/缩写长选项，保守按变更")
+    positionals, _, _ = _split_args(rest, short_arg_taking=set("cglosR"))
+    if len(positionals) > 1 and positionals[1] != "-":
+        return _change("medium", "xxd 第二位置参数为输出文件")
+    return _readonly("xxd 查看")
+
+
+def _classify_sensors(rest):
+    if _unknown_long_token(rest, {"set", "help", "version", "raw",
+                                  "no-adapter", "config-file", "json",
+                                  "bus-list"}):
+        return _change("medium",
+                       "sensors 未识别/缩写长选项，保守按变更")
+    _, _, chars = _split_args(rest, short_arg_taking={"c"})
+    if "s" in chars or _has_long(rest, {"set"}):
+        return _change("medium", "sensors -s 设置传感器限值")
+    return _readonly("sensors 查看")
+
+
+def _classify_perfquery(rest):
+    for token in rest:
+        if token.startswith("--"):
+            name = _long_name(token)
+            if "reset" in name.lower():
+                return _change("medium", "perfquery 复位计数器")
+            if name not in ("help", "version", "Ca", "Port",
+                            "timeout", "extended", "all_ports", "lid",
+                            "debug"):
+                return _change(
+                    "medium",
+                    "perfquery 未识别/缩写长选项，保守按变更")
+    _, _, chars = _split_args(rest, short_arg_taking=set("CPtl"))
+    if chars & set("rR"):
+        return _change("medium", "perfquery -r/-R 复位计数器")
+    return _readonly("perfquery 查看")
+
+
+def _classify_blkid(rest):
+    if _unknown_long_token(rest, {
+            "garbage-collect", "cache-file", "wipe", "help",
+            "version", "output", "probe", "show-tags", "tag",
+            "match-token", "usage", "locate", "label", "uuid",
+            "list-known", "info", "offset", "size", "match-types",
+            "no-encoding", "raw", "low-level"}):
+        return _change("medium", "blkid 未识别/缩写长选项，保守按变更")
+    # -g 回收缓存 / -c 指定缓存文件（读写）/ -w 擦除签名；
+    # -o/-s/-t 等带值选项的值字母不算旗标（blkid -o value）
+    _, _, chars = _split_args(
+        rest, short_arg_taking=set("ostuLUnOSc"))
+    if chars & set("gcw") or _has_long(
+            rest, {"garbage-collect", "cache-file", "wipe"}):
+        return _change("medium", "blkid 写缓存/擦除签名")
+    return _readonly("blkid 查看")
+
+
+def _classify_file(rest):
+    if _unknown_long_token(rest, {
+            "compile", "brief", "check", "debug", "exclude",
+            "files-from", "separator", "mime", "mime-type",
+            "mime-encoding", "keep-going", "dereference",
+            "no-dereference", "magic-file", "no-buffer", "no-pad",
+            "preserve-date", "parameter", "raw", "special-files",
+            "version", "uncompress", "uncompress-noreport",
+            "print0", "help", "extension", "apple", "exclude-quiet",
+            "list", "no-sandbox"}):
+        return _change("medium", "file 未识别/缩写长选项，保守按变更")
+    # -C 编译 magic 写 .mgc 文件，簇写法 -Cm/-mC 同样拦截；
+    # -m/-e/-f/-F/-P 带值，其值字母不算旗标
+    _, _, chars = _split_args(rest, short_arg_taking=set("efFmP"))
+    if "C" in chars or _has_long(rest, {"compile"}):
+        return _change("medium", "file -C 编译 magic 写文件")
+    return _readonly("file 查看")
+
+
+def _classify_ibping(rest):
+    if _unknown_long_token(rest, {"help", "version", "server",
+                                  "flood"}):
+        return _change("medium",
+                       "ibping 未识别/缩写长选项，保守按变更")
+    _, _, chars = _split_args(rest, short_arg_taking=set("discGmplg"))
+    if "S" in chars or _has_long(rest, {"server"}):
+        return _change("medium", "ibping -S 服务端模式监听")
+    if "f" in chars or _has_long(rest, {"flood"}):
+        return _change("medium", "ibping -f flood 模式")
+    return _readonly("ibping 探测")
+
+
+def _classify_ping(rest):
+    if _unknown_long_token(rest, {
+            "flood", "count", "interval", "size", "deadline",
+            "timeout", "pattern", "interface", "ttl", "tos",
+            "quiet", "numeric", "verbose", "preload", "audible",
+            "adaptive", "broadcast", "record-route", "timestamp",
+            "help", "version", "ipv4", "ipv6", "mtu-discovery",
+            "dont-fragment", "mark", "flowlabel", "nodeinfo",
+            "strict-source-route", "loose-source-route",
+            "no-route", "bypass-routing", "sndbuf", "ident",
+            "usage", "no-loopback", "sticky-source", "debug",
+            "ipv4", "ipv6", "fwmark", "timestamp-option"}):
+        return _change("medium", "ping 未识别/缩写长选项，保守按变更")
+    _, _, chars = _split_args(
+        rest, short_arg_taking=set("ciswWM IptQSlTFN".replace(" ", "")))
+    if "f" in chars or _has_long(rest, {"flood"}):
+        return _change("medium", "ping -f flood 模式打满链路")
+    return _readonly("ping 探测")
+
+
+def _classify_df(rest):
+    if _unknown_long_token(rest, {
+            "sync", "help", "version", "human-readable", "si",
+            "block-size", "type", "exclude-type", "output", "total",
+            "inodes", "local", "all", "print-type", "portability"}):
+        return _change("medium", "df 未识别/缩写长选项，保守按变更")
+    if _has_long(rest, {"sync"}):
+        return _change("medium", "df --sync 同步文件系统")
+    return _readonly("df 查看")
+
+
+_WHITELIST_CHECKS = {
+    "xxd": _classify_xxd,
+    "sensors": _classify_sensors,
+    "perfquery": _classify_perfquery,
+    "blkid": _classify_blkid,
+    "file": _classify_file,
+    "ibping": _classify_ibping,
+    "ping": _classify_ping,
+    "ping6": _classify_ping,
+    "df": _classify_df,
+}
 
 _SPECIAL_VERBS = {
     "env": _classify_env,
@@ -1762,6 +2720,25 @@ def _classify_segment(segment: str) -> dict:
             "medium", f"路径型命令 {verb_token}，保守按变更走审批"))
         return _worst(candidates)
     verb = verb_token
+    # 未解析变量展开一律判变更走审批（展开值可能变成写选项/额外
+    # 参数，如 A=-delete; find /tmp $A）。纯输出/谓词动词豁免：
+    # echo/printf/test/[/[[ 只打印或判断，展开不产生写操作
+    # （echo $HOME 保持只读；ls $HOME 走审批，见报告说明）。
+    expansions = _variable_expansions(seg)
+    if expansions and verb not in ("echo", "printf", "test", "[", "[["):
+        candidates.append(_change(
+            "medium",
+            f"含未解析变量展开 {expansions[0]}，展开值无法核实，"
+            "保守按变更走审批"))
+    if verb in ("uniq", "xxd"):
+        # glob/花括号展开可能变出第二个位置参数（uniq {in,out}、
+        # uniq *、xxd * 的第二文件即写目标）；引号内字面量已掩码
+        masked = _mask_shell(seg)
+        if re.search(r"[*?]|\{[^}]*,[^}]*\}", masked):
+            candidates.append(_change(
+                "medium",
+                f"{verb} 参数含 glob/花括号展开，展开后位置参数"
+                "个数无法核实，保守按变更走审批"))
     if verb in _SPECIAL_VERBS:
         candidates.append(_SPECIAL_VERBS[verb](rest))
     elif verb in ("docker", "systemctl", "kubectl", "ray", "pip",
@@ -1769,8 +2746,8 @@ def _classify_segment(segment: str) -> dict:
         candidates.append(_classify_subcommand_tool(verb, rest))
     elif verb in ("hostnamectl", "timedatectl", "localectl"):
         candidates.append(_classify_ctl(verb, rest))
-    elif verb == "file" and ("-C" in rest or "--compile" in rest):
-        candidates.append(_change("medium", "file -C 编译 magic 写文件"))
+    elif verb in _WHITELIST_CHECKS:
+        candidates.append(_WHITELIST_CHECKS[verb](rest))
     elif verb in _READONLY_VERBS:
         candidates.append(_readonly())
     elif verb in _CHANGE_VERBS:
@@ -1788,7 +2765,9 @@ def classify_host_command(command: str) -> dict:
     if not text:
         return {"classification": "readonly", "risk": "low",
                 "reason": "空命令", "blocked_label": ""}
-    if "【待填" in text:
+    if re.search(r"[【\[<（(]\s*待[\u200b\u200c\u200d\ufeff]*填",
+                 text) or re.search(
+            r"待[\u200b\u200c\u200d\ufeff]*填\s*[:：]", text):
         return {"classification": "change", "risk": "medium",
                 "reason": "含占位参数，批准前必须补齐",
                 "blocked_label": "", "placeholder": True}

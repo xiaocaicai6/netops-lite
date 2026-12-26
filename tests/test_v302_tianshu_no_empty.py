@@ -36,10 +36,10 @@ def assert_no_air(test, reply):
 
 class TestRename(unittest.TestCase):
     def test_version_and_ui_name(self):
-        self.assertEqual(app.__version__, "3.0.2")
+        self.assertEqual(app.__version__, "3.0.3")
         self.assertIn("<title>天枢智能运维</title>", HTML)
         self.assertIn("天枢智能运维 Tianshu Ops", HTML)
-        self.assertIn('id="about-version">v3.0.2<', HTML)
+        self.assertIn('id="about-version">v3.0.3<', HTML)
         self.assertNotIn("网络智能运维助手", HTML)
 
     def test_docs_and_alerts_name(self):

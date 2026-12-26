@@ -543,15 +543,26 @@ class TestVerificationUnknown(TxnBase):
         self.assertEqual(
             txn["stages"][0]["verification_result"]["status"], "unknown")
         self.assertEqual(txn["stages"][1]["status"], "pending")
-        # 人工确认后继续批准其余阶段：已执行阶段不重跑，但 unknown
+        # v3.0.3 F10：unknown 后无显式确认继续批准被拒绝、不执行
+        with self.assertRaises(transactions.TransactionError) as cm:
+            transactions.approve_transaction(
+                result["transaction_id"], username="admin",
+                mode="stage", stage_index=2)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertIn("confirm_unknown", cm.exception.detail)
+        # 人工核查显式确认后继续：已执行阶段不重跑，但 unknown
         # 未消除前整单仍不得汇总 success/executed
         txn = transactions.approve_transaction(
             result["transaction_id"], username="admin",
-            mode="stage", stage_index=2)
+            mode="stage", stage_index=2, confirm_unknown=True)
         self.assertEqual(txn["stages"][1]["status"], "executed")
-        self.assertEqual(txn["status"], "partial")
-        self.assertFalse(txn["summary"]["success"])
+        # 人工显式确认后整单可收尾 executed，但汇总必须留痕：
+        # 验证曾无法判定、经人工确认，验证本身未判定为通过
+        self.assertEqual(txn["status"], "executed")
+        self.assertEqual(
+            txn["summary"]["verification_unknown_confirmed_stages"], [1])
         self.assertIn("无法判定", txn["summary"]["headline"])
+        self.assertIn("人工核查显式确认", txn["summary"]["headline"])
 
 
 class TestNoFalseSuccess(TxnBase):

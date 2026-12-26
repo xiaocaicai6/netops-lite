@@ -20,7 +20,7 @@ from pathlib import Path
 from fastapi import (FastAPI, File, Form, HTTPException, Request, Response,
                      UploadFile, WebSocket)
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictInt
 
 from . import (__version__, agent, approvals, console_service, crypto, db,
                inspection, llm, platform_log)
@@ -1835,7 +1835,7 @@ def chat(body: ChatBody, request: Request):
 # 危险直接拦截。只读角色可执行只读命令与查看队列，变更提案/批准/拒绝需管理员。
 
 class ApprovalSubmitBody(BaseModel):
-    device_id: int
+    device_id: StrictInt
     command: str = ""
     command_sequence: list[str] = []  # 完整变更序列，逐行含视图导航
     target_interface: str = ""        # 裸接口命令的目标接口，如 Vlanif1
@@ -1920,6 +1920,15 @@ def reject_approval(approval_id: int, request: Request,
     return _approval_call(approvals.reject, approval_id,
                           username=sess["username"],
                           reason=(body.reason if body else ""))
+
+
+@app.post("/api/approvals/{approval_id}/cancel")
+def cancel_approval(approval_id: int, request: Request):
+    """取消审批单：pending 真取消不可再批准；执行中记录请求并
+    如实标注已生效行；终态 409。"""
+    sess = require_admin(request)
+    return _approval_call(approvals.cancel, approval_id,
+                          username=sess["username"])
 
 
 @app.post("/api/approvals/{approval_id}/rollback-proposal")
@@ -2203,7 +2212,7 @@ def cluster_service_deploy(cluster_id: int, request: Request):
 class TransactionBody(BaseModel):
     title: str = ""
     goal: str = ""
-    cluster_id: int | None = None
+    cluster_id: StrictInt | None = None
     stages: list[dict] = []
 
 
@@ -2236,8 +2245,9 @@ def get_transaction(txn_id: int, request: Request):
 
 class TransactionApproveBody(BaseModel):
     mode: str = "all"                 # all 整单 | stage 逐阶段
-    stage_index: int | None = None
-    confirm_high_risk: bool = False
+    stage_index: StrictInt | None = None
+    confirm_high_risk: StrictBool = False
+    confirm_unknown: StrictBool = False  # verification unknown 后继续须显式确认
 
 
 @app.post("/api/transactions/{txn_id}/approve")
@@ -2249,7 +2259,8 @@ def approve_transaction(txn_id: int, body: TransactionApproveBody,
                         username=sess["username"],
                         fernet_key=sess.get("fernet_key"), mode=body.mode,
                         stage_index=body.stage_index,
-                        confirm_high_risk=body.confirm_high_risk)
+                        confirm_high_risk=body.confirm_high_risk,
+                        confirm_unknown=body.confirm_unknown)
 
 
 @app.post("/api/transactions/{txn_id}/reject")

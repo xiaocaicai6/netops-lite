@@ -37,7 +37,7 @@ IFACE_OK = """ #    NAME            TYPE     ACTUAL-MTU  L2MTU  MAX-L2MTU
 PING_OK = "3 packets transmitted, 3 received, 0% packet loss"
 
 
-def node_output(mtu=True, rdma="up", gid_index=3):
+def node_output(mtu=True, rdma="up", gid_index=3, gid_ip="10.20.1.11"):
     lines = []
     if mtu:
         lines.append("2: enp1s0f0np0: <BROADCAST,MULTICAST,UP> "
@@ -50,8 +50,8 @@ def node_output(mtu=True, rdma="up", gid_index=3):
     elif rdma == "down":
         lines.append("rocep1s0f0 port 1 ==> enp1s0f0np0 (Down)")
     if gid_index is not None:
-        lines.append(f"rocep1s0f0  1   {gid_index}   ::ffff:10.20.1.11"
-                     "   10.20.1.11   v2")
+        lines.append(f"rocep1s0f0  1   {gid_index}   ::ffff:{gid_ip}"
+                     f"   {gid_ip}   v2")
     return "\n".join(lines)
 
 
@@ -89,7 +89,11 @@ def run_fabric(switch_outputs=None, vendor="mikrotik", switch_id=99,
         if command.startswith("ping"):
             return {"output": ping_output, "exit_code": ping_exit,
                     "timeout": False}
-        result = node_results.get(row["id"], node_output())
+        member = next((m for m in members if m["id"] == row["id"]), None)
+        default_ip = (member["fabric_ips"][0] if member
+                      and member.get("fabric_ips") else "10.20.1.11")
+        result = node_results.get(row["id"],
+                                  node_output(gid_ip=default_ip))
         if isinstance(result, str):
             result = {"output": result, "exit_code": 0, "timeout": False}
         return result

@@ -1319,9 +1319,154 @@ def chat_completion(config: dict, messages: list[dict], tools: list[dict] | None
             timeout = float(config.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)
         except (TypeError, ValueError):
             timeout = DEFAULT_TIMEOUT_SEC
-    if config["protocol"] == "anthropic":
-        return _chat_anthropic(config, messages, tools, max_tokens, timeout)
-    return _chat_openai(config, messages, tools, max_tokens, timeout)
+    try:
+        if config["protocol"] == "anthropic":
+            return _chat_anthropic(config, messages, tools, max_tokens,
+                                   timeout)
+        return _chat_openai(config, messages, tools, max_tokens, timeout)
+    except LLMError:
+        raise
+    except Exception as e:  # noqa: BLE001 - 畸形响应/配置不得冒泡成 500
+        raise LLMError(f"模型响应格式异常：{e}",
+                       category="invalid_response") from e
+
+
+# ---- Provider 响应畸形防御 ----
+# 口径：choices/content/tool_calls/reasoning/usage/stop_reason 各层
+# 类型异常一律转 LLMError（category=invalid_response），绝不把
+# dict/list 偷偷 str() 成回复、绝不静默丢弃畸形 tool_call 后甩
+# 空气泡、绝不让 AttributeError/TypeError 冒泡成 500。合法的
+# provider 变体仍放行：content 为 null（纯工具调用）、content
+# parts 数组、arguments 为对象、reasoning 别名字段。
+
+def _malformed(detail: str):
+    raise LLMError(f"模型响应格式异常：{detail}",
+                   category="invalid_response")
+
+
+def _resp_text(resp) -> str:
+    text = getattr(resp, "text", "")
+    return text[:300] if isinstance(text, str) else ""
+
+
+def _optional_str(value, field: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        _malformed(f"{field} 应为字符串，实际为 {type(value).__name__}")
+    return value
+
+
+def _validate_usage(data: dict) -> dict:
+    usage = data.get("usage")
+    if usage is None:
+        return {}
+    if not isinstance(usage, dict):
+        _malformed(f"usage 应为对象，实际为 {type(usage).__name__}")
+    return usage
+
+
+def _check_error_field(data: dict) -> None:
+    error = data.get("error")
+    if error:
+        detail = ""
+        if isinstance(error, dict):
+            detail = str(error.get("message") or error.get("code")
+                         or "")[:200]
+        elif isinstance(error, str):
+            detail = error[:200]
+        _malformed(f"服务端返回 error{('：' + detail) if detail else ''}")
+
+
+def parse_openai_response(data) -> dict:
+    """解析 OpenAI 兼容响应 -> 规范化消息；畸形抛 LLMError。"""
+    if not isinstance(data, dict):
+        _malformed(f"响应应为 JSON 对象，实际为 {type(data).__name__}")
+    _check_error_field(data)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        _malformed("choices 缺失、为空或不是数组")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        _malformed(f"choices[0] 应为对象，实际为 "
+                   f"{type(choice).__name__}")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        _malformed(f"choices[0].message 应为对象，实际为 "
+                   f"{type(message).__name__}")
+    if "role" in message:
+        _optional_str(message.get("role"), "message.role")
+    content = message.get("content")
+    if content is None:
+        content = ""
+    elif isinstance(content, list):
+        parts = []
+        for i, part in enumerate(content):
+            if not isinstance(part, dict):
+                _malformed(f"content[{i}] 应为对象，实际为 "
+                           f"{type(part).__name__}")
+            if part.get("type") not in ("text", "output_text", None):
+                _malformed(f"content[{i}].type 畸形："
+                           f"{part.get('type')!r}")
+            text = part.get("text")
+            if not isinstance(text, str):
+                _malformed(f"content[{i}].text 应为字符串，实际为 "
+                           f"{type(text).__name__}")
+            parts.append(text)
+        content = "".join(parts)
+    elif not isinstance(content, str):
+        _malformed(f"message.content 应为字符串，实际为 "
+                   f"{type(content).__name__}")
+    reasoning = _optional_str(message.get("reasoning_content"),
+                              "message.reasoning_content")
+    if "reasoning" in message:
+        alias = _optional_str(message.get("reasoning"),
+                              "message.reasoning")
+        reasoning = reasoning or alias
+    raw_calls = message.get("tool_calls")
+    if raw_calls is None:
+        raw_calls = []
+    if not isinstance(raw_calls, list):
+        _malformed(f"message.tool_calls 应为数组，实际为 "
+                   f"{type(raw_calls).__name__}")
+    tool_calls = []
+    for i, call in enumerate(raw_calls):
+        if not isinstance(call, dict):
+            _malformed(f"tool_calls[{i}] 应为对象，实际为 "
+                       f"{type(call).__name__}")
+        fn = call.get("function")
+        if not isinstance(fn, dict):
+            _malformed(f"tool_calls[{i}].function 应为对象，实际为 "
+                       f"{type(fn).__name__}")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            _malformed(f"tool_calls[{i}].function.name 畸形：{name!r}")
+        arguments = fn.get("arguments")
+        if arguments is None:
+            arguments = "{}"
+        elif isinstance(arguments, (dict, list)):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        elif not isinstance(arguments, str):
+            _malformed(f"tool_calls[{i}].function.arguments 应为"
+                       f"字符串，实际为 {type(arguments).__name__}")
+        call_id = call.get("id")
+        if call_id is None:
+            call_id = ""
+        elif isinstance(call_id, int) and not isinstance(call_id, bool):
+            call_id = str(call_id)
+        elif not isinstance(call_id, str):
+            _malformed(f"tool_calls[{i}].id 应为字符串，实际为 "
+                       f"{type(call_id).__name__}")
+        if "type" in call:
+            _optional_str(call.get("type"), f"tool_calls[{i}].type")
+        tool_calls.append({
+            "id": call_id, "type": call.get("type") or "function",
+            "function": {"name": name, "arguments": arguments}})
+    return {"content": content, "tool_calls": tool_calls,
+            "finish_reason": _optional_str(
+                choice.get("finish_reason"), "finish_reason"),
+            "reasoning_content": reasoning,
+            "usage": _validate_usage(data)}
 
 
 def _chat_openai(config, messages, tools, max_tokens, timeout) -> dict:
@@ -1340,35 +1485,17 @@ def _chat_openai(config, messages, tools, max_tokens, timeout) -> dict:
     except Exception as e:  # noqa: BLE001
         raise LLMError(friendly_exc_error(e, config)) from e
     if resp.status_code != 200:
-        if tools and _looks_like_tool_unsupported(resp.status_code, resp.text):
+        if tools and _looks_like_tool_unsupported(resp.status_code,
+                                                 _resp_text(resp)):
             raise ToolUnsupportedError("当前模型不支持工具调用")
-        raise LLMError(friendly_http_error(resp.status_code, resp.text, config))
+        raise LLMError(friendly_http_error(resp.status_code,
+                                           _resp_text(resp), config))
     try:
         data = resp.json()
-        choice = data["choices"][0]
-        message = choice["message"]
-    except (KeyError, IndexError, TypeError, ValueError) as e:
-        raise LLMError(f"模型响应格式异常：{resp.text[:300]}") from e
-    content = message.get("content") or ""
-    if isinstance(content, list):
-        # 部分 OpenAI 兼容服务把 content 返回为 parts 数组
-        content = "".join(
-            str(part.get("text") or "") for part in content
-            if isinstance(part, dict) and part.get("type") in ("text", None))
-    tool_calls = []
-    for call in message.get("tool_calls") or []:
-        if not isinstance(call, dict):
-            continue
-        fn = dict(call.get("function") or {})
-        if isinstance(fn.get("arguments"), (dict, list)):
-            fn["arguments"] = json.dumps(fn["arguments"],
-                                         ensure_ascii=False)
-        tool_calls.append({**call, "function": fn})
-    return {"content": content if isinstance(content, str) else str(content),
-            "tool_calls": tool_calls,
-            "finish_reason": choice.get("finish_reason") or "",
-            "reasoning_content": message.get("reasoning_content") or "",
-            "usage": data.get("usage") or {}}
+    except Exception as e:  # noqa: BLE001 - 非 JSON 响应
+        raise LLMError(f"模型响应格式异常：{_resp_text(resp)}",
+                       category="invalid_response") from e
+    return parse_openai_response(data)
 
 
 # ---- Anthropic Messages 协议转换（纯函数，便于单元测试） ----
@@ -1441,24 +1568,65 @@ def to_anthropic_request(messages: list[dict], tools: list[dict] | None,
 
 
 def parse_anthropic_response(data: dict) -> dict:
-    """解析 Anthropic 响应 content 块 -> 规范化 {content, tool_calls}。"""
+    """解析 Anthropic 响应 content 块 -> 规范化 {content, tool_calls}。
+
+    畸形口径与 OpenAI 路径一致：data/content/block 各层类型异常、
+    text/thinking 非字符串、tool_use 的 id/name/input 畸形、
+    stop_reason/usage 类型异常一律抛 LLMError，不静默丢弃、
+    不冒泡 AttributeError。redacted_thinking 为合法块（内容不可
+    见，忽略）；未知 block type 视为畸形，避免静默丢内容。
+    content=[] 放行（空回复由 Agent 续跑收尾，不在此误判）。
+    """
+    if not isinstance(data, dict):
+        _malformed(f"响应应为 JSON 对象，实际为 {type(data).__name__}")
+    _check_error_field(data)
+    content = data.get("content")
+    if not isinstance(content, list):
+        _malformed(f"content 应为数组，实际为 {type(content).__name__}")
     texts, tool_calls, thinking = [], [], []
-    for block in data.get("content") or []:
-        if block.get("type") == "thinking":
-            thinking.append(block.get("thinking", ""))
-        elif block.get("type") == "text":
-            texts.append(block.get("text", ""))
-        elif block.get("type") == "tool_use":
+    for i, block in enumerate(content):
+        if not isinstance(block, dict):
+            _malformed(f"content[{i}] 应为对象，实际为 "
+                       f"{type(block).__name__}")
+        block_type = block.get("type")
+        if block_type == "thinking":
+            text = block.get("thinking")
+            if not isinstance(text, str):
+                _malformed(f"content[{i}].thinking 应为字符串，实际为 "
+                           f"{type(text).__name__}")
+            thinking.append(text)
+        elif block_type == "redacted_thinking":
+            if "data" in block and not isinstance(block["data"], str):
+                _malformed(f"content[{i}].data 应为字符串")
+        elif block_type == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                _malformed(f"content[{i}].text 应为字符串，实际为 "
+                           f"{type(text).__name__}")
+            texts.append(text)
+        elif block_type == "tool_use":
+            call_id = block.get("id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                _malformed(f"content[{i}].id 畸形：{call_id!r}")
+            name = block.get("name")
+            if not isinstance(name, str) or not name.strip():
+                _malformed(f"content[{i}].name 畸形：{name!r}")
+            tool_input = block.get("input")
+            if not isinstance(tool_input, dict):
+                _malformed(f"content[{i}].input 应为对象，实际为 "
+                           f"{type(tool_input).__name__}")
             tool_calls.append({
-                "id": block.get("id", ""),
-                "type": "function",
-                "function": {"name": block.get("name", ""),
-                             "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False)},
-            })
+                "id": call_id, "type": "function",
+                "function": {"name": name,
+                             "arguments": json.dumps(
+                                 tool_input, ensure_ascii=False)}})
+        else:
+            _malformed(f"content[{i}].type 畸形：{block_type!r}")
     return {"content": "".join(texts), "tool_calls": tool_calls,
-            "finish_reason": data.get("stop_reason") or "",
+            "finish_reason": _optional_str(data.get("stop_reason"),
+                                           "stop_reason"),
             "reasoning_content": "".join(thinking),
-            "usage": data.get("usage") or {}}
+            "usage": _validate_usage(data)}
 
 
 def _chat_anthropic(config, messages, tools, max_tokens, timeout) -> dict:
@@ -1474,10 +1642,14 @@ def _chat_anthropic(config, messages, tools, max_tokens, timeout) -> dict:
     except Exception as e:  # noqa: BLE001
         raise LLMError(friendly_exc_error(e, config)) from e
     if resp.status_code != 200:
-        if tools and _looks_like_tool_unsupported(resp.status_code, resp.text):
+        if tools and _looks_like_tool_unsupported(resp.status_code,
+                                                 _resp_text(resp)):
             raise ToolUnsupportedError("当前模型不支持工具调用")
-        raise LLMError(friendly_http_error(resp.status_code, resp.text, config))
+        raise LLMError(friendly_http_error(resp.status_code,
+                                           _resp_text(resp), config))
     try:
-        return parse_anthropic_response(resp.json())
-    except ValueError as e:
-        raise LLMError(f"模型响应格式异常：{resp.text[:300]}") from e
+        data = resp.json()
+    except Exception as e:  # noqa: BLE001 - 非 JSON 响应
+        raise LLMError(f"模型响应格式异常：{_resp_text(resp)}",
+                       category="invalid_response") from e
+    return parse_anthropic_response(data)

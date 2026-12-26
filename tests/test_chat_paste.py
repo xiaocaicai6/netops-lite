@@ -469,7 +469,7 @@ vm.runInContext(script, sandbox, {filename: 'index.html-script.js'});
             self.assertIn(marker, html)
         self.assertNotIn('<script src="http', html)
         init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('"3.0.2"', init)
+        self.assertIn('"3.0.3"', init)
 
 
 if __name__ == "__main__":

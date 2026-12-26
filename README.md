@@ -2,7 +2,7 @@
 
 > 原 NetOps Lite，v3.0.2 起更名为天枢智能运维；仓库与本地目录名不变，一键更新不受影响。
 
-> 当前版本：**v3.0.2** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> 当前版本：**v3.0.3** · 许可证：MIT · 部署说明：[docs/DEPLOY.md](docs/DEPLOY.md) · 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 装在自己电脑上用的网络设备运维平台：集中纳管交换机/路由器、Linux 主机与 AI 算力集群，定时巡检出报告，
 配置备份看差异、查合规、带门禁下发，LLDP 自动画拓扑，流量与光功率监控，
@@ -278,11 +278,11 @@ netops-lite/
 │   ├── console_service.py # Console 捕获/开局/恢复/终端会话服务
 │   ├── devices/         # transport(SSH/Serial/Mock)/console_protocol/templates/parsers/snmp_oids/mock_data
 │   └── static/index.html# 前端单页（无 CDN，离线可用）
-├── tests/               # 单元测试（491 个，含 Console、序列审批、S5700 真机失败回归、工作台紧凑活动流、LLM 模型拉取、对话框扩展与多格式粘贴、SNMP 假 Agent 双通道与命令健壮性）
+├── tests/               # 单元测试（796 个，含 Console、序列审批、S5700 真机失败回归、工作台紧凑活动流、LLM 模型拉取、对话框扩展与多格式粘贴、SNMP 假 Agent 双通道与命令健壮性）
 └── data/                # 运行时数据（自动创建，不进仓库）
 ```
 
-## 已知限制（v3.0.2）
+## 已知限制（v3.0.3）
 
 - v3.0 主机/集群功能未经真实 Spark 集群验证：画像采集、RoCE 实测、跨目标事务执行以 Mock 演示与单测验证，接真机后先只读核对画像、再小范围试变更；内置集群知识为社区实测快照（非官方 turnkey），镜像/补丁/模型版本须钉死并以本机验收为准
 

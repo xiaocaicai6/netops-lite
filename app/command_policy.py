@@ -45,6 +45,277 @@ ROS_VERBS = ROS_READONLY_VERBS | ROS_CHANGE_VERBS
 # 未知/动作动词（flush/send/sign/undo/info/ssh 等）一律走审批。
 ROS_SUBQUERY_READONLY_VERBS = {"find", "get", "print"}
 
+# RouterOS CLI 接受菜单/动词的唯一前缀缩写（reset-config、
+# format-d、reb、prin 等），风险判定必须与完整写法对齐，不能因
+# 缩写落到「菜单导航 low」。归一规则：段长 >=3 且在菜单+动词
+# 词表内唯一前缀才展开；歧义缩写不猜，由风险层按候选动词抬级。
+ROS_MENU_SEGMENTS = {
+    "interface", "bridge", "port", "vlan", "ethernet", "bonding",
+    "wireless", "system", "identity", "clock", "note", "package",
+    "script", "backup", "license", "resource", "health", "history",
+    "logging", "scheduler", "watchdog", "routerboard", "user",
+    "group", "aaa", "active", "ssh", "ip", "ipv6", "address",
+    "route", "routing", "firewall", "filter", "nat", "mangle",
+    "raw", "service", "dhcp-server", "dhcp-client", "dns", "pool",
+    "hotspot", "kid-control", "traffic-flow", "accounting", "bgp",
+    "ospf", "rip", "mpls", "queue", "simple", "tree", "type",
+    "tool", "bandwidth-test", "e-mail", "graph", "snmp",
+    "community", "certificate", "file", "disk", "store", "radius",
+    "ppp", "secret", "profile", "l2tp-server", "pptp-server",
+    "sstp-server", "ovpn-server", "caps-man", "manager",
+    "configuration", "registration-table", "provisioning",
+    "dot1x", "detect-internet", "neighbor", "discovery-settings",
+    "settings", "arp", "dhcp", "vrf", "rule", "route-cache",
+    "socks", "proxy", "upnp", "cloud", "ddns", "ntp", "client",
+    "server", "session", "tunnel", "gre", "ipip", "eoip", "vpls",
+    "mpls", "ldp", "traffic-eng", "filter", "address-list",
+    "layer7-protocol", "connection", "tracking", "service-port",
+    "web-proxy", "cache", "access", "direct", "parent-proxy",
+    "kid-control", "device", "time", "date", "manual", "lcd",
+    "leds", "mode-button", "power", "reset-button", "usb",
+    "console", "login", "screen", "special-login", "serial-terminal",
+    "gps", "health", "environment", "voltage", "temperature",
+}
+
+
+def _ros_expand_segment(segment: str) -> str:
+    """唯一前缀缩写展开为完整菜单/动词段；精确命中或歧义不展开。"""
+    seg = segment.lower()
+    vocabulary = ROS_VERBS | ROS_MENU_SEGMENTS
+    if seg in vocabulary or len(seg) < 3:
+        return seg
+    matches = [word for word in vocabulary if word.startswith(seg)]
+    return matches[0] if len(matches) == 1 else seg
+
+
+def _ros_verb_candidates(segment: str) -> list[str]:
+    """段作为动词缩写的候选完整动词（精确命中返回自身）。"""
+    seg = segment.lower()
+    if seg in ROS_VERBS:
+        return [seg]
+    if len(seg) < 3:
+        return []
+    return [verb for verb in ROS_VERBS if verb.startswith(seg)]
+
+
+# ------------------------------------------------------------------ 占位参数
+# 模型缺参数时以占位形态提案（【待填:参数名】等），批准/下发前必须
+# 拦截，字面量绝不下发。识别口径：占位形态通用覆盖（中文待填的各种
+# 括号/冒号、尖括号大写、{{模板}}、TODO/xxx/CHANGE_ME、语义占位名
+# 的 ${DIR}/$DIR、零宽字符夹带），但正常命令不误伤——find 的 {}
+# 占位符、awk 的 $1 字段、shell 真实变量 ${HOME}/${PATH}、docker
+# --format '{{.Server.Version}}'、HTML 小写标签、glob 字符类 [A-Z]
+# 都不是待填占位。${USER}/${HOST}/${IP} 等语义占位名按占位报，
+# 即便 shell 里同名变量可能存在：审批下发场景宁可让用户确认。
+_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff\u00ad"
+_PLACEHOLDER_WORDS = (
+    "待填", "待补充", "待填写", "请填写", "请填入", "占位符", "占位")
+# ${NAME}/$NAME/%NAME% 的语义占位名（PATH/HOME/PWD 等真实环境变量不在内）
+_SHELL_PLACEHOLDER_NAMES = {
+    "DIR", "DIRECTORY", "HOST", "IP", "IPADDR", "IP_ADDRESS", "ADDRESS",
+    "ADDR", "USER", "USERNAME", "PASSWORD", "PASSWD", "NAME", "TARGET",
+    "INTERFACE", "IFACE", "VLAN", "SSID", "SECRET", "TOKEN", "API_KEY",
+    "KEY", "IMAGE", "MODEL", "FILE", "FILENAME", "DEVICE", "GATEWAY",
+    "NETMASK", "SUBNET", "URL", "DOMAIN", "EMAIL", "PORT", "XXX",
+    "TODO", "TBD", "CHANGE_ME", "REPLACE_ME", "FILL_ME", "PLACEHOLDER",
+}
+_SHELL_PLACEHOLDER_SUFFIXES = (
+    "_PASSWORD", "_PASSWD", "_SECRET", "_TOKEN", "_IP", "_HOST",
+    "_DIR", "_DIRECTORY", "_NAME", "_USER", "_USERNAME", "_ADDRESS",
+    "_INTERFACE", "_IFACE", "_IMAGE", "_MODEL", "_FILE", "_FILENAME",
+    "_URL", "_PORT", "_VLAN", "_SSID", "_GATEWAY", "_DEVICE",
+    "_TARGET", "_PATH", "_KEY")
+_SHELL_PLACEHOLDER_PREFIXES = (
+    "CHANGE_ME", "REPLACE_ME", "FILL_ME", "YOUR_", "TODO_", "XXX_",
+    "TARGET_", "HOST_", "USER_", "DIR_")
+_REAL_ENV_NAMES = {
+    "HOME", "PATH", "PWD", "OLDPWD", "SHELL", "LOGNAME", "HOSTNAME",
+    "LANG", "LANGUAGE", "TERM", "DISPLAY", "EDITOR", "VISUAL", "PAGER",
+    "TMPDIR", "TMP", "TEMP", "TZ", "IFS", "OPTIND", "RANDOM", "SECONDS",
+    "LINENO", "UID", "EUID", "PPID", "COLUMNS", "LINES", "HISTFILE",
+    "HISTSIZE", "MAIL", "USERPROFILE", "SYSTEMROOT", "WINDIR",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "COMPUTERNAME",
+    "CUDA_HOME", "JAVA_HOME", "CARGO_HOME", "RUSTUP_HOME", "GOPATH",
+    "GOROOT", "VIRTUAL_ENV", "CONDA_PREFIX", "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH", "PYTHONPATH", "NODE_PATH", "MANPATH",
+    "INFOPATH", "PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH",
+}
+# <>/[]/{{}} 内的语义占位名（小写归一，- 转 _）；path 在此语境是占位，
+# 与 ${PATH} 真实变量区分
+_BRACKET_PLACEHOLDER_NAMES = {
+    "dir", "directory", "path", "host", "hostname", "ip", "ipaddr",
+    "ip_address", "address", "addr", "user", "username", "password",
+    "passwd", "name", "target", "interface", "iface", "vlan", "ssid",
+    "secret", "token", "api_key", "key", "image", "model", "file",
+    "filename", "device", "gateway", "netmask", "subnet", "url",
+    "domain", "email", "port", "id", "value", "todo", "tbd", "xxx",
+    "change_me", "replace_me", "fill_me", "placeholder",
+}
+
+
+def _is_shell_placeholder_name(name: str) -> bool:
+    upper = name.upper()
+    if upper in _REAL_ENV_NAMES:
+        return False
+    if upper in _SHELL_PLACEHOLDER_NAMES:
+        return True
+    if upper.startswith(_SHELL_PLACEHOLDER_PREFIXES):
+        return True
+    if upper.endswith(_SHELL_PLACEHOLDER_SUFFIXES):
+        return True
+    parts = upper.split("_")
+    return any(part in ("TODO", "XXX", "TBD", "PLACEHOLDER")
+               for part in parts)
+
+
+def _is_bracket_placeholder_name(inner: str) -> bool:
+    norm = inner.strip().lower().replace("-", "_")
+    if norm in _BRACKET_PLACEHOLDER_NAMES:
+        return True
+    if norm.startswith(("your_", "my_", "example_", "target_",
+                        "host_", "user_", "change_me", "replace_me",
+                        "fill_me", "todo", "xxx")):
+        return True
+    return any(part in ("todo", "xxx", "tbd", "placeholder")
+               for part in norm.split("_"))
+
+
+def _placeholder_spans(text: str) -> list[tuple[int, int]]:
+    """占位片段在原文中的 (起, 止) 跨度；零宽字符夹带同样识别，
+    跨度含夹带的零宽字符。重叠形态只报最外层一处。"""
+    raw = str(text or "")
+    if not raw:
+        return []
+    # 去零宽字符做归一匹配，保留归一下标 -> 原文下标映射
+    norm_chars, index_map = [], []
+    for idx, ch in enumerate(raw):
+        if ch in _ZERO_WIDTH:
+            continue
+        norm_chars.append(ch)
+        index_map.append(idx)
+    norm = "".join(norm_chars)
+    spans: list[tuple[int, int]] = []
+
+    def add(match):
+        spans.append((match.start(), match.end()))
+
+    words = "|".join(_PLACEHOLDER_WORDS)
+    # 中文待填的各种括号/冒号形态：【待填:…】【待填：x】【待填:】
+    # [待填] <待填> （待填） 【待补充…】等，及裸「待填/占位符」
+    for m in re.finditer(
+            r"[【\[<（(][^】\]>）)]*(?:"
+            + words + r")[^】\]>）)]*[】\]>）)]", norm):
+        add(m)
+    for m in re.finditer(words, norm):
+        add(m)
+    # {{dir}} / {{ target_ip }} 模板占位；{{.Server.Version}} 等
+    # Go 模板字段引用（点开头/含点路径/函数调用）不是待填占位
+    for m in re.finditer(r"\{\{\s*([^}]*)\s*\}\}", norm):
+        inner = m.group(1).strip()
+        if inner and not inner.startswith(".") and re.fullmatch(
+                r"[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]*",
+                inner):
+            add(m)
+        elif inner and re.search(
+                r"(?i)\b(todo|tbd|xxx|change[_\- ]?me|"
+                r"replace[_\- ]?me|fill[_\- ]?me)\b", inner):
+            add(m)
+    # <DIR> 类尖括号大写占位与语义名；<div> 等小写标签不报
+    for m in re.finditer(r"<([A-Za-z][A-Za-z0-9_\-]{0,63})>", norm):
+        inner = m.group(1)
+        if re.fullmatch(r"[A-Z][A-Z0-9_\-]*", inner) and len(inner) >= 2:
+            add(m)
+        elif _is_bracket_placeholder_name(inner):
+            add(m)
+    # [DIR]/[target-ip] 语义名方括号占位；[A-Z] glob 字符类不报
+    for m in re.finditer(r"\[([A-Za-z][A-Za-z0-9_\-]{0,63})\]", norm):
+        if _is_bracket_placeholder_name(m.group(1)):
+            add(m)
+    # 【DIR】中文括号语义名
+    for m in re.finditer(r"【([A-Za-z][A-Za-z0-9_\-]{0,63})】", norm):
+        if _is_bracket_placeholder_name(m.group(1)) or re.fullmatch(
+                r"[A-Z][A-Z0-9_\-]*", m.group(1)):
+            add(m)
+    # ${DIR} / $DIR / %DIR% 语义占位名；${HOME}/${PATH} 真实变量不报，
+    # awk 的 $1 字段、find 的 {} 不在此列
+    for m in re.finditer(
+            r"\$\{[!#]?([A-Za-z_][A-Za-z0-9_]*)[^}]*\}", norm):
+        if _is_shell_placeholder_name(m.group(1)):
+            add(m)
+    for m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*)", norm):
+        if _is_shell_placeholder_name(m.group(1)):
+            add(m)
+    for m in re.finditer(r"%([A-Za-z_][A-Za-z0-9_]*)%", norm):
+        if _is_shell_placeholder_name(m.group(1)):
+            add(m)
+    # TODO/TBD/FIXME、xxx、x.x.x.x、CHANGE_ME 类裸标记
+    for m in re.finditer(r"(?i)\b(?:todo|tbd|fixme)\b", norm):
+        add(m)
+    for m in re.finditer(r"(?i)\bx{3,}(?:[-_.]x{2,})*\b", norm):
+        add(m)
+    for m in re.finditer(r"(?i)\bx\.x\.x\.x\b", norm):
+        add(m)
+    for m in re.finditer(
+            r"(?i)\b(?:change[_\-]?me|replace[_\-]?me|fill[_\-]?me|"
+            r"your[_\-](?:xxx|todo|token|password|host|ip|name|key|"
+            r"secret|dir|path|user))\b", norm):
+        add(m)
+    if not spans:
+        return []
+    # 重叠去重：同起点取最长，嵌套形态只报外层
+    spans.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+    kept: list[tuple[int, int]] = []
+    for start, end in spans:
+        if kept and start < kept[-1][1]:
+            continue
+        kept.append((start, end))
+    # 归一跨度映射回原文跨度（含夹带零宽字符）
+    return [(index_map[start], index_map[end - 1] + 1)
+            for start, end in kept if end > start]
+
+
+def find_placeholders(text) -> list[str]:
+    """找出文本中的待填占位片段原文列表（无占位返回空列表）。
+
+    覆盖【待填:…】全角冒号/空值、<DIR>、{{dir}}、TODO、xxx/XXX、
+    零宽夹带、${DIR}、CHANGE_ME、<待填>、[待填] 等形态；
+    find 的 {}、awk 的 $1、${HOME} 真实变量不误报。
+    """
+    raw = str(text or "")
+    return [raw[start:end] for start, end in _placeholder_spans(raw)]
+
+
+def scan_placeholders(obj) -> list[str]:
+    """递归扫描 dict（含键）/list/tuple/set/str 中的待填占位片段。
+
+    审批/下发前对提案结构整体扫描用；非字符串标量忽略，循环引用
+    不无限递归。"""
+    found: list[str] = []
+    seen: set[int] = set()
+
+    def walk(value):
+        if isinstance(value, str):
+            found.extend(find_placeholders(value))
+            return
+        if isinstance(value, dict):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            for key, item in value.items():
+                walk(key)
+                walk(item)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            for item in value:
+                walk(item)
+
+    walk(obj)
+    return found
+
+
 # ------------------------------------------------------------------ 风险分级
 # 分级表（与 docs/ARCHITECTURE.md 同步）：
 #   catastrophic 灾难级：硬拦截不建单。格式化存储、恢复出厂、删除启动
@@ -306,7 +577,8 @@ def parse_ros_command(command: str, vendor: str | None = None) -> dict | None:
     segments: list[str] = []
     idx = 0
     if absolute:
-        segments = [s.lower() for s in tokens[0].split("/") if s]
+        segments = [_ros_expand_segment(s)
+                    for s in tokens[0].split("/") if s]
         idx = 1
     # 消费后续纯词 token 作为菜单段，直到命中动词或参数形态
     verb = ""
@@ -320,14 +592,16 @@ def parse_ros_command(command: str, vendor: str | None = None) -> dict | None:
     while idx < len(tokens):
         token = tokens[idx]
         low = token.lower()
-        if low in ROS_VERBS:
-            verb = low
+        expanded = _ros_expand_segment(low)
+        if expanded in ROS_VERBS:
+            verb = expanded
             idx += 1
             break
         if re.fullmatch(r"[a-z][a-z-]*", low):
             # 菜单段为纯字母/连字符；ether1/qsfp28-1-1 等带数字的
             # 目标名是参数，不能吞成菜单段（否则动词判定错位）。
-            segments.append(low)
+            # 缩写段归一（inter->interface、prin->print 已在上方判动词）。
+            segments.append(expanded)
             idx += 1
             continue
         break
@@ -430,8 +704,9 @@ def _ros_subexpression_issue(command: str) -> tuple[str, str] | None:
     issues: list[tuple[str, str]] = []
     # 脚本冒号命令：冒号须在命令位（行首/空白/[/{/（/;/运算符后），
     # IPv6（2001:db8::1）、MAC、时间里的冒号前是字母数字，不触发。
-    script = re.search(r"(?:^|[\s\[\{\(\;=&!<>,\|/\"']):([a-z][a-z0-9-]*)",
-                       masked, re.I)
+    script = re.search(
+        r"(?:^|[\s\[\{\(\;=&!<>\,\|/\"\'~\.\]\)\}]):([a-z][a-z0-9-]*)",
+        masked, re.I)
     if script:
         issues.append(("high", f"含 RouterOS 脚本命令 :{script.group(1).lower()}，"
                                "脚本可批量改配置，不按只读直达，将走审批。"))
@@ -509,10 +784,22 @@ def _ros_catastrophic_label(command: str, vendor: str | None = None) -> str | No
     if not _ros_applicable(command, vendor):
         return None
     text = _ros_strip_quoted(command).lower()
-    if re.search(r"reset-configuration\b", text):
+    # 缩写与完整写法同级：reset-config/reset-co、format-d/format
+    # 都是唯一/歧义前缀缩写，设备端会展开执行，不能降为菜单 low。
+    # reset-counters 及其缩写（reset-coun…）不是 reset-configuration
+    # 的前缀，不误伤；裸 reset 在 /system 菜单下唯一指向恢复出厂。
+    for token in re.split(r"[/\s\[\]{}();=]+", text):
+        token = token.strip("\"'")
+        if not token:
+            continue
+        if token.startswith("reset-") and \
+                "reset-configuration".startswith(token):
+            return "reset-configuration（恢复出厂，全部配置清空）"
+        if token == "format" or (token.startswith("format-") and
+                                  "format-drive".startswith(token)):
+            return "format-drive（格式化存储，数据不可恢复）"
+    if re.search(r"(?:^|/)system/reset(?:\s|$|\])", text):
         return "reset-configuration（恢复出厂，全部配置清空）"
-    if re.search(r"format-drive\b", text):
-        return "format-drive（格式化存储，数据不可恢复）"
     return None
 
 
@@ -1162,6 +1449,27 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
         return "high", "RouterOS 脚本执行，可能批量改配置，批准时确认脚本内容"
     if issue and issue[0] == "high":
         return issue
+    if not verb and path:
+        # 歧义缩写末段（如 /user/dis、/interface/bridge/port/dis）：
+        # 候选含变更动词时按变更动词抬级，不按菜单导航 low 放行；
+        # 精确菜单段（/disk、/system/script）不在此列。
+        # 纯字母参数会被解析成菜单段（/user/dis admin 的 admin），
+        # 故逐段查缩写动词，不只看末段
+        for last in path:
+            if last in ROS_MENU_SEGMENTS:
+                continue
+            candidates = [v for v in _ros_verb_candidates(last)
+                          if v in ROS_CHANGE_VERBS]
+            if candidates:
+                if any(v in ("reboot", "shutdown", "import", "load",
+                             "fetch", "execute", "remove", "disable")
+                       for v in candidates):
+                    return "high", ("RouterOS 动词缩写 "
+                                    f"{last}（候选 {'/'.join(sorted(candidates))}）"
+                                    "为高风险变更，批准时二次确认")
+                return "medium", ("RouterOS 动词缩写 "
+                                  f"{last}（候选 {'/'.join(sorted(candidates))}）"
+                                  "为变更动词，按变更审批核对")
     if parsed["menu_only"]:
         return "low", "菜单导航，只切换 RouterOS 菜单上下文，不改配置"
     if verb == "":
@@ -2466,11 +2774,17 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
         if re.match(r"(?i)^(display|show)\s+", command):
             skipped.append({"line": stripped, "reason": "查看命令（回显来源），非配置"})
             continue
-        # 【待填:…】占位行是合法提案行（批准时拦截），不按中文文本行跳过；
-        # 引号内中文（RouterOS comment="上联口"）同样是合法参数值。
+        # 占位行是合法提案行（批准时拦截），不按中文文本行跳过：
+        # 【待填:…】全角冒号/空值、<待填>、[待填]、{{接口}}、零宽
+        # 夹带等新形态一并先挖掉占位片段再查中文；引号内中文
+        # （RouterOS comment="上联口"）同样是合法参数值。
+        without_placeholders = command
+        for start, end in reversed(_placeholder_spans(command)):
+            without_placeholders = (without_placeholders[:start] + " "
+                                    + without_placeholders[end:])
         has_cjk = bool(re.search(
             r"[\u4e00-\u9fff]",
-            _ros_strip_quoted(re.sub(r"【待填:[^】]+】", "", command))))
+            _ros_strip_quoted(without_placeholders)))
         if has_cjk and not low.startswith(
                 ("description", "remark", "sysname", "hostname", "banner",
                  "header", "alias ", "local-user", "username")):

@@ -368,10 +368,15 @@ class TestAgentTools(ClusterBase):
         self.assertIn("批准前不会执行", result["message"])
 
     def test_cluster_checks_tool(self):
+        # v3.0.3 5-4：演示服务未启动时 health 内层未通过，外层 ok
+        # 必须如实为 False（不再恒「已完成」），result 仍回传明细
         result = json.loads(agent.tool_cluster_checks(self.ctx(), {
             "cluster_id": self.cluster_id, "check": "health"}))
-        self.assertTrue(result["ok"])
         self.assertIn("result", result)
+        self.assertEqual(result["ok"],
+                         bool(result["result"].get("ok")))
+        if not result["result"].get("ok"):
+            self.assertFalse(result["ok"])
 
     def test_tools_schema_registered(self):
         names = {t["function"]["name"] for t in agent.TOOLS_SCHEMA}

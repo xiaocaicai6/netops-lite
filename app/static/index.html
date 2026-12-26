@@ -1479,7 +1479,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">天枢智能运维 Tianshu Ops <span id="about-version">v3.0.2</span>（原 NetOps Lite）· 单机版，离线可用，只监听本机。</p>
+          <p class="muted" style="margin-top:8px">天枢智能运维 Tianshu Ops <span id="about-version">v3.0.3</span>（原 NetOps Lite）· 单机版，离线可用，只监听本机。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -3808,9 +3808,15 @@ function maskCommandForDisplay(command) {
 }
 const APPROVAL_STATUS = {pending: ['待审批', 'tag-pending'], approved: ['执行中', 'tag-info'],
   executed: ['已执行', 'tag-ok'], rejected: ['已拒绝', 'tag-crit'],
-  failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray']};
+  failed: ['执行失败', 'tag-crit'], expired: ['已过期', 'tag-gray'],
+  cancelled: ['已取消', 'tag-gray']};
 function approvalActionsHtml(a) {
   const id = Number(a.id);
+  if (a.status === 'approved') {
+    return isAdmin()
+      ? `<span class="approval-actions"><button class="btn-ghost btn-xs" onclick="cancelApproval(${id},this)">取消</button></span>`
+      : '';
+  }
   if (a.status !== 'pending') return '';
   if (!isAdmin()) return '<span class="muted">仅管理员可审批</span>';
   const busy = approvalActionInFlight.has(id) || bulkApprovalInProgress;
@@ -3820,6 +3826,7 @@ function approvalActionsHtml(a) {
     <button class="btn-ghost btn-xs" ${busy ? 'disabled' : ''} title="设置/改期变更窗口（本机本地时间，可跨零点；窗外批准将被拒绝）" onclick="editApprovalWindow(${id},this)">窗口</button>
     <button class="btn btn-xs" ${busy ? 'disabled' : ''} onclick="approveApproval(${id},this)">批准</button>
     <button class="btn-danger btn-xs" ${busy ? 'disabled' : ''} onclick="rejectApproval(${id},this)">拒绝</button>
+    <button class="btn-ghost btn-xs" ${busy ? 'disabled' : ''} onclick="cancelApproval(${id},this)">取消</button>
   </span>`;
 }
 function approvalSequenceItems(a) {
@@ -3840,12 +3847,16 @@ function approvalSequenceHtml(a) {
   const rollback = a.rollback_sequence || (a.sequence && a.sequence.rollback_sequence) || [];
   const rollbackNotes = a.rollback_notes || (a.sequence && a.sequence.rollback_notes) || [];
   const skipped = a.skipped_lines || (a.sequence && a.sequence.skipped_lines) || [];
-  const canRollback = isAdmin() && rollback.length && ['executed', 'failed'].includes(a.status);
+  const canRollback = isAdmin() && rollback.length && ['executed', 'failed', 'cancelled'].includes(a.status);
   const lineHtml = item => `<div class="approval-seq-line is-${esc(item.status || 'pending')}">
       <span class="approval-seq-index">${esc(item.index || '')}</span>
       <span class="approval-seq-view">${esc(item.view_label || (item.view_before && item.view_before.label) || '未知视图')}</span>
       <code>${esc(maskCommandForDisplay(item.command || ''))}</code>
-      ${item.risk_level === 'high' ? riskTagHtml('high') : ''}
+      ${item.effective_command && item.effective_command !== item.command
+        ? `<span class="muted">实际：<code>${esc(maskCommandForDisplay(item.effective_command))}</code></span>` : ''}
+      ${item.classification ? `<span class="muted">${esc(item.classification)}</span>` : ''}
+      ${item.risk_level && item.risk_level !== 'none' ? riskTagHtml(item.risk_level) : ''}
+      ${item.risk_reason ? `<span class="muted">${esc(item.risk_reason)}</span>` : ''}
       ${item.context_missing ? '<span class="tag tag-pending">缺上下文·请确认</span>' : ''}
       ${item.auto_completed ? '<span class="tag tag-info">自动补全</span>' : ''}
       <span class="approval-seq-status">${esc(statusLabel[item.status] || item.status || '待执行')}</span>
@@ -3865,15 +3876,30 @@ function approvalSequenceHtml(a) {
       <div class="approval-meta-body">${skipped.map(x =>
         `<div><code>${esc(maskCommandForDisplay(x.line || ''))}</code> <span class="muted">${esc(x.reason || '')}</span></div>`).join('')}</div>
     </details>` : ''}
+    ${a.device_snapshot && (a.device_snapshot.vendor || a.device_snapshot.ip)
+      ? `<div class="muted" style="margin-top:5px">目标快照：${esc([a.device_snapshot.vendor,
+          a.device_snapshot.ip ? a.device_snapshot.ip + (a.device_snapshot.port ? ':' + a.device_snapshot.port : '') : '',
+          a.device_snapshot.username ? '用户 ' + a.device_snapshot.username : '',
+          a.device_snapshot.connection_type,
+          a.device_snapshot.serial_port].filter(Boolean).join(' · '))}</div>` : ''}
     ${verification.length ? `<div class="muted" style="margin-top:5px">执行后校验：${verification.map(c => `<code>${esc(c)}</code>`).join(' · ')}</div>` : ''}
     ${a.rollback_approval_id ? `<div class="approval-warning">已自动生成回退待审批单 #${esc(a.rollback_approval_id)}（未自动执行，请核对已执行行后审批）</div>` : ''}
     ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
-      <summary>回退序列（${rollback.length} 行，需另行审批） <span class="activity-chevron">›</span></summary>
-      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code></div>`).join('')}
+      <summary>回退序列（${rollback.length} 行，需另行审批）${a.rollback_risk_level && a.rollback_risk_level !== 'none' ? ' ' + riskTagHtml(a.rollback_risk_level) : ''} <span class="activity-chevron">›</span></summary>
+      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code> ${item.classification ? `<span class="muted">${esc(item.classification)}</span>` : ''} ${item.risk_level && item.risk_level !== 'none' ? riskTagHtml(item.risk_level) : ''}</div>`).join('')}
       ${rollbackNotes.map(n => `<div class="approval-warning">${esc(n)}</div>`).join('')}
       ${canRollback ? `<button class="btn-ghost btn-xs" onclick="proposeRollbackApproval(${Number(a.id)},this)">生成回退审批单</button>` : ''}
       </div></details>` : rollbackNotes.map(n => `<div class="approval-warning">回退提示：${esc(n)}</div>`).join('')}
   </div>`;
+}
+async function cancelApproval(id, btn) {
+  if (!confirm(`取消审批单 #${id}？\n待审批单取消后不可再批准；执行中将记录请求并如实标注已生效行。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/approvals/${id}/cancel`, {});
+    toast(r.reason || '已取消');
+    await loadApprovals(true); loadWorkbenchStatus(true);
+    refreshApprovalBadge();
+  }, '取消中…');
 }
 async function proposeRollbackApproval(id, btn) {
   if (!confirm(`为审批单 #${id} 生成回退审批单？\n只建单、不直接执行，仍需批准。`)) return;
@@ -6222,11 +6248,12 @@ const TX_STATUS = {pending: ['待审批', 'tag-pending'], awaiting_approval: ['�
   executed: ['已完成', 'tag-ok'], completed: ['已完成', 'tag-ok'], success: ['已完成', 'tag-ok'],
   failed: ['失败', 'tag-crit'], partial: ['部分完成', 'tag-warn'],
   partially_failed: ['部分失败', 'tag-warn'], rejected: ['已拒绝', 'tag-crit'],
-  expired: ['已过期', 'tag-gray'], rolled_back: ['已回滚', 'tag-gray']};
-const TX_TERMINAL = ['executed', 'completed', 'success', 'failed', 'partial',
-  'partially_failed', 'rejected', 'expired', 'rolled_back'];
+  expired: ['已过期', 'tag-gray'], rolled_back: ['已回滚', 'tag-gray'],
+  cancelled: ['已取消', 'tag-gray']};
+const TX_TERMINAL = ['executed', 'completed', 'success', 'failed',
+  'partially_failed', 'rejected', 'expired', 'rolled_back', 'cancelled'];
 function txIsPending(tx) {
-  return ['pending', 'awaiting_approval', 'partially_approved'].includes(String(tx && tx.status || '').toLowerCase());
+  return ['pending', 'awaiting_approval', 'partially_approved', 'partial'].includes(String(tx && tx.status || '').toLowerCase());
 }
 function txIsRunning(tx) {
   return ['approved', 'running', 'executing'].includes(String(tx && tx.status || '').toLowerCase());
@@ -6289,15 +6316,81 @@ function txProgressHtml(tx) {
     <span>${pct}%</span><span class="tx-progress-bar"><span style="width:${pct}%"></span></span>
     <span>${esc(bits.join(' · '))}</span></div>`;
 }
+function txSnapshotText(snap) {
+  if (!snap || typeof snap !== 'object') return '';
+  const bits = [];
+  if (snap.vendor) bits.push('vendor ' + snap.vendor);
+  if (snap.ip) bits.push(snap.ip + (snap.port ? ':' + snap.port : ''));
+  if (snap.username) bits.push('用户 ' + snap.username);
+  if (snap.connection_type) bits.push(snap.connection_type
+    + (snap.serial_port ? ' ' + snap.serial_port : ''));
+  if (snap.service) {
+    const svc = snap.service;
+    bits.push('服务 ' + [svc.engine, svc.model,
+      svc.port ? '端口 ' + svc.port : '', svc.base_url]
+      .filter(Boolean).join(' '));
+  }
+  if (Array.isArray(snap.members) && snap.members.length)
+    bits.push(snap.members.length + ' 节点');
+  if (snap.switch && snap.switch.ip)
+    bits.push('交换机 ' + (snap.switch.vendor || '') + ' ' + snap.switch.ip);
+  return bits.join(' · ');
+}
+function txActionDetailHtml(a) {
+  const lines = [];
+  const cmds = Array.isArray(a.commands) && a.commands.length
+    ? a.commands : (a.command ? [a.command] : []);
+  cmds.forEach(c => lines.push(
+    `<div><code>${esc(maskCommandForDisplay(c))}</code></div>`));
+  if (a.kind === 'file_transfer') lines.push(
+    `<div>分发：${esc(a.source_host_name || ('主机 #' + (a.source_host_id ?? '')))}`
+    + ` <code>${esc(a.source_path || '')}</code> → `
+    + `${esc(a.dest_host_name || ('主机 #' + (a.dest_host_id ?? '')))}`
+    + ` <code>${esc(a.dest_path || '')}</code></div>`);
+  if (a.url) lines.push(`<div>URL：<code>${esc(a.url)}</code></div>`);
+  if (a.kind === 'service_benchmark')
+    lines.push(`<div>测速并发：${esc(a.concurrency ?? 1)}</div>`);
+  if (a.kind === 'wait')
+    lines.push(`<div>等待：${esc(a.seconds ?? '')} 秒</div>`);
+  if (a.expect_contains)
+    lines.push(`<div>应包含「${esc(a.expect_contains)}」</div>`);
+  if (a.expect_not_contains)
+    lines.push(`<div>不应包含「${esc(a.expect_not_contains)}」</div>`);
+  if (a.expect_regex)
+    lines.push(`<div>应匹配正则 <code>${esc(a.expect_regex)}</code></div>`);
+  if (a.timeout_sec)
+    lines.push(`<div class="muted">超时 ${esc(a.timeout_sec)} 秒${a.long_task ? ' · 长任务' : ''}</div>`);
+  if (a.expected)
+    lines.push(`<div class="muted">预期：${esc(a.expected)}</div>`);
+  if (a.risk_reason)
+    lines.push(`<div class="muted">分级：${esc(a.risk_reason)}</div>`);
+  if (a.error)
+    lines.push(`<div class="approval-warning">${esc(a.error)}</div>`);
+  return lines.join('');
+}
+function txActionHtml(a, i) {
+  return `<div style="margin-top:4px">${i + 1}. `
+    + `${a.kind ? `<span class="tag tag-gray">${esc(a.kind)}</span> ` : ''}`
+    + `${riskTagHtml(String(a.risk || '').toLowerCase())} `
+    + `<span class="muted">${esc(a.classification || '')}`
+    + `${a.status ? ' · ' + esc(a.status) : ''}</span>`
+    + `<div style="margin-left:16px">${txActionDetailHtml(a)}</div></div>`;
+}
 function stageCardHtml(tx, st, idx) {
   const stStatus = String(st.status || 'pending').toLowerCase();
   const [stLabel, stCls] = TX_STATUS[stStatus] || [st.status || '待执行', 'tag-gray'];
   const actions = st.actions || [];
-  const verify = st.verification || {};
+  const verify = st.verification || null;
+  const rollback = st.rollback_actions || [];
+  const stages = tx.stages || [];
+  const nextPending = stages.findIndex(
+    x => String(x.status || 'pending').toLowerCase() === 'pending');
   const canStageApprove = isAdmin() && txIsPending(tx)
-    && ['pending', 'awaiting_approval', ''].includes(stStatus)
+    && stStatus === 'pending' && nextPending === idx
     && !txActionInFlight.has(Number(tx.id));
-  const stageIndex = st.index != null ? st.index : idx;
+  const stageIndex = st.index != null ? st.index : idx + 1;
+  const snapText = txSnapshotText(st.target_snapshot);
+  const vResult = st.verification_result || null;
   return `<div class="stage-card is-${esc(stStatus)}">
     <div class="row" style="gap:6px">
       <b>阶段 ${esc(stageIndex)}${st.title ? ' · ' + esc(st.title) : ''}</b>
@@ -6310,9 +6403,18 @@ function stageCardHtml(tx, st, idx) {
         ${['high', 'catastrophic'].includes(txRiskLevel(tx)) ? 'disabled' : ''}
         onclick="approveTransaction(${Number(tx.id)},'stage',${Number(stageIndex)},this)">批准本阶段</button>` : ''}
     </div>
-    ${actions.length ? `<div style="margin-top:6px">${actions.map((a, i) =>
-      `<div>${i + 1}. ${a.kind ? `<span class="tag tag-gray">${esc(a.kind)}</span> ` : ''}<code>${esc(maskCommandForDisplay(a.command || ''))}</code>${a.expected ? `<div class="muted" style="margin-left:16px">预期：${esc(a.expected)}</div>` : ''}</div>`).join('')}</div>` : ''}
-    ${verify.command ? `<div class="muted" style="margin-top:5px">验证：<code>${esc(maskCommandForDisplay(verify.command))}</code>${verify.expect_contains ? ` 应包含「${esc(verify.expect_contains)}」` : ''}</div>` : ''}
+    ${snapText ? `<div class="muted" style="margin-top:3px">目标快照：${esc(snapText)}</div>` : ''}
+    ${actions.length ? `<div style="margin-top:6px">${actions.map(txActionHtml).join('')}</div>` : ''}
+    ${verify ? `<div style="margin-top:6px"><b>验证</b> `
+      + `${verify.kind ? `<span class="tag tag-gray">${esc(verify.kind)}</span> ` : ''}`
+      + `${riskTagHtml(String(verify.risk || '').toLowerCase())} `
+      + `<span class="muted">目标 ${esc({device: '网络设备', host: 'Linux 主机', cluster: '集群'}[verify.target_type] || verify.target_type || '')} `
+      + `${esc(verify.target_name || (verify.target_id != null ? '#' + verify.target_id : ''))}</span>`
+      + `<div style="margin-left:16px">${txActionDetailHtml(verify)}</div></div>` : ''}
+    ${vResult ? `<div class="${vResult.status === 'passed' ? 'muted' : 'approval-warning'}" style="margin-top:4px">验证结果：${esc(vResult.status || '')}${vResult.detail ? ' · ' + esc(vResult.detail) : ''}${st.verification_unknown_confirmed ? ' · 人工已确认' : ''}</div>` : ''}
+    ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
+      <summary>回退动作（${rollback.length} 个，需另行审批） <span class="activity-chevron">›</span></summary>
+      <div class="approval-meta-body">${rollback.map(txActionHtml).join('')}</div></details>` : ''}
     ${st.error ? `<div class="approval-warning">失败：${esc(st.error)}</div>` : ''}
     ${st.output ? `<details class="approval-meta" style="padding-left:0"><summary>阶段输出 <span class="activity-chevron">›</span></summary>
       <div class="approval-meta-body"><pre style="max-height:220px;overflow:auto">${esc(String(st.output).slice(0, 8000))}</pre></div></details>` : ''}
@@ -6329,8 +6431,12 @@ function txCardHtml(tx) {
     : ['executed', 'completed', 'success'].includes(status) ? 'is-done' : '';
   const summary = typeof tx.summary === 'string' ? tx.summary
     : (tx.summary && (tx.summary.headline || tx.summary.message)) || '';
-  const canRollback = isAdmin() && TX_TERMINAL.includes(status)
-    && !['rejected', 'expired', 'rolled_back'].includes(status) && !busyTx;
+  const canRollback = isAdmin()
+    && ['executed', 'failed', 'partial', 'cancelled'].includes(status)
+    && !busyTx;
+  const unknownStages = (tx.stages || []).filter(st =>
+    st.verification_result && st.verification_result.status === 'unknown'
+    && !st.verification_unknown_confirmed);
   return `<div class="tx-card ${cardCls}" id="tx-card-${Number(tx.id)}" data-tx-card="${Number(tx.id)}">
     <div class="tx-head">
       <span class="tx-title">${esc(tx.title || tx.goal || ('跨目标审批单 #' + tx.id))}</span>
@@ -6343,14 +6449,18 @@ function txCardHtml(tx) {
       || '<p class="muted" style="margin-top:6px">阶段明细加载中或暂无</p>'}
     ${summary ? `<div class="approval-summary ${['failed', 'partially_failed', 'rejected'].includes(status) ? 'is-fail' : 'is-ok'}" style="margin-left:0">${esc(summary)}</div>` : ''}
     ${tx.expires_at && txIsPending(tx) ? `<div class="muted" style="margin-top:6px">过期 ${esc(tx.expires_at)}（<span data-expires="${esc(tx.expires_at)}">${esc(approvalCountdown(tx.expires_at))}</span>）</div>` : ''}
-    ${isAdmin() && txIsPending(tx) ? `<div class="tx-actions">
-      ${highRisk ? `<label style="margin:0;font-size:13px;color:#a8071a"><input type="checkbox" class="tx-confirm-high"
+    ${isAdmin() && (txIsPending(tx) || txIsRunning(tx)) ? `<div class="tx-actions">
+      ${highRisk && txIsPending(tx) ? `<label style="margin:0;font-size:13px;color:#a8071a"><input type="checkbox" class="tx-confirm-high"
         data-tx-id="${Number(tx.id)}" onchange="onTxHighRiskCheck(this)"> 高风险二次确认：已知可能中断服务，确认批准</label>` : ''}
+      ${unknownStages.length && txIsPending(tx) ? `<label style="margin:0;font-size:13px;color:#a8071a"><input type="checkbox" class="tx-confirm-unknown"
+        data-tx-id="${Number(tx.id)}"> 验证无法判定（阶段 ${unknownStages.map(st => esc(st.index)).join('、')}），已人工核查，确认继续</label>` : ''}
       <span style="flex:1"></span>
-      <button class="btn btn-xs tx-approve-btn" data-tx-id="${Number(tx.id)}" ${busyTx || highRisk ? 'disabled' : ''}
-        onclick="approveTransaction(${Number(tx.id)},'all',null,this)">${busyTx ? '处理中…' : '整单批准'}</button>
+      ${txIsPending(tx) ? `<button class="btn btn-xs tx-approve-btn" data-tx-id="${Number(tx.id)}" ${busyTx || highRisk ? 'disabled' : ''}
+        onclick="approveTransaction(${Number(tx.id)},'all',null,this)">${busyTx ? '处理中…' : (status === 'partial' ? '继续批准剩余阶段' : '整单批准')}</button>
       <button class="btn-danger btn-xs" ${busyTx ? 'disabled' : ''}
-        onclick="rejectTransaction(${Number(tx.id)},this)">拒绝</button>
+        onclick="rejectTransaction(${Number(tx.id)},this)">拒绝</button>` : ''}
+      <button class="btn-ghost btn-xs" ${busyTx ? 'disabled' : ''}
+        onclick="cancelTransaction(${Number(tx.id)},this)">取消</button>
     </div>` : (!isAdmin() && txIsPending(tx) ? '<div class="muted" style="margin-top:8px">仅管理员可审批</div>' : '')}
     ${canRollback ? `<div class="tx-actions"><button class="btn-ghost btn-xs"
       onclick="rollbackTransaction(${Number(tx.id)},this)">生成回退提案</button>
@@ -6393,6 +6503,13 @@ async function approveTransaction(id, mode, stageIndex, btn) {
   const highRisk = risk === 'high' || risk === 'catastrophic';
   const box = document.querySelector(`.tx-confirm-high[data-tx-id="${id}"]`);
   if (highRisk && !(box && box.checked)) { toast('高风险审批单须先勾选二次确认'); return; }
+  const unknownBox = document.querySelector(`.tx-confirm-unknown[data-tx-id="${id}"]`);
+  const hasUnknown = (tx.stages || []).some(st =>
+    st.verification_result && st.verification_result.status === 'unknown'
+    && !st.verification_unknown_confirmed);
+  if (hasUnknown && !(unknownBox && unknownBox.checked)) {
+    toast('有阶段验证无法判定，须人工核查后勾选确认再继续'); return;
+  }
   const scope = mode === 'stage' ? `阶段 ${stageIndex}` : `整单（${(tx.stages || []).length} 个阶段）`;
   if (!confirm(`批准跨目标审批单 #${id} 的${scope}？\n${tx.title || tx.goal || ''}\n批准后按阶段顺序执行，进度在审批区实时显示。`)) return;
   txActionInFlight.add(id);
@@ -6400,7 +6517,8 @@ async function approveTransaction(id, mode, stageIndex, btn) {
   await loadApprovals(true);
   try {
     const r = await postJson(`/api/transactions/${id}/approve`,
-      {mode, stage_index: stageIndex, confirm_high_risk: highRisk});
+      {mode, stage_index: stageIndex, confirm_high_risk: highRisk,
+       confirm_unknown: !!(unknownBox && unknownBox.checked)});
     const fresh = (r && (r.transaction || r)) || {};
     if (fresh.id) txDetailCache.set(id, fresh);
     const st = String(fresh.status || '').toLowerCase();
@@ -6415,6 +6533,15 @@ async function approveTransaction(id, mode, stageIndex, btn) {
     refreshApprovalBadge();
     loadWorkbenchStatus(true);
   }
+}
+async function cancelTransaction(id, btn) {
+  if (!confirm(`取消跨目标审批单 #${id}？\n未执行阶段将不再执行；已生效阶段如实标注，可另行生成回退提案。`)) return;
+  await busy(btn, async () => {
+    const r = await postJson(`/api/transactions/${id}/cancel`, {});
+    toast(r.message || '已取消');
+    await loadApprovals(true); refreshApprovalBadge();
+    loadWorkbenchStatus(true);
+  }, '取消中…');
 }
 async function rejectTransaction(id, btn) {
   const reason = prompt(`拒绝跨目标审批单 #${id}，可填写拒绝理由（可留空）：`, '');

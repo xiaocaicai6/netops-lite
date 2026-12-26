@@ -11,9 +11,11 @@
 - 每次命令执行/提案/拦截/模型调用写平台日志。
 """
 import difflib
+import html
 import json
 import re
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -822,7 +824,27 @@ def tool_cluster_checks(ctx, args) -> str:
     except Exception as e:  # noqa: BLE001
         return json.dumps({"ok": False, "message": str(e)},
                           ensure_ascii=False)
-    return json.dumps({"ok": True, "check": check, "result": result},
+    # 外层 ok 必须反映内层判定（5-4）：fabric 有 anomaly、测速/
+    # 健康未通过时不得报 ok，活动流与模型都按未通过处理；
+    # result 明细完整保留供模型提炼结论。
+    inner_ok = result.get("ok") if isinstance(result, dict) else None
+    if inner_ok is None and isinstance(result, dict):
+        inner_ok = not result.get("anomalies")
+    anomalies = result.get("anomalies") or [] \
+        if isinstance(result, dict) else []
+    if inner_ok:
+        message = f"{check} 核查通过"
+    else:
+        detail = str(result.get("detail") or "") \
+            if isinstance(result, dict) else ""
+        anomaly_text = "；".join(
+            str(a.get("message") or "") for a in anomalies[:3]
+            if isinstance(a, dict) and a.get("message"))
+        message = f"{check} 核查未通过" + (
+            f"：{detail or anomaly_text}" if (detail or anomaly_text)
+            else "（见 result 明细）")
+    return json.dumps({"ok": bool(inner_ok), "check": check,
+                       "result": result, "message": message},
                       ensure_ascii=False)
 
 
@@ -968,6 +990,87 @@ SYSTEM_PROMPT = """你是网络与算力基础设施运维专家，服务于一�
 回答直接给结论，说完即止：关键发现带数字，异常有才写；禁止「下一步建议」段落、客套收尾、反问要不要继续——用户需要时会自己问；仅真正阻塞需决策时提问。证据引命令名与关键值，正文不要倾倒大段回显。知识库/巡检/经验引用标注来源与时间，过期数据明示。变更窗口：用户说夜里再改时提案带 change_window_start/end，到点只提醒仍需批准。用简体中文。"""
 
 
+# ------------------------------------------------------------ 空气泡判定
+# 口径（4-1/4-3）：按「前端渲染后可见文本」判定，服务端等价实现。
+# 剥 Markdown 结构（空表格/分隔线/标题/列表/引用/代码围栏）、
+# HTML 标签与实体、零宽/格式/组合标记后，只剩纯 emoji/纯符号/
+# 纯标点/纯语气词的回复视为空，触发续跑/结构化收尾；有实质
+# 语义的短确认（好的/已完成/ok/是/否/42）直接放行，不无谓续跑。
+
+_INTERJECTION_ONLY = set("嗯啊哦喔噢唔呃额哈嘿哎呀啦吧呢嘛哇哼呵嘻哟")
+_INTERJECTION_WORDS = {"uh", "um", "er", "ah", "oh", "hmm", "huh",
+                       "mm", "mhm", "lol", "hehe", "haha"}
+_AIR_PHRASES = {"模型未返回内容", "模型没有回答", "模型未返回",
+                "没有返回任何内容", "无回复", "暂无回复"}
+
+
+def _visible_reply_core(text) -> str:
+    """提取渲染后可见的字母/数字核心（供空气泡判定）。"""
+    if not isinstance(text, str):
+        return ""
+    s = html.unescape(text)
+    s = re.sub(r"<!--.*?-->", " ", s, flags=re.S)
+    # 图片只留 alt、链接只留链接文字（URL 本身不算可见结论）
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r" \1 ", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r" \1 ", s)
+    s = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r" \1 ", s)
+    s = re.sub(r"\[\^[^\]]*\]", " ", s)  # 脚注标记本身无正文
+    # 自动链接渲染为 URL 文本；img 的 alt 为可见替代文本
+    s = re.sub(r"<((?:https?://|mailto:)[^>\s]+)>", r" \1 ", s)
+    s = re.sub(r"<img[^>]*\balt\s*=\s*[\"']([^\"']*)[\"'][^>]*>",
+               r" \1 ", s, flags=re.I)
+    # HTML 标签剥离（<br>/<div></div>/&nbsp; 渲染为空）
+    s = re.sub(r"<[^>]+>", " ", s)
+    lines = []
+    in_fence = False
+    for line in s.splitlines():
+        stripped = line.strip()
+        if re.match(r"^(```|~~~)", stripped):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            # 链接引用定义、表格分隔行、水平分隔线渲染无文本
+            if re.match(r"^\[[^\]]*\]:\s*\S+", stripped):
+                continue
+            if re.fullmatch(r"[|:\-\s]+", stripped) and "-" in stripped:
+                continue
+            if re.fullmatch(r"([-*_]\s*){3,}", stripped):
+                continue
+            # 标题/引用/列表/任务勾选标记只剥符号、留正文
+            stripped = re.sub(r"^#{1,6}\s*", "", stripped)
+            stripped = re.sub(r"^(>\s*)+", "", stripped)
+            stripped = re.sub(r"^([-*+]|\d+[.)、])\s+(\[[ xX]\]\s*)?",
+                              "", stripped)
+            stripped = stripped.replace("|", " ")
+        lines.append(stripped)
+    s = "\n".join(lines)
+    # 强调/删除线/行内代码标记剥离，正文保留
+    s = re.sub(r"(\*\*|__|~~|`+)", "", s)
+    core_chars = []
+    for ch in s:
+        category = unicodedata.category(ch)
+        # 零宽/格式符（Cf）、组合标记（Mn/Me）、变体选择符不可见
+        if category in ("Cf", "Mn", "Me") or "\ufe00" <= ch <= "\ufe0f":
+            continue
+        if category[0] in ("L", "N"):
+            core_chars.append(ch)
+    return "".join(core_chars)
+
+
+def _is_substantive_reply(text) -> bool:
+    """回复是否有可见实质内容（短确认放行、纯语气词拦截）。"""
+    core = _visible_reply_core(text)
+    if not core:
+        return False
+    if core in _AIR_PHRASES:
+        return False
+    if all(ch in _INTERJECTION_ONLY for ch in core):
+        return False
+    if core.lower() in _INTERJECTION_WORDS:
+        return False
+    return True
+
+
 def _trace_entry(name: str, args: dict, result: str) -> dict:
     """工具调用明细（前端紧凑活动流契约），兼容旧字段。
 
@@ -978,6 +1081,12 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
     status: ok | warning | pending | blocked | forbidden | error。
     """
     status, approval_id = "ok", None
+    if not isinstance(result, str):
+        result = (json.dumps(result, ensure_ascii=False)
+                  if isinstance(result, (dict, list))
+                  else str(result or ""))
+    if not isinstance(args, dict):
+        args = {}
     parsed = None
     try:
         parsed = json.loads(result)
@@ -1023,18 +1132,66 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
             and status == "pending":
         classification = "change"
 
+    # 内层结果判定（5-4）：cluster_checks 外层只是「工具跑完」，
+    # fabric/测速/健康是否通过看内层 result.ok/anomalies/checks。
+    # 内层未通过时活动流不得显示「已完成」：crit/测速/健康失败
+    # 显示失败（error），warn/unknown 显示需注意（warning）。
+    inner = parsed.get("result") if isinstance(parsed, dict) else None
+    if not isinstance(inner, dict):
+        inner = {}
     anomalies = []
     if isinstance(parsed, dict) and isinstance(parsed.get("anomalies"), list):
-        anomalies = parsed["anomalies"]
-    elif name == "search_inspection" and isinstance(parsed, list):
+        anomalies = list(parsed["anomalies"])
+    if isinstance(inner.get("anomalies"), list):
+        anomalies.extend(inner["anomalies"])
+    if name == "search_inspection" and isinstance(parsed, list):
         anomalies = parsed
+    bad_checks = [c for c in (inner.get("checks") or [])
+                  if isinstance(c, dict) and c.get("status") != "ok"]
+    smoke = inner.get("smoke") if isinstance(inner.get("smoke"), dict) \
+        else {}
+    reply_checks = inner.get("reply_checks") or []
+    inner_failed = (
+        (isinstance(parsed, dict) and parsed.get("ok") is False)
+        or inner.get("ok") is False
+        or smoke.get("ok") is False
+        or any(isinstance(c, dict) and c.get("ok") is False
+               for c in reply_checks))
+    has_crit = (
+        any(isinstance(a, dict) and a.get("level") == "crit"
+            for a in anomalies)
+        or any(c.get("status") == "crit" for c in bad_checks))
+
+    def _num(value):
+        return value if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) else 0
+
     abnormal_fields = (
-        (key_fields.get("log_anomaly_count") or 0) > 0
-        or (key_fields.get("interface_errors") or 0) > 0
-        or (key_fields.get("cpu_percent") or 0) >= 85
-        or (key_fields.get("memory_percent") or 0) >= 90
+        _num(key_fields.get("log_anomaly_count")) > 0
+        or _num(key_fields.get("interface_errors")) > 0
+        or _num(key_fields.get("cpu_percent")) >= 85
+        or _num(key_fields.get("memory_percent")) >= 90
         or key_fields.get("lldp_status") == "disabled")
-    if status == "ok" and (anomalies or abnormal_fields):
+    status_label = ""
+    if status == "ok" and (inner_failed or anomalies or bad_checks):
+        check_name = (parsed.get("check") if isinstance(parsed, dict)
+                      else None) or args.get("check") or ""
+        if has_crit or check_name in ("benchmark", "health", "logs") \
+                or (inner_failed and name != "cluster_checks"):
+            status, status_label = "error", "未通过"
+        else:
+            status, status_label = "warning", "异常/未通过"
+        if not message:
+            detail = str(inner.get("detail") or "")
+            anomaly_text = "；".join(
+                str(a.get("message") or "") for a in anomalies[:3]
+                if isinstance(a, dict) and a.get("message"))
+            message = (detail if detail and detail not in anomaly_text
+                       else "") or anomaly_text
+            if detail and anomaly_text and detail not in anomaly_text:
+                message = f"{detail}；{anomaly_text}"
+            message = message[:500]
+    elif status == "ok" and abnormal_fields:
         status = "warning"
     if status == "ok" and result.startswith(
             ("错误", "未知工具", "命令被安全策略拦截",
@@ -1056,8 +1213,10 @@ def _trace_entry(name: str, args: dict, result: str) -> dict:
         "parse_status": parse_status, "message": message,
         "raw_excerpt": raw_excerpt[:1200],
         "anomaly_count": len(anomalies), "attention": attention,
-        "command": (parsed.get("command") or args.get("command") or ""
-                    if isinstance(parsed, dict) else args.get("command") or ""),
+        "status_label": status_label,
+        "inner_ok": (inner.get("ok") if "ok" in inner else None),
+        "command": ((parsed.get("command") if isinstance(parsed, dict)
+                     else None) or args.get("command") or ""),
         "risk_level": (parsed.get("risk_level") or ""
                        if isinstance(parsed, dict) else ""),
         "risk_label": (parsed.get("risk_label") or ""
@@ -1121,13 +1280,20 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
     待审批误称已执行的纠正、拦截/缺参数的可见性补充、超长截断。
     XSS 转义在前端渲染层。
     """
-    text = str(reply or "").strip()
-    if not text:
-        # 空回复不在后处理层填套话掩盖：返回空，由 run_agent
-        # 空回复自恢复续跑，预算耗尽才如实汇总（v2.5.2 真机修复）
-        return ""
-    trace = tool_trace or []
+    text = reply.strip() if isinstance(reply, str) else ""
+    trace = [item for item in (tool_trace or [])
+             if isinstance(item, dict)]
     pending = [item for item in trace if item.get("status") == "pending"]
+    blocked = [item for item in trace if item.get("status") == "blocked"]
+    needs_input = [item for item in trace if item.get("missing_field")]
+    if not _is_substantive_reply(text):
+        if not (pending or blocked or needs_input):
+            # 空回复不在后处理层填套话掩盖：返回空，由 run_agent
+            # 空回复自恢复续跑，预算耗尽才如实汇总（v2.5.2 真机修复）
+            return ""
+        # 模型只回了空气泡但本轮已有提案/拦截/缺参数事实：
+        # 以这些已确认事实收尾，不再续跑也不甩空气泡。
+        text = ""
     if pending:
         # 安全纠正：待审批绝不能被模型说成已执行。
         text = re.sub(r"(已执行|执行完成|已完成配置|配置已生效)",
@@ -1136,14 +1302,14 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
                         if item.get("approval_id")]
         if approval_ids and not any(f"#{item}" in text for item in approval_ids):
             text += f"\n待你决策：审批单 #{'、#'.join(approval_ids)} 已提交，请在审批区批准或拒绝。"
-    blocked = [item for item in trace if item.get("status") == "blocked"]
+        elif not text:
+            text = "结论：方案已提交审批，批准前不会执行，请在审批区核对后批准或拒绝。"
     for item in blocked:
-        note = item.get("message") or "命令被拦截，未执行。"
+        note = str(item.get("message") or "命令被拦截，未执行。")
         if note[:24] not in text and "拦截" not in text:
             text += f"\n拦截说明：{note}"
         if item.get("can_approve") and "审批" not in text:
             text += "\n该命令可改为审批提案，管理员批准后执行。"
-    needs_input = [item for item in trace if item.get("missing_field")]
     if needs_input and "接口" not in text and "上下文" not in text:
         field = needs_input[0].get("missing_field")
         text += ("\n需要你补充：目标接口（如 Vlanif1）。"
@@ -1151,7 +1317,7 @@ def normalize_agent_reply(reply: str, tool_trace=None) -> str:
                  else "\n需要你补充：目标上下文（如 acl 2000 / ospf 1）。")
     if len(text) > 20000:
         text = text[:20000].rstrip() + "\n（回答过长已截断，完整回显见终端区与审计记录。）"
-    return text
+    return text.strip()
 
 
 def _agent_result(reply, tool_trace, llm_available, citations,
@@ -1608,15 +1774,17 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     def finalize_reply(content):
         """先剥离模型 followup_commands 块再做回答后处理，
         避免长代码块规则把建议 JSON 当回显倾倒删掉。"""
-        clean, candidates = followups.parse_model_followups(content or "")
+        clean, candidates = followups.parse_model_followups(
+            content if isinstance(content, str) else "")
         _model_candidates_box[:] = candidates
         return normalize_agent_reply(clean, tool_trace)
 
     def done(reply, avail):
         # 后续命令建议（4.1）：解析模型建议块并剥离正文，内置场景
         # 规则补充，服务端统一校验（分类/厂商适配/去重限量）
-        clean_reply, model_candidates = followups.parse_model_followups(reply)
-        if not clean_reply.strip():
+        clean_reply, model_candidates = followups.parse_model_followups(
+            reply if isinstance(reply, str) else "")
+        if not _is_substantive_reply(clean_reply):
             clean_reply = structured_close(
                 "本轮没有形成可展示的结论，平台按已确认事实收尾。")
         if not model_candidates:
@@ -1662,16 +1830,70 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
     degraded = False
 
     def substantive(text):
-        """仅标点/语气词的回复不算结论，按空回复续跑。"""
-        core = re.sub(r"[\s，。！？、；：,.!?;:~～…·\-—_()（）\[\]【】'“”‘’]+",
-                      "", text or "")
-        return len(core) >= 4
+        """按可见文本判定（_is_substantive_reply）：空表格/分隔线/
+        零宽/纯 emoji/纯语气词视为空，短确认（好的/ok）放行。"""
+        return _is_substantive_reply(text)
 
     def call_llm(tools):
+        """调用模型并校验规范化结果形态（4-2 捕获面）。
+
+        Provider 畸形 JSON 已在 llm.py 转 LLMError；这里再兜一层：
+        结果非 dict、content/reasoning 非字符串、tool_calls 非数组
+        等一律转 LLMError，由 failure() 走结构化收尾（保留已查
+        事实），绝不抛 500、绝不丢工具轨迹。非 LLMError 异常
+        同样包装，不让调用方裸奔。
+        """
         started = time.monotonic()
         try:
             result = llm.chat_completion(config, messages, tools)
-        except Exception as exc:
+            if not isinstance(result, dict):
+                raise llm.LLMError(
+                    f"模型响应格式异常：结果应为对象，实际为 "
+                    f"{type(result).__name__}",
+                    category="invalid_response")
+            content = result.get("content")
+            if content is None:
+                content = ""
+            if not isinstance(content, str):
+                raise llm.LLMError(
+                    "模型响应格式异常：content 应为字符串，实际为 "
+                    f"{type(content).__name__}",
+                    category="invalid_response")
+            reasoning = result.get("reasoning_content")
+            if reasoning is None:
+                reasoning = ""
+            if not isinstance(reasoning, str):
+                raise llm.LLMError(
+                    "模型响应格式异常：reasoning_content 应为字符串，"
+                    f"实际为 {type(reasoning).__name__}",
+                    category="invalid_response")
+            tool_calls = result.get("tool_calls")
+            if tool_calls is None:
+                tool_calls = []
+            if not isinstance(tool_calls, list):
+                raise llm.LLMError(
+                    "模型响应格式异常：tool_calls 应为数组，实际为 "
+                    f"{type(tool_calls).__name__}",
+                    category="invalid_response")
+            finish_reason = result.get("finish_reason")
+            if finish_reason is None:
+                finish_reason = ""
+            if not isinstance(finish_reason, str):
+                raise llm.LLMError(
+                    "模型响应格式异常：finish_reason 应为字符串",
+                    category="invalid_response")
+            usage = result.get("usage")
+            if usage is None:
+                usage = {}
+            if not isinstance(usage, dict):
+                raise llm.LLMError(
+                    "模型响应格式异常：usage 应为对象",
+                    category="invalid_response")
+            result = {**result, "content": content,
+                      "reasoning_content": reasoning,
+                      "tool_calls": tool_calls,
+                      "finish_reason": finish_reason, "usage": usage}
+        except llm.LLMError as exc:
             platform_log.record(
                 "llm",
                 f"模型调用失败（通道「{config.get('channel_name')}」"
@@ -1680,10 +1902,25 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                 detail={"channel_id": config.get("channel_id"),
                         "channel_name": config.get("channel_name"),
                         "provider": config.get("provider"),
-                        "model": config.get("model"), "error": str(exc)[:500],
-                        "tools": bool(tools)},
+                        "model": config.get("model"),
+                        "error": str(exc)[:500], "tools": bool(tools)},
                 duration_ms=int((time.monotonic() - started) * 1000))
             raise
+        except Exception as exc:  # noqa: BLE001 - 包装成 LLMError 收尾
+            wrapped = llm.LLMError(f"模型调用异常：{exc}",
+                                   category="invalid_response")
+            platform_log.record(
+                "llm",
+                f"模型调用失败（通道「{config.get('channel_name')}」"
+                f"{config.get('provider')}/{config.get('model')}）：{exc}",
+                level="error", username=ctx.get("username", ""),
+                detail={"channel_id": config.get("channel_id"),
+                        "channel_name": config.get("channel_name"),
+                        "provider": config.get("provider"),
+                        "model": config.get("model"),
+                        "error": str(exc)[:500], "tools": bool(tools)},
+                duration_ms=int((time.monotonic() - started) * 1000))
+            raise wrapped from exc
         platform_log.record(
             "llm",
             f"模型调用完成（通道「{config.get('channel_name')}」"
@@ -1693,14 +1930,13 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                     "channel_name": config.get("channel_name"),
                     "provider": config.get("provider"),
                     "model": config.get("model"), "tools": bool(tools),
-                    "tool_calls": len(result.get("tool_calls") or []),
-                    "finish_reason": result.get("finish_reason") or "",
-                    "usage": result.get("usage") or {},
-                    "content_len": len(result.get("content") or ""),
-                    "reasoning_len": len(
-                        result.get("reasoning_content") or ""),
-                    "empty_reply": not (result.get("content") or "").strip()
-                    and not result.get("tool_calls")},
+                    "tool_calls": len(result["tool_calls"]),
+                    "finish_reason": result["finish_reason"],
+                    "usage": result["usage"],
+                    "content_len": len(result["content"]),
+                    "reasoning_len": len(result["reasoning_content"]),
+                    "empty_reply": not substantive(result["content"])
+                    and not result["tool_calls"]},
             duration_ms=int((time.monotonic() - started) * 1000))
         return result
 
@@ -1846,13 +2082,47 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             messages.append({"role": "user",
                              "content": empty_reply_nudge(message)})
             continue
-        messages.append({"role": "assistant", "content": message.get("content") or "",
+        # 回喂 provider 前规范化 tool_calls 形态，畸形项不原样发回
+        normalized_calls = []
+        for raw_call in tool_calls:
+            call_dict = raw_call if isinstance(raw_call, dict) else {}
+            fn_dict = call_dict.get("function")
+            fn_dict = fn_dict if isinstance(fn_dict, dict) else {}
+            raw_args = fn_dict.get("arguments")
+            normalized_calls.append({
+                "id": str(call_dict.get("id") or
+                          fn_dict.get("name") or "tool"),
+                "type": "function",
+                "function": {
+                    "name": fn_dict.get("name")
+                    if isinstance(fn_dict.get("name"), str) else "",
+                    "arguments": raw_args if isinstance(raw_args, str)
+                    else json.dumps(raw_args, ensure_ascii=False)
+                    if isinstance(raw_args, dict) else "{}"}})
+        tool_calls = normalized_calls
+        messages.append({"role": "assistant",
+                         "content": message.get("content") or "",
                          "tool_calls": tool_calls})
         for call in tool_calls:
-            fn = (call.get("function") or {})
-            name = fn.get("name", "")
+            # 畸形 tool_call（call/function 非对象、name 非字符串、
+            # arguments 非字符串/对象）回喂模型修正，不崩不丢事实
+            if not isinstance(call, dict):
+                call = {"id": "", "function": {}}
+            fn = call.get("function")
+            if not isinstance(fn, dict):
+                fn = {}
+            name = fn.get("name") if isinstance(fn.get("name"), str) \
+                else ""
+            raw_args = fn.get("arguments")
             try:
-                args = json.loads(fn.get("arguments") or "{}")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                elif raw_args is None or raw_args == "":
+                    args = {}
+                elif isinstance(raw_args, str):
+                    args = json.loads(raw_args)
+                else:
+                    raise ValueError("arguments 类型畸形")
                 if not isinstance(args, dict):
                     raise ValueError("arguments 不是对象")
             except ValueError:
@@ -1896,6 +2166,11 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
             if isinstance(parsed_result, dict):
                 if isinstance(parsed_result.get("anomalies"), list):
                     signals["anomalies"].extend(parsed_result["anomalies"])
+                inner_result = parsed_result.get("result")
+                if isinstance(inner_result, dict) and isinstance(
+                        inner_result.get("anomalies"), list):
+                    signals["anomalies"].extend(
+                        inner_result["anomalies"])
                 if isinstance(parsed_result.get("key_fields"), dict):
                     signals["key_fields"].update(parsed_result["key_fields"])
                 if parsed_result.get("device_id"):
@@ -1922,9 +2197,12 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                     summary = ("集群画像已取得" if parsed_result.get("ok")
                                else "集群状态未取得")
                 if not summary and name == "cluster_checks":
-                    inner = parsed_result.get("result") or {}
-                    summary = (f"{parsed_result.get('check')} 核查："
-                               f"{inner.get('status') or inner.get('summary') or '已返回'}")
+                    inner = parsed_result.get("result")
+                    inner = inner if isinstance(inner, dict) else {}
+                    verdict = ("通过" if inner.get("ok") else "未通过")
+                    summary = (f"{parsed_result.get('check')} 核查{verdict}"
+                               + (f"：{inner.get('detail')}"
+                                  if inner.get("detail") else ""))
                 if not summary and name == "run_readonly_on_target":
                     summary = (f"{args.get('command')} → "
                                f"exit={parsed_result.get('exit_code')}")
@@ -1937,7 +2215,9 @@ def run_agent(ctx: dict, history: list[dict], user_message: str,
                             f"{sub.get('status') or '已查'}")
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": _compact_tool_result_for_model(name, result)})
-        if any((c.get("function") or {}).get("name") in
+        if any(isinstance(c, dict)
+               and isinstance(c.get("function"), dict)
+               and c["function"].get("name") in
                ("run_readonly_command", "run_readonly_batch")
                for c in tool_calls):
             budget.explore_used += 1

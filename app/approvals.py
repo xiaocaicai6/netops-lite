@@ -11,6 +11,8 @@ v1.5 起审批单位是完整命令序列，而不是单条裸命令：
   不整段拒绝）。老审批单无 sequence_json 时兼容读取，
   批准前会重新做视图校验，缺上下文的老单不会被盲目执行。
 """
+import hashlib
+import json
 import re
 import threading
 import time
@@ -31,12 +33,14 @@ from .command_policy import (
     sequence_commands,
     split_pipe_segments,
 )
+from .command_policy import scan_placeholders  # 与事务共用占位识别
 from .crypto import decrypt_text
 from .devices.command_errors import classify_device_error
 from .devices.transport import make_transport
 
 CLASSIFICATIONS = ("readonly", "change", "dangerous")
-STATUSES = ("pending", "approved", "rejected", "executed", "failed", "expired")
+STATUSES = ("pending", "approved", "rejected", "executed",
+            "failed", "expired", "cancelled")
 SOURCES = ("agent", "manual")
 MAX_COMMAND_LEN = 2000
 OUTPUT_LIMIT = 16000
@@ -46,6 +50,14 @@ OUTPUT_LIMIT = 16000
 # 不再「批准完不知道执行完没有」。
 _progress_lock = threading.Lock()
 _execution_progress: dict[int, dict] = {}
+# 批准抢占锁：状态/窗口/快照校验与 CAS 置 approved 同临界区，
+# 避免窗外批准、取消与批准竞态；执行本身在锁外。
+_claim_lock = threading.Lock()
+_cancel_requested_ids: set[int] = set()
+
+
+class _ApprovalCancelled(Exception):
+    """执行中取消：进度回调在行间抛出，停步并如实汇总已执行行。"""
 
 
 def _set_progress(approval_id, **fields):
@@ -115,6 +127,91 @@ class ApprovalError(Exception):
         self.detail = detail
 
 
+# ------------------------------------------------------------ 类型与快照
+def _bad_type(field, want, value):
+    raise ApprovalError(
+        400, f"{field} 类型不合法：须为 {want}，收到 "
+             f"{type(value).__name__}，拒绝建单")
+
+
+def _require_int(value, field):
+    if isinstance(value, bool) or not isinstance(value, int):
+        _bad_type(field, "整数", value)
+    return value
+
+
+def _require_str(value, field):
+    if not isinstance(value, str):
+        _bad_type(field, "字符串", value)
+    return value
+
+
+def _require_str_list(value, field):
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        _bad_type(field, "字符串数组", value)
+    for pos, item in enumerate(value, start=1):
+        if not isinstance(item, str):
+            _bad_type(f"{field}[{pos}]", "字符串", item)
+    return value
+
+
+def _placeholder_names(found) -> list[str]:
+    names = []
+    for item in found or []:
+        text = str(item)
+        match = re.fullmatch(r"【待填[:：]([^】]*)】", text)
+        names.append(match.group(1) if match and match.group(1) else text)
+    return names
+
+
+_RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3,
+               "critical": 4, "catastrophic": 4}
+
+
+def _max_risk_level(*levels) -> str:
+    best = "low"
+    for level in levels:
+        if _RISK_ORDER.get(level or "", 0) > _RISK_ORDER.get(best, 0):
+            best = level
+    return best
+
+
+def _device_snapshot(device: dict) -> dict:
+    """建单时快照设备关键字段（vendor/ip/连接参数），不含明文凭证。
+
+    批准前比对：设备被改指向别的 vendor/IP/串口时停步，绝不按
+    旧风险分类下发到新目标（TOCTOU）。
+    """
+    def fp(value):
+        return (hashlib.sha256(str(value).encode()).hexdigest()[:16]
+                if value else "")
+    snap = {
+        "device_id": device.get("id"), "name": device.get("name") or "",
+        "vendor": device.get("vendor"), "model": device.get("model") or "",
+        "ip": device.get("ip") or "", "port": device.get("port"),
+        "username": device.get("username") or "",
+        "connection_type": device.get("connection_type") or "ssh",
+        "serial_port": device.get("serial_port") or "",
+        "baudrate": device.get("baudrate"),
+        "is_mock": bool(device.get("is_mock")),
+        "mock_key": device.get("mock_key") or "",
+        "password_fp": fp(device.get("password_enc")),
+        "enable_password_fp": fp(device.get("enable_password_enc")),
+    }
+    core = {k: v for k, v in snap.items() if k != "name"}
+    snap["fingerprint"] = hashlib.sha256(json.dumps(
+        core, sort_keys=True, ensure_ascii=False,
+        default=str).encode()).hexdigest()[:24]
+    return snap
+
+
+def _snapshot_diff(old: dict, new: dict) -> list[str]:
+    keys = (set(old) | set(new)) - {"name", "fingerprint"}
+    return sorted(k for k in keys if old.get(k) != new.get(k))
+
+
 def classify_command_detail(command, vendor=None) -> dict:
     return _policy_detail(command, vendor)
 
@@ -139,11 +236,9 @@ def _ts_after(minutes: int) -> str:
 
 
 def _device_or_404(device_id) -> dict:
-    try:
-        device = db.query_one("SELECT * FROM devices WHERE id=?",
-                              (int(device_id),))
-    except (TypeError, ValueError):
-        device = None
+    _require_int(device_id, "device_id")
+    device = db.query_one("SELECT * FROM devices WHERE id=?",
+                          (device_id,))
     if not device:
         raise ApprovalError(404, f"设备不存在：id={device_id}")
     return device
@@ -416,7 +511,9 @@ def expire_stale() -> int:
     return len(rows)
 
 
-def _sequence_payload(normalized: dict, goal=None) -> dict:
+def _sequence_payload(normalized: dict, goal=None,
+                      device_snapshot=None, rollback_of=None) -> dict:
+    rollback_risk = max_risk(normalized.get("rollback_sequence") or [])
     return {
         "version": 1,
         "vendor": normalized.get("vendor") or "unknown",
@@ -429,7 +526,12 @@ def _sequence_payload(normalized: dict, goal=None) -> dict:
         "verification_commands": normalized.get("verification_commands") or [],
         "rollback_sequence": normalized.get("rollback_sequence") or [],
         "rollback_notes": normalized.get("rollback_notes") or [],
-        "risk_level": normalized.get("risk_level") or "medium",
+        # 回退序列建单即计入整单风险：高风险回退不藏在低风险单里
+        "risk_level": _max_risk_level(
+            normalized.get("risk_level") or "medium", rollback_risk),
+        "rollback_risk_level": rollback_risk,
+        "device_snapshot": device_snapshot or {},
+        "rollback_of": rollback_of,
         "risk_label": normalized.get("risk_label") or "",
         "config_mode": bool(normalized.get("config_mode")),
         "skipped_lines": normalized.get("skipped_lines") or [],
@@ -485,7 +587,10 @@ def _public(row: dict, now=None) -> dict:
                 "status", "output", "error", "error_classification",
                 "actual_view_before", "actual_view_after") if key in executed})
     sequence = {**sequence, "items": items}
-    risk_level = sequence.get("risk_level") or max_risk(items)
+    rollback_risk = sequence.get("rollback_risk_level") or \
+        max_risk(rollback.get("items") or [])
+    risk_level = _max_risk_level(
+        sequence.get("risk_level") or max_risk(items), rollback_risk)
     return {
         "id": row["id"],
         "device_id": row["device_id"],
@@ -498,6 +603,10 @@ def _public(row: dict, now=None) -> dict:
         "rollback_notes": rollback.get("notes") or [],
         "rollback_approval_id": (execution.get("rollback_approval_id")
                                  if isinstance(execution, dict) else None),
+        "rollback_risk_level": rollback_risk,
+        "rollback_of": sequence.get("rollback_of"),
+        "device_snapshot": sequence.get("device_snapshot") or {},
+        "cancel_requested": row["id"] in _cancel_requested_ids,
         "verification_commands": sequence.get("verification_commands") or [],
         "warnings": sequence.get("warnings") or [],
         "target_interface": sequence.get("target_interface") or "",
@@ -532,12 +641,10 @@ def _public(row: dict, now=None) -> dict:
 
 
 def get_approval(approval_id) -> dict:
+    _require_int(approval_id, "approval_id")
     expire_stale()
-    try:
-        row = db.query_one("SELECT * FROM command_approvals WHERE id=?",
-                           (int(approval_id),))
-    except (TypeError, ValueError):
-        row = None
+    row = db.query_one("SELECT * FROM command_approvals WHERE id=?",
+                       (approval_id,))
     if not row:
         raise ApprovalError(404, f"审批单不存在：id={approval_id}")
     return _public(row)
@@ -579,13 +686,36 @@ def submit_command(device_id, command="", source="manual", context="",
                    command_sequence=None, target_interface="",
                    target_context="", verification_commands=None,
                    window_start="", window_end="", _now=None, goal=None,
-                   _is_correction=False) -> dict:
+                   _is_correction=False, _rollback_of=None) -> dict:
     """统一命令/序列入口（手动工作台与 Agent 提案共用）。
 
     kind: executed（只读）/ pending（变更待批，含高风险）/ blocked
     （仅灾难级硬拦截，原因可见）/ needs_input（缺目标上下文）/
     failed（只读失败）。整段配置粘贴自动解析为序列走审批。
     """
+    # 入口严格类型校验：非法类型 400 不建单、不抛 500
+    _require_int(device_id, "device_id")
+    if command is None:
+        command = ""
+    _require_str(command, "command")
+    command_sequence = _require_str_list(command_sequence,
+                                         "command_sequence")
+    verification_commands = _require_str_list(verification_commands,
+                                              "verification_commands")
+    for _field, _value in (("source", source), ("context", context),
+                           ("target_interface", target_interface),
+                           ("target_context", target_context),
+                           ("window_start", window_start),
+                           ("window_end", window_end)):
+        if _value is not None:
+            _require_str(_value, _field)
+    context = context or ""
+    target_interface = target_interface or ""
+    target_context = target_context or ""
+    window_start = window_start or ""
+    window_end = window_end or ""
+    if goal is not None and not isinstance(goal, dict):
+        _bad_type("goal", "对象", goal)
     if source not in SOURCES:
         raise ApprovalError(400, f"不支持的命令来源：{source}（可选 agent/manual）")
     try:
@@ -604,6 +734,7 @@ def submit_command(device_id, command="", source="manual", context="",
     else:
         raise ApprovalError(400, "命令为空")
     device = _device_or_404(device_id)
+    device_snapshot = _device_snapshot(device)
     # 整段配置识别：多行文本先按配置解析（剥注释/提示符/行号/回显头，
     # 存疑行单独标出），解析为配置则走 config_mode 不整段拒绝。
     config_mode = False
@@ -635,7 +766,11 @@ def submit_command(device_id, command="", source="manual", context="",
         "classification": normalized.get("classification") or "dangerous",
         "device_id": device["id"], "device_name": device["name"],
         "command": summary, "command_sequence": normalized.get("items") or [],
-        "sequence": _sequence_payload(normalized) if normalized.get("ok") else {},
+        "sequence": (_sequence_payload(
+            normalized, device_snapshot=device_snapshot,
+            rollback_of=_rollback_of)
+            if normalized.get("ok") else {}),
+        "device_snapshot": device_snapshot,
         "rollback_sequence": normalized.get("rollback_sequence") or [],
         "rollback_notes": normalized.get("rollback_notes") or [],
         "verification_commands": normalized.get("verification_commands") or [],
@@ -645,7 +780,11 @@ def submit_command(device_id, command="", source="manual", context="",
         "target_interface": target_interface or "",
         "target_context": target_context or "",
         "source": source,
-        "risk_level": normalized.get("risk_level") or "medium",
+        "risk_level": _max_risk_level(
+            normalized.get("risk_level") or "medium",
+            max_risk(normalized.get("rollback_sequence") or [])),
+        "rollback_risk_level": max_risk(
+            normalized.get("rollback_sequence") or []),
         "risk_label": normalized.get("risk_label") or "",
         "can_approve": bool(normalized.get("can_approve")),
         "blocked_command": normalized.get("blocked_command") or "",
@@ -655,6 +794,15 @@ def submit_command(device_id, command="", source="manual", context="",
         "change_window": window_info,
         "goal": goal or {},
     }
+    # 占位全字段扫描（命令/验证/目标上下文）：变更可建单、批准拦截，
+    # 只读绝不字面直达执行（见下方 needs_input）。
+    placeholders = sorted(set(_placeholder_names(scan_placeholders({
+        "commands": commands,
+        "verification_commands": verification_commands,
+        "target_interface": target_interface,
+        "target_context": target_context}))))
+    base["risk_label"] = RISK_LABELS.get(base["risk_level"], "")
+    base["placeholders"] = placeholders
     if not normalized.get("ok"):
         kind = normalized.get("kind") or "blocked"
         action = "命令提案待补全" if kind == "needs_input" else "命令拦截"
@@ -685,7 +833,9 @@ def submit_command(device_id, command="", source="manual", context="",
         scoped_goal = adaptive.scope_goal_to_sequence(
             goal, normalized.get("items") or [],
             target_interface=target_interface)
-        sequence_payload = _sequence_payload(normalized, goal=scoped_goal)
+        sequence_payload = _sequence_payload(
+            normalized, goal=scoped_goal,
+            device_snapshot=device_snapshot, rollback_of=_rollback_of)
         sequence_payload["is_correction"] = bool(_is_correction)
         rollback_payload = {"items": normalized.get("rollback_sequence") or [],
                             "notes": normalized.get("rollback_notes") or []}
@@ -732,6 +882,12 @@ def submit_command(device_id, command="", source="manual", context="",
                 "sequence": approval["sequence"], "output": "",
                 "reason": reason}
 
+    if placeholders:
+        return {**base, "kind": "needs_input", "approval_id": None,
+                "output": "",
+                "reason": "命令含待填参数占位：" + "、".join(placeholders)
+                          + "，补齐后重新提交；占位字面量不会下发到设备"}
+
     # readonly：直接执行，不建审批单，但写审计；管道过滤已在策略层放行。
     try:
         execution = _execute_sequence_on_device(device, normalized, fernet_key)
@@ -770,92 +926,140 @@ def approve(approval_id, username="", fernet_key=None,
     """批准并同步按序列执行。失败停在具体行，不自动回退已执行行。
 
     高风险单（重启/删文件等）必须 confirm_high_risk=True 二次确认，
-    否则抛 428 要求前端弹窗确认后重发，审计与日志留痕。
+    否则抛 428 要求前端弹窗确认后重发，审计与日志留痕。状态/窗口/
+    快照/占位/复核与 CAS 置 approved 在同一临界区，避免窗外批准与
+    取消竞态；执行在锁外。
     """
     started = time.monotonic()
-    expire_stale()
-    current = get_approval(approval_id)
-    if current["status"] != "pending":
-        raise ApprovalError(
-            409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
-                 "不能批准（仅 pending 可批准，过期单需重新提案）")
-    device = db.query_one("SELECT * FROM devices WHERE id=?",
-                          (current["device_id"],))
-    if not device:
-        raise ApprovalError(404, "设备已从台账删除，无法执行该审批单")
-    # 占位参数护栏：模型缺参数时以【待填:…】占位提案，批准前必须补齐，
-    # 绝不把占位字面量下发到设备（如共享密钥）。
-    placeholders = sorted({
-        m for item in current["command_sequence"]
-        for m in re.findall(r"【待填:[^】]+】", item.get("command") or "")})
-    if placeholders:
-        raise ApprovalError(
-            409, "审批单含未填参数占位：" + "、".join(placeholders)
-            + "。请在对话中把参数告诉 Agent 重新提案，或拒绝本单；"
-              "占位行不会被下发到设备。")
-    # v2.0 变更窗口：窗外批准自动拒绝（审批单保留 pending，不执行、
-    # 不删除），明确告知下个窗口时间；高风险二次确认逻辑不变（窗内
-    # 仍须二次确认，窗外先告知窗口避免无谓弹确认）。
-    win = change_window.window_state(
-        (current.get("change_window") or {}).get("window_start") or "",
-        (current.get("change_window") or {}).get("window_end") or "",
-        (current.get("change_window") or {}).get("window_set_at") or "",
-        now=_now) if _now else (current.get("change_window") or {})
-    if win.get("has_window") and not win.get("in_window"):
-        platform_log.record(
-            "approval",
-            f"审批单 #{current['id']} 窗外批准被拒绝：{win['label']}",
-            level="warn", username=username, device_id=current["device_id"],
-            device_name=current["device_name"],
-            ref_type="approval", ref_id=current["id"])
-        db.audit(username, "命令批准窗口拒绝",
-                 f"审批单 #{current['id']}（{current['device_name']}）"
-                 f"不在变更窗口内，批准被拒绝，挂单保留：{win['label']}")
-        raise ApprovalError(
-            409, f"当前不在变更窗口内，批准已拒绝（审批单保留待审批，"
-                 f"未执行）：{win['label']}。请等窗口开启后批准，"
-                 "或在审批卡上改期（改窗口时段/清除窗口）。")
-    if current.get("risk_level") == "high" and not confirm_high_risk:
-        high_lines = [item.get("command") for item in current["command_sequence"]
-                      if item.get("risk_level") == "high"]
-        platform_log.record(
-            "approval",
-            f"高风险审批 #{current['id']} 等待二次确认：{'；'.join(high_lines)}",
-            level="warn", username=username, device_id=current["device_id"],
-            device_name=current["device_name"],
-            ref_type="approval", ref_id=current["id"])
-        raise ApprovalError(
-            428, "高风险命令需二次确认后才能批准执行："
-                 + "；".join(high_lines)
-                 + "。请确认已知风险（业务中断/文件删除等）后再次批准。")
-    # 批准前复核完整序列；老单缺接口上下文时保持 pending 并明确提示补全，
-    # 绝不重演“批准后裸 ip address 落入用户视图报错”。
-    normalized = normalize_sequence(
-        sequence_commands(current["command_sequence"]),
-        vendor=device.get("vendor"),
-        target_interface=current.get("target_interface") or "",
-        target_context=current.get("target_context") or "",
-        verification_commands=current.get("verification_commands") or [])
-    if not normalized.get("ok"):
-        db.audit(username, "命令批准拦截",
-                 f"审批单 #{current['id']} 批准前复核未通过，未执行："
-                 f"{normalized.get('reason')}")
-        raise ApprovalError(
-            400, f"批准前复核未通过，未执行：{normalized.get('reason')} "
-                 f"建议序列：{' → '.join(normalized.get('suggested_sequence') or [])}")
-    # 保留提案时自动补全标记与视图，只用复核结果确认安全性。
-    normalized["items"] = deepcopy(current["command_sequence"])
-    normalized["rollback_sequence"] = current.get("rollback_sequence") or []
-    normalized["rollback_notes"] = current.get("rollback_notes") or []
-    normalized["verification_commands"] = current.get("verification_commands") or []
-
-    changed = db.execute_rowcount(
-        "UPDATE command_approvals SET status='approved', approver=?,"
-        " decided_at=? WHERE id=? AND status='pending'",
-        (username or "", db.now_iso(), current["id"]))
-    if not changed:
-        raise ApprovalError(409, f"审批单 #{current['id']} 已被他人处理，"
-                                 "请刷新待审批队列")
+    with _claim_lock:
+        expire_stale()
+        current = get_approval(approval_id)
+        if current["status"] != "pending":
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 当前状态为 "
+                     f"{current['status']}，不能批准"
+                     "（仅 pending 可批准，过期单需重新提案）")
+        device = db.query_one("SELECT * FROM devices WHERE id=?",
+                              (current["device_id"],))
+        if not device:
+            raise ApprovalError(404, "设备已从台账删除，无法执行该审批单")
+        # 占位全字段护栏：命令序列/验证命令/回退序列/目标上下文
+        # 任一字符串含占位都拦截，绝不把字面量下发到设备。
+        placeholders = sorted(set(_placeholder_names(scan_placeholders({
+            "command": current.get("command") or "",
+            "command_sequence": current.get("command_sequence") or [],
+            "verification_commands":
+                current.get("verification_commands") or [],
+            "rollback_sequence": current.get("rollback_sequence") or [],
+            "target_interface": current.get("target_interface") or "",
+            "target_context": current.get("target_context") or "",
+        }))))
+        if placeholders:
+            raise ApprovalError(
+                409, "审批单含待填参数占位：" + "、".join(placeholders)
+                + "。请在对话中把参数告诉 Agent 重新提案，或拒绝本单；"
+                  "占位行不会被下发到设备。")
+        # 变更窗口检查进临界区：与 CAS 同锁，窗外批准不可能抢占。
+        win = change_window.window_state(
+            (current.get("change_window") or {}).get("window_start") or "",
+            (current.get("change_window") or {}).get("window_end") or "",
+            (current.get("change_window") or {}).get("window_set_at") or "",
+            now=_now) if _now else (current.get("change_window") or {})
+        if win.get("has_window") and not win.get("in_window"):
+            platform_log.record(
+                "approval",
+                f"审批单 #{current['id']} 窗外批准被拒绝：{win['label']}",
+                level="warn", username=username,
+                device_id=current["device_id"],
+                device_name=current["device_name"],
+                ref_type="approval", ref_id=current["id"])
+            db.audit(username, "命令批准窗口拒绝",
+                     f"审批单 #{current['id']}（{current['device_name']}）"
+                     f"不在变更窗口内，批准被拒绝，挂单保留：{win['label']}")
+            raise ApprovalError(
+                409, f"当前不在变更窗口内，批准已拒绝（审批单保留待审批，"
+                     f"未执行）：{win['label']}。请等窗口开启后批准，"
+                     "或在审批卡上改期（改窗口时段/清除窗口）。")
+        # 批准前按当前实际 vendor 复核完整序列；老单缺接口上下文时
+        # 保持 pending 并明确提示补全，绝不盲目执行。
+        normalized = normalize_sequence(
+            sequence_commands(current["command_sequence"]),
+            vendor=device.get("vendor"),
+            target_interface=current.get("target_interface") or "",
+            target_context=current.get("target_context") or "",
+            verification_commands=current.get("verification_commands")
+            or [])
+        if not normalized.get("ok"):
+            db.audit(username, "命令批准拦截",
+                     f"审批单 #{current['id']} 批准前复核未通过，未执行："
+                     f"{normalized.get('reason')}")
+            raise ApprovalError(
+                400, f"批准前复核未通过，未执行：{normalized.get('reason')} "
+                     f"建议序列："
+                     f"{' → '.join(normalized.get('suggested_sequence') or [])}")
+        # 快照比对：批准前改 vendor/IP/连接参数不得按旧 risk 执行。
+        stored_snapshot = current.get("device_snapshot") or {}
+        current_snapshot = _device_snapshot(device)
+        if stored_snapshot and stored_snapshot.get("fingerprint") != \
+                current_snapshot["fingerprint"]:
+            diff = _snapshot_diff(stored_snapshot, current_snapshot)
+            raise ApprovalError(
+                409, "设备关键字段已变化（" + "、".join(diff)
+                + "），与审批时快照不一致，批准已拦截未执行；"
+                  "请核查设备后重新提案")
+        # 有效风险 = 复核分类 + 回退序列风险，不信存量旧 risk。
+        effective_risk = _max_risk_level(
+            normalized.get("risk_level") or "medium",
+            max_risk(current.get("rollback_sequence") or []),
+            current.get("risk_level") or "low")
+        current["risk_level"] = effective_risk
+        if effective_risk == "high" and not confirm_high_risk:
+            high_lines = [
+                item.get("command")
+                for item in (current["command_sequence"]
+                             + (current.get("rollback_sequence") or []))
+                if item.get("risk_level") == "high"]
+            platform_log.record(
+                "approval",
+                f"高风险审批 #{current['id']} 等待二次确认："
+                f"{'；'.join(str(c) for c in high_lines)}",
+                level="warn", username=username,
+                device_id=current["device_id"],
+                device_name=current["device_name"],
+                ref_type="approval", ref_id=current["id"])
+            raise ApprovalError(
+                428, "高风险命令需二次确认后才能批准执行："
+                     + "；".join(str(c) for c in high_lines)
+                     + "。请确认已知风险（业务中断/文件删除等）后再次批准。")
+        # 保留提案时自动补全标记与视图（审批所见即执行序列）；
+        # 验证命令以复核过滤后的结果为执行内容，绝不换回存量原值
+        # （存量里混入的非只读校验已被复核剔除）。
+        normalized["items"] = deepcopy(current["command_sequence"])
+        normalized["rollback_sequence"] = \
+            current.get("rollback_sequence") or []
+        normalized["rollback_notes"] = current.get("rollback_notes") or []
+        # normalized["verification_commands"] 保持复核过滤结果
+        row = db.query_one(
+            "SELECT sequence_json FROM command_approvals WHERE id=?",
+            (current["id"],))
+        sequence_payload = db.loads((row or {}).get("sequence_json")
+                                    or "{}", {})
+        if isinstance(sequence_payload, dict):
+            sequence_payload["verification_commands"] = \
+                normalized.get("verification_commands") or []
+            sequence_payload["risk_level"] = effective_risk
+            if not stored_snapshot:
+                sequence_payload["device_snapshot"] = current_snapshot
+        _cancel_requested_ids.discard(current["id"])
+        changed = db.execute_rowcount(
+            "UPDATE command_approvals SET status='approved', approver=?,"
+            " decided_at=?, sequence_json=? WHERE id=? AND status='pending'",
+            (username or "", db.now_iso(), db.dumps(sequence_payload),
+             current["id"]))
+        if not changed:
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 已被他人处理，"
+                     "请刷新待审批队列")
     sequence_text = " → ".join(sequence_commands(normalized["items"]))
     db.audit(username, "命令批准",
              f"审批单 #{current['id']}：{current['device_name']} 序列 "
@@ -949,7 +1153,8 @@ def approve(approval_id, username="", fernet_key=None,
                              f"「{stopped.get('command') or ''}」），"
                              "请核对已执行行后审批，勿直接照单执行"),
                     username=username, role="admin", fernet_key=fernet_key,
-                    command_sequence=sequence_commands(rollback_items))
+                    command_sequence=sequence_commands(rollback_items),
+                    _rollback_of=current["id"])
                 if result.get("kind") == "pending" \
                         and result.get("approval_id"):
                     rollback_approval_id = result["approval_id"]
@@ -1034,8 +1239,24 @@ def approve(approval_id, username="", fernet_key=None,
             detail=summary["headline"][:300], source="approval")
     except Exception:  # noqa: BLE001
         pass
+    cancel_requested = current["id"] in _cancel_requested_ids
+    _cancel_requested_ids.discard(current["id"])
+    if cancel_requested:
+        executed_lines = execution.get("executed_lines") or [
+            line.get("index") for line in execution.get("lines", [])
+            if line.get("status") == "executed"]
+        execution["cancel_requested"] = True
+        execution["cancel_note"] = (
+            f"执行中收到取消请求；已执行行 {executed_lines} 已生效，"
+            + ("序列未完成，已停步标注，可生成回退提案"
+               if error else
+               "取消到达时序列已执行完成、未能停步，如需撤销"
+               "可生成回退提案"))
+        summary["headline"] += "；" + execution["cancel_note"]
+        summary["cancel_requested"] = True
     execution["summary"] = summary
-    status = "failed" if error else "executed"
+    status = ("cancelled" if error and cancel_requested
+              else "failed" if error else "executed")
     # v1.9.1 配置漂移时序：确有变更行已执行（成功或部分成功）时，
     # 立即备份变更后配置并更新漂移基线，下次备份不误报平台外变更。
     # 备份失败不影响审批结果（72h 内审批记录兜底解释，见
@@ -1101,7 +1322,7 @@ def approve(approval_id, username="", fernet_key=None,
         for check in execution.get("verification") or [])
     reason = error or ("已批准并执行，校验有警告请复核" if verification_warning
                        else "已批准并按序列执行")
-    return {"kind": "executed" if status == "executed" else "failed",
+    return {"kind": status,
             "classification": approval["classification"],
             "risk_level": approval.get("risk_level"),
             "risk_label": approval.get("risk_label"),
@@ -1117,19 +1338,22 @@ def approve(approval_id, username="", fernet_key=None,
 
 def reject(approval_id, username="", reason="") -> dict:
     """拒绝 pending 单。仅管理员（main 层兜底）；非 pending 抛 409。"""
-    expire_stale()
-    current = get_approval(approval_id)
-    if current["status"] != "pending":
-        raise ApprovalError(
-            409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
-                 "不能拒绝（仅 pending 可拒绝）")
-    changed = db.execute_rowcount(
-        "UPDATE command_approvals SET status='rejected', approver=?,"
-        " decided_at=?, reject_reason=? WHERE id=? AND status='pending'",
-        (username or "", db.now_iso(), (reason or "")[:1000], current["id"]))
-    if not changed:
-        raise ApprovalError(409, f"审批单 #{current['id']} 已被他人处理，"
-                                 "请刷新待审批队列")
+    with _claim_lock:
+        expire_stale()
+        current = get_approval(approval_id)
+        if current["status"] != "pending":
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 当前状态为 "
+                     f"{current['status']}，不能拒绝（仅 pending 可拒绝）")
+        changed = db.execute_rowcount(
+            "UPDATE command_approvals SET status='rejected', approver=?,"
+            " decided_at=?, reject_reason=? WHERE id=? AND status='pending'",
+            (username or "", db.now_iso(), (reason or "")[:1000],
+             current["id"]))
+        if not changed:
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 已被他人处理，"
+                     "请刷新待审批队列")
     db.audit(username, "命令拒绝",
              f"审批单 #{current['id']}：{current['device_name']} "
              f"{current['command']}（提案人 {current['username']}）"
@@ -1147,23 +1371,105 @@ def reject(approval_id, username="", reason="") -> dict:
             "output": "", "reason": (reason or "管理员已拒绝该变更序列")}
 
 
+def cancel(approval_id, username="") -> dict:
+    """取消状态机：pending 真取消后不可批准执行；approved（执行中）
+    记录取消请求，序列结束后如实标注已生效行并可生成回退（传输层
+    当前行不可中断，不假装已停）；终态取消明确 409 报错。"""
+    with _claim_lock:
+        expire_stale()
+        current = get_approval(approval_id)
+        status = current["status"]
+        if status in ("executed", "failed", "rejected", "expired",
+                      "cancelled"):
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 状态为 {status}（终态），"
+                     "不可取消；如需撤销已生效变更请生成回退提案")
+        if status == "approved":
+            _cancel_requested_ids.add(current["id"])
+            db.audit(username, "命令取消请求",
+                     f"审批单 #{current['id']} 执行中收到取消请求")
+            return {"ok": True, "kind": "cancel_requested",
+                    "approval_id": current["id"], "status": "approved",
+                    "cancel_requested": True,
+                    "reason": "已记录取消请求：当前序列无法中途中断，"
+                              "结束后将如实标注已生效行，"
+                              "可生成回退提案"}
+        if status != "pending":
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 状态为 {status}，不可取消")
+        changed = db.execute_rowcount(
+            "UPDATE command_approvals SET status='cancelled', approver=?,"
+            " decided_at=? WHERE id=? AND status='pending'",
+            (username or "", db.now_iso(), current["id"]))
+        if not changed:
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 已被他人处理，"
+                     "请刷新待审批队列")
+    db.audit(username, "命令取消",
+             f"审批单 #{current['id']}：{current['device_name']} "
+             f"{current['command']}（未执行）")
+    platform_log.record(
+        "approval",
+        f"审批取消 #{current['id']}（{current['device_name']}，未执行）："
+        f"{current['command']}",
+        level="warn", username=username, device_id=current["device_id"],
+        device_name=current["device_name"],
+        ref_type="approval", ref_id=current["id"])
+    approval = get_approval(current["id"])
+    return {"ok": True, "kind": "cancelled",
+            "approval_id": approval["id"], "status": "cancelled",
+            "approval": approval, "output": "",
+            "reason": "已取消，未执行；不可再批准"}
+
+
 def propose_rollback(approval_id, username="", role="readonly",
                      fernet_key=None) -> dict:
-    """把已执行/失败审批的回退序列生成新的 pending 审批，绝不直接执行。"""
+    """把已执行/失败/取消审批的回退序列生成新的 pending 审批，
+    绝不直接执行；已有未终结回退单时拒绝重复生成。"""
     if role != "admin":
         raise ApprovalError(403, "只读账号无权提交回退提案")
     current = get_approval(approval_id)
+    if current["status"] not in ("executed", "failed", "cancelled"):
+        raise ApprovalError(
+            409, f"审批单 #{current['id']} 状态为 {current['status']}，"
+                 "只有已执行/失败/取消的单可生成回退提案")
     rollback = current.get("rollback_sequence") or []
     if not rollback:
         notes = "；".join(current.get("rollback_notes") or [])
         raise ApprovalError(
             400, "该审批单没有可自动生成的回退序列"
                  + (f"：{notes}" if notes else "，请人工确认原配置后提案。"))
+    # 唯一性：自动回退单（execution.rollback_approval_id）与手动
+    # 回退单（sequence.rollback_of / context 前缀）都查未终结状态。
+    candidates = set()
+    if current.get("rollback_approval_id"):
+        candidates.add(current["rollback_approval_id"])
+    for row in db.query(
+            "SELECT id, context, sequence_json FROM command_approvals"
+            " WHERE status IN ('pending','approved')"):
+        sequence = db.loads(row.get("sequence_json") or "{}", {})
+        if isinstance(sequence, dict) and \
+                sequence.get("rollback_of") == current["id"]:
+            candidates.add(row["id"])
+        elif (row.get("context") or "").startswith(
+                (f"回退审批单 #{current['id']}：",
+                 f"自动回退：审批单 #{current['id']} ")):
+            candidates.add(row["id"])
+    for candidate_id in sorted(candidates):
+        row = db.query_one(
+            "SELECT status FROM command_approvals WHERE id=?",
+            (candidate_id,))
+        if row and row["status"] in ("pending", "approved"):
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 已有未终结回退单 "
+                     f"#{candidate_id}（{row['status']}），"
+                     "拒绝重复生成；请先处理已有回退单")
     result = submit_command(
         current["device_id"], command=rollback[0].get("command") or "回退序列",
         source="manual", context=f"回退审批单 #{current['id']}：{current['command']}",
         username=username, role=role, fernet_key=fernet_key,
-        command_sequence=sequence_commands(rollback))
+        command_sequence=sequence_commands(rollback),
+        _rollback_of=current["id"])
     db.audit(username, "命令回退提案",
              f"审批单 #{current['id']} 的回退序列已生成新提案"
              f" #{result.get('approval_id')}")
@@ -1406,31 +1712,32 @@ def set_change_window(approval_id, window_start="", window_end="",
     改期重置 window_set_at 与提醒标记：错过判定与到点提醒按新窗口重算。
     清除窗口后恢复普通 pending 过期口径（expires_at 从现在起算）。
     """
-    expire_stale()
-    current = get_approval(approval_id)
-    if current["status"] != "pending":
-        raise ApprovalError(
-            409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
-                 "只能给待审批单设置变更窗口")
-    if clear:
-        window_start = window_end = ""
-    try:
-        window_start, window_end = change_window.validate_window(
-            window_start, window_end)
-    except ValueError as e:
-        raise ApprovalError(400, str(e)) from e
-    info = change_window.window_state(window_start, window_end, db.now_iso())
-    expires_at = (info["next_window_end"] if window_start
-                  else _ts_after(_expire_minutes()))
-    changed = db.execute_rowcount(
-        "UPDATE command_approvals SET window_start=?, window_end=?,"
-        " window_set_at=?, window_reminded_for='', expires_at=?"
-        " WHERE id=? AND status='pending'",
-        (window_start, window_end, db.now_iso() if window_start else "",
-         expires_at, current["id"]))
-    if not changed:
-        raise ApprovalError(409, f"审批单 #{current['id']} 已被他人处理，"
-                                 "请刷新待审批队列")
+    with _claim_lock:
+        expire_stale()
+        current = get_approval(approval_id)
+        if current["status"] != "pending":
+            raise ApprovalError(
+                409, f"审批单 #{current['id']} 当前状态为 {current['status']}，"
+                     "只能给待审批单设置变更窗口")
+        if clear:
+            window_start = window_end = ""
+        try:
+            window_start, window_end = change_window.validate_window(
+                window_start, window_end)
+        except ValueError as e:
+            raise ApprovalError(400, str(e)) from e
+        info = change_window.window_state(window_start, window_end, db.now_iso())
+        expires_at = (info["next_window_end"] if window_start
+                      else _ts_after(_expire_minutes()))
+        changed = db.execute_rowcount(
+            "UPDATE command_approvals SET window_start=?, window_end=?,"
+            " window_set_at=?, window_reminded_for='', expires_at=?"
+            " WHERE id=? AND status='pending'",
+            (window_start, window_end, db.now_iso() if window_start else "",
+             expires_at, current["id"]))
+        if not changed:
+            raise ApprovalError(409, f"审批单 #{current['id']} 已被他人处理，"
+                                     "请刷新待审批队列")
     action = "清除变更窗口" if not window_start else "设置变更窗口"
     db.audit(username, action,
              f"审批单 #{current['id']}（{current['device_name']}）："

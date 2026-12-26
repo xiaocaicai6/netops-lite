@@ -16,14 +16,14 @@ from app.host_transport import classify_host_command  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_version_301(self):
-        self.assertEqual(app.__version__, "3.0.2")
+        self.assertEqual(app.__version__, "3.0.3")
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(root, "CHANGELOG.md"),
                   encoding="utf-8") as f:
             self.assertIn("## [3.0.1]", f.read())
         with open(os.path.join(root, "app", "static", "index.html"),
                   encoding="utf-8") as f:
-            self.assertIn('id="about-version">v3.0.2<', f.read())
+            self.assertIn('id="about-version">v3.0.3<', f.read())
 
 
 class TestCurlWriteForms(unittest.TestCase):
