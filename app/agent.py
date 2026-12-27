@@ -1049,8 +1049,17 @@ def _visible_reply_core(text) -> str:
     core_chars = []
     for ch in s:
         category = unicodedata.category(ch)
-        # 零宽/格式符（Cf）、组合标记（Mn/Me）、变体选择符不可见
+        # 零宽/格式符（Cf）、组合标记（Mn/Me）、变体选择符不可见；
+        # Hangul filler（U+3164/U+115F/U+1160/U+FFA0，类 Lo 但
+        # 渲染为空白）等填充字形同样不算可见内容
         if category in ("Cf", "Mn", "Me") or "\ufe00" <= ch <= "\ufe0f":
+            continue
+        if ch in "\u115f\u1160\u3164\uffa0\u17b4\u17b5\u2800" \
+                "\u034f\u061c\u180e\ufffc\u2065":
+            continue
+        name = unicodedata.name(ch, "")
+        if name.endswith("FILLER") or "HANGUL CHOSEONG" in name \
+                or "HANGUL JUNGSEONG" in name:
             continue
         if category[0] in ("L", "N"):
             core_chars.append(ch)

@@ -1479,7 +1479,7 @@
         <div class="card settings-card settings-panel" data-settings-panel="about">
           <div class="row"><h3 style="margin:0;flex:1">关于</h3>
             <button class="btn-ghost btn-sm" onclick="gotoSchedules()">调度计划管理</button></div>
-          <p class="muted" style="margin-top:8px">天枢智能运维 Tianshu Ops <span id="about-version">v3.0.3</span>（原 NetOps Lite）· 单机版，离线可用，只监听本机。</p>
+          <p class="muted" style="margin-top:8px">天枢智能运维 Tianshu Ops <span id="about-version">v3.0.4</span>（原 NetOps Lite）· 单机版，离线可用，只监听本机。</p>
           <div class="row write-only" style="margin-top:10px">
             <button class="btn-ghost" onclick="checkForUpdate(this)">检查更新</button>
             <button class="btn" id="btn-do-update" style="display:none" onclick="startUpdate(this)">立即更新</button>
@@ -3862,8 +3862,15 @@ function approvalSequenceHtml(a) {
       <span class="approval-seq-status">${esc(statusLabel[item.status] || item.status || '待执行')}</span>
     </div>${item.error ? `<div class="approval-warning">第 ${esc(item.index)} 行失败：${esc(item.error)}</div>` : ''}`;
   const foldAt = 12;
-  const visible = items.slice(0, foldAt);
-  const folded = items.slice(foldAt);
+  const isHighLine = item => ['high', 'critical', 'catastrophic']
+    .includes(String(item.risk_level || '').toLowerCase())
+    || item.classification === 'dangerous';
+  // 高风险行永远展开：89 行序列末尾 shutdown 不得藏在折叠区
+  const visible = items.filter((item, idx) => idx < foldAt || isHighLine(item));
+  const folded = items.filter((item, idx) => idx >= foldAt && !isHighLine(item));
+  const rollbackLineHtml = item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code> ${item.classification ? `<span class="muted">${esc(item.classification)}</span>` : ''} ${item.risk_level && item.risk_level !== 'none' ? riskTagHtml(item.risk_level) : ''}</div>`;
+  const visibleRollback = rollback.filter(isHighLine);
+  const foldedRollback = rollback.filter(item => !isHighLine(item));
   return `<div class="approval-sequence">
     <div class="approval-sequence-title">命令序列（${items.length} 行）${a.risk_level ? ' ' + riskTagHtml(a.risk_level) : ''}</div>
     ${visible.map(lineHtml).join('')}
@@ -3884,12 +3891,15 @@ function approvalSequenceHtml(a) {
           a.device_snapshot.serial_port].filter(Boolean).join(' · '))}</div>` : ''}
     ${verification.length ? `<div class="muted" style="margin-top:5px">执行后校验：${verification.map(c => `<code>${esc(c)}</code>`).join(' · ')}</div>` : ''}
     ${a.rollback_approval_id ? `<div class="approval-warning">已自动生成回退待审批单 #${esc(a.rollback_approval_id)}（未自动执行，请核对已执行行后审批）</div>` : ''}
-    ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
-      <summary>回退序列（${rollback.length} 行，需另行审批）${a.rollback_risk_level && a.rollback_risk_level !== 'none' ? ' ' + riskTagHtml(a.rollback_risk_level) : ''} <span class="activity-chevron">›</span></summary>
-      <div class="approval-meta-body">${rollback.map(item => `<div>${esc(item.index || '')}. [${esc(item.view_label || '')}] <code>${esc(maskCommandForDisplay(item.command || ''))}</code> ${item.classification ? `<span class="muted">${esc(item.classification)}</span>` : ''} ${item.risk_level && item.risk_level !== 'none' ? riskTagHtml(item.risk_level) : ''}</div>`).join('')}
+    ${rollback.length ? `<div class="approval-meta" style="padding-left:0;margin-top:5px">
+      <div>回退序列（${rollback.length} 行，需另行审批）${a.rollback_risk_level && a.rollback_risk_level !== 'none' ? ' ' + riskTagHtml(a.rollback_risk_level) : ''}</div>
+      ${visibleRollback.map(rollbackLineHtml).join('')}
+      ${foldedRollback.length ? `<details class="approval-meta" style="padding-left:0">
+        <summary>展开其余回退 ${foldedRollback.length} 行 <span class="activity-chevron">›</span></summary>
+        <div class="approval-meta-body">${foldedRollback.map(rollbackLineHtml).join('')}</div></details>` : ''}
       ${rollbackNotes.map(n => `<div class="approval-warning">${esc(n)}</div>`).join('')}
       ${canRollback ? `<button class="btn-ghost btn-xs" onclick="proposeRollbackApproval(${Number(a.id)},this)">生成回退审批单</button>` : ''}
-      </div></details>` : rollbackNotes.map(n => `<div class="approval-warning">回退提示：${esc(n)}</div>`).join('')}
+      </div>` : rollbackNotes.map(n => `<div class="approval-warning">回退提示：${esc(n)}</div>`).join('')}
   </div>`;
 }
 async function cancelApproval(id, btn) {
@@ -5761,16 +5771,27 @@ async function approveApproval(id, btn) {
     toast(`当前不在变更窗口内，批准会被拒绝（挂单保留）：${win.label || ''}。可等窗口开启或点「窗口」改期。`);
     return;
   }
-  const seqText = a ? approvalSequenceItems(a).slice(0, 30)
-    .map(x => `${x.index}. [${x.view_label || ''}] ${maskCommandForDisplay(x.command)}`).join('\n') : '';
-  const moreText = a && approvalSequenceItems(a).length > 30
-    ? `\n…共 ${approvalSequenceItems(a).length} 行` : '';
-  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}${a && a.risk_label ? ' · ' + a.risk_label : ''}\n完整序列：\n${seqText}${moreText}\n批准后立即按序执行，任一行失败即停。`)) return;
+  const seqItems = a ? approvalSequenceItems(a) : [];
+  // 确认框列全每一行（含末尾高风险行），禁止截断藏匿
+  const seqText = seqItems
+    .map(x => `${x.index}. [${x.view_label || ''}] ${maskCommandForDisplay(x.command)}${x.risk_level && x.risk_level !== 'none' ? '（风险 ' + x.risk_level + '）' : ''}`).join('\n');
+  const verification = a ? (a.verification_commands
+    || (a.sequence && a.sequence.verification_commands) || []) : [];
+  const rollback = a ? (a.rollback_sequence
+    || (a.sequence && a.sequence.rollback_sequence) || []) : [];
+  const verifyText = verification.length
+    ? `\n执行后校验（${verification.length} 行）：\n${verification.map((c, i) => `${i + 1}. ${maskCommandForDisplay(c)}`).join('\n')}` : '';
+  const rollbackText = rollback.length
+    ? `\n回退序列（${rollback.length} 行，需另行审批）：\n${rollback.map(x => `${x.index || ''}. [${x.view_label || ''}] ${maskCommandForDisplay(x.command || '')}${x.risk_level && x.risk_level !== 'none' ? '（风险 ' + x.risk_level + '）' : ''}`).join('\n')}` : '';
+  if (!confirm(`批准执行审批单 #${id}？\n设备：${a ? a.device_name : ''}${a && a.risk_label ? ' · ' + a.risk_label : ''}\n完整序列（共 ${seqItems.length} 行）：\n${seqText}${verifyText}${rollbackText}\n批准后立即按序执行，任一行失败即停。`)) return;
   let confirmHighRisk = false;
   if (a && a.risk_level === 'high') {
-    const highLines = approvalSequenceItems(a)
-      .filter(x => x.risk_level === 'high').map(x => x.command).join('\n');
-    if (!confirm(`高风险二次确认：\n${highLines}\n\n可能导致业务中断、文件删除或远程管理失效。确认已知风险并批准执行？`)) return;
+    const highLines = seqItems
+      .filter(x => ['high', 'critical', 'catastrophic']
+        .includes(String(x.risk_level || '').toLowerCase())
+        || x.classification === 'dangerous')
+      .map(x => `${x.index}. ${maskCommandForDisplay(x.command)}`).join('\n');
+    if (!confirm(`高风险二次确认（全部高风险行）：\n${highLines || seqText}${rollbackText}\n\n可能导致业务中断、文件删除或远程管理失效。确认已知风险并批准执行？`)) return;
     confirmHighRisk = true;
   }
   const outcome = await performApproveApproval(id, confirmHighRisk);
@@ -6336,10 +6357,20 @@ function txSnapshotText(snap) {
     bits.push('交换机 ' + (snap.switch.vendor || '') + ' ' + snap.switch.ip);
   return bits.join(' · ');
 }
+function txCanonicalCommands(a) {
+  // 与后端 _canonical_commands 同一字段选择：device_sequence
+  // 只认 commands（或单条 command），host_command 只认 command
+  if (!a) return [];
+  if (a.kind === 'device_sequence') {
+    if (Array.isArray(a.commands) && a.commands.length) return a.commands;
+    return a.command ? [a.command] : [];
+  }
+  if (a.kind === 'host_command') return a.command ? [a.command] : [];
+  return [];
+}
 function txActionDetailHtml(a) {
   const lines = [];
-  const cmds = Array.isArray(a.commands) && a.commands.length
-    ? a.commands : (a.command ? [a.command] : []);
+  const cmds = txCanonicalCommands(a);
   cmds.forEach(c => lines.push(
     `<div><code>${esc(maskCommandForDisplay(c))}</code></div>`));
   if (a.kind === 'file_transfer') lines.push(
@@ -6348,8 +6379,12 @@ function txActionDetailHtml(a) {
     + `${esc(a.dest_host_name || ('主机 #' + (a.dest_host_id ?? '')))}`
     + ` <code>${esc(a.dest_path || '')}</code></div>`);
   if (a.url) lines.push(`<div>URL：<code>${esc(a.url)}</code></div>`);
-  if (a.kind === 'service_benchmark')
-    lines.push(`<div>测速并发：${esc(a.concurrency ?? 1)}</div>`);
+  if (a.kind === 'service_benchmark') {
+    lines.push(`<div>测速并发：${esc(a.concurrency ?? 1)}`
+      + ` · max_tokens：${esc(a.max_tokens ?? 128)}</div>`);
+    if (a.prompt) lines.push(
+      `<div>测速 prompt：<code>${esc(a.prompt)}</code></div>`);
+  }
   if (a.kind === 'wait')
     lines.push(`<div>等待：${esc(a.seconds ?? '')} 秒</div>`);
   if (a.expect_contains)
@@ -6382,6 +6417,11 @@ function stageCardHtml(tx, st, idx) {
   const actions = st.actions || [];
   const verify = st.verification || null;
   const rollback = st.rollback_actions || [];
+  const isHighAction = a => ['high', 'critical', 'catastrophic']
+    .includes(String(a.risk || a.risk_level || '').toLowerCase())
+    || a.classification === 'dangerous';
+  const visibleRollback = rollback.filter(isHighAction);
+  const foldedRollback = rollback.filter(a => !isHighAction(a));
   const stages = tx.stages || [];
   const nextPending = stages.findIndex(
     x => String(x.status || 'pending').toLowerCase() === 'pending');
@@ -6412,9 +6452,13 @@ function stageCardHtml(tx, st, idx) {
       + `${esc(verify.target_name || (verify.target_id != null ? '#' + verify.target_id : ''))}</span>`
       + `<div style="margin-left:16px">${txActionDetailHtml(verify)}</div></div>` : ''}
     ${vResult ? `<div class="${vResult.status === 'passed' ? 'muted' : 'approval-warning'}" style="margin-top:4px">验证结果：${esc(vResult.status || '')}${vResult.detail ? ' · ' + esc(vResult.detail) : ''}${st.verification_unknown_confirmed ? ' · 人工已确认' : ''}</div>` : ''}
-    ${rollback.length ? `<details class="approval-meta" style="padding-left:0;margin-top:5px">
-      <summary>回退动作（${rollback.length} 个，需另行审批） <span class="activity-chevron">›</span></summary>
-      <div class="approval-meta-body">${rollback.map(txActionHtml).join('')}</div></details>` : ''}
+    ${rollback.length ? `<div class="approval-meta" style="padding-left:0;margin-top:5px">
+      <div>回退动作（${rollback.length} 个，需另行审批）</div>
+      ${visibleRollback.map(txActionHtml).join('')}
+      ${foldedRollback.length ? `<details class="approval-meta" style="padding-left:0">
+        <summary>展开其余回退 ${foldedRollback.length} 个 <span class="activity-chevron">›</span></summary>
+        <div class="approval-meta-body">${foldedRollback.map(txActionHtml).join('')}</div></details>` : ''}
+      </div>` : ''}
     ${st.error ? `<div class="approval-warning">失败：${esc(st.error)}</div>` : ''}
     ${st.output ? `<details class="approval-meta" style="padding-left:0"><summary>阶段输出 <span class="activity-chevron">›</span></summary>
       <div class="approval-meta-body"><pre style="max-height:220px;overflow:auto">${esc(String(st.output).slice(0, 8000))}</pre></div></details>` : ''}
@@ -6496,6 +6540,44 @@ async function focusTransaction(txId) {
   card.classList.add('highlight');
   setTimeout(() => card.classList.remove('highlight'), 2600);
 }
+function txActionConfirmText(a, label) {
+  const bits = [`${label} [${a.kind || ''}] 风险 ${a.risk || a.risk_level || '未知'}`
+    + `${a.classification ? ' · ' + a.classification : ''}`
+    + ` · 目标 ${a.target_name || ((a.target_type || '') + ' #' + (a.target_id ?? ''))}`];
+  txCanonicalCommands(a).forEach((c, i) =>
+    bits.push(`  命令${i + 1}: ${maskCommandForDisplay(c)}`));
+  if (a.kind === 'file_transfer')
+    bits.push(`  分发: ${a.source_host_name || ('主机 #' + (a.source_host_id ?? ''))} ${a.source_path || ''} → ${a.dest_host_name || ('主机 #' + (a.dest_host_id ?? ''))} ${a.dest_path || ''}`);
+  if (a.url) bits.push(`  URL: ${a.url}`);
+  if (a.kind === 'service_benchmark')
+    bits.push(`  测速: 并发 ${a.concurrency ?? 1} · max_tokens ${a.max_tokens ?? 128}${a.prompt ? ' · prompt ' + a.prompt : ''}`);
+  if (a.kind === 'wait') bits.push(`  等待: ${a.seconds ?? ''} 秒`);
+  if (a.expect_contains) bits.push(`  应包含: ${a.expect_contains}`);
+  if (a.expect_not_contains) bits.push(`  不应包含: ${a.expect_not_contains}`);
+  if (a.expect_regex) bits.push(`  应匹配正则: ${a.expect_regex}`);
+  if (a.timeout_sec) bits.push(`  超时: ${a.timeout_sec} 秒${a.long_task ? ' · 长任务' : ''}`);
+  if (a.expected) bits.push(`  预期: ${a.expected}`);
+  if (a.risk_reason) bits.push(`  分级: ${a.risk_reason}`);
+  return bits.join('\n');
+}
+function txConfirmText(tx, mode, stageIndex) {
+  const stages = tx.stages || [];
+  const scoped = mode === 'stage'
+    ? stages.filter((st, idx) => Number(st.index ?? idx + 1) === Number(stageIndex))
+    : stages;
+  const lines = [];
+  scoped.forEach((st, idx) => {
+    lines.push(`阶段 ${st.index ?? idx + 1}「${st.title || ''}」状态 ${st.status || 'pending'}`
+      + ` · 目标 ${st.target_name || ((st.target_type || '') + ' #' + (st.target_id ?? ''))}`);
+    (st.actions || []).forEach((a, i) =>
+      lines.push(txActionConfirmText(a, `动作${i + 1}`)));
+    if (st.verification)
+      lines.push(txActionConfirmText(st.verification, '验证'));
+    (st.rollback_actions || []).forEach((a, i) =>
+      lines.push(txActionConfirmText(a, `回退动作${i + 1}（需另行审批）`)));
+  });
+  return lines.join('\n');
+}
 async function approveTransaction(id, mode, stageIndex, btn) {
   id = Number(id);
   const tx = txMerged(txCache.find(x => Number(x.id) === id) || {id});
@@ -6511,7 +6593,8 @@ async function approveTransaction(id, mode, stageIndex, btn) {
     toast('有阶段验证无法判定，须人工核查后勾选确认再继续'); return;
   }
   const scope = mode === 'stage' ? `阶段 ${stageIndex}` : `整单（${(tx.stages || []).length} 个阶段）`;
-  if (!confirm(`批准跨目标审批单 #${id} 的${scope}？\n${tx.title || tx.goal || ''}\n批准后按阶段顺序执行，进度在审批区实时显示。`)) return;
+  // 确认框列全动作/验证/回退（含全部高风险行），禁止截断藏匿
+  if (!confirm(`批准跨目标审批单 #${id} 的${scope}？\n${tx.title || tx.goal || ''}\n完整动作、验证与回退动作：\n${txConfirmText(tx, mode, stageIndex)}\n批准后按阶段顺序执行，进度在审批区实时显示。`)) return;
   txActionInFlight.add(id);
   manageTxPolling();
   await loadApprovals(true);

@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -401,6 +402,8 @@ def run_service(bodies, func, **kwargs):
     lock = threading.Lock()
 
     def fake_http(url, payload=None, timeout=30.0):
+        # 模拟真实推理耗时，避免瞬时返回触发吞吐物理上限判定
+        time.sleep(0.06)
         with lock:
             body = queue.pop(0)
         return {"status": 200, "body": body, "elapsed_ms": 5}

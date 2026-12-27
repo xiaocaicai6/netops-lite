@@ -438,15 +438,24 @@ def _variable_expansions(segment: str) -> list[str]:
             i += 2  # 命令替换构造层已判变更
             continue
         if nxt == "{":
-            end = segment.find("}", i + 2)
+            end = _balanced_brace_end(segment, i + 2)
             inner = segment[i + 2:end if end >= 0 else n]
-            # ${#VAR}/${#@} 长度、${?}/${$}/${0} 等无害形态豁免
+            # ${#VAR}/${#@} 长度、${?}/${$}/${0} 等无害形态豁免；
+            # ${#a[y]} 下标是算术求值面，不豁免
             if re.fullmatch(r"#[A-Za-z_][A-Za-z0-9_]*(\[[@*]\])?",
                             inner) or inner in (
                     "#", "#@", "#*", "?", "$", "!", "0", "-"):
                 i = (end + 1) if end >= 0 else n
                 continue
             found.append("${" + inner + "}")
+            i = (end + 1) if end >= 0 else n
+            continue
+        if nxt == "[":
+            # $[expr] 旧式算术展开：含标识符即递归求值面
+            end = segment.find("]", i + 2)
+            inner = segment[i + 2:end if end >= 0 else n]
+            if _arithmetic_issue(inner):
+                found.append("$[...]")
             i = (end + 1) if end >= 0 else n
             continue
         if nxt and (nxt.isalpha() or nxt == "_"):
@@ -465,8 +474,403 @@ def _variable_expansions(segment: str) -> list[str]:
     return found
 
 
+def _balanced_brace_end(text: str, start: int) -> int:
+    """${...} 平衡花括号的闭合下标（找不到返回 -1）。"""
+    depth = 1
+    i = start
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _arithmetic_issue(expr: str) -> bool:
+    """算术表达式是否含递归求值面：标识符（变量值会被再次当算术
+    表达式求值，x='a[$(id)]' 时 $((x)) 实际执行命令）、数组下标、
+    赋值、++/--、内嵌展开。纯数字/运算符/括号无害。"""
+    cleaned = re.sub(r"0[xX][0-9a-fA-F]+", "0", expr or "")
+    if re.search(r"[A-Za-z_]|\[|\+\+|--|\$", cleaned):
+        return True
+    if re.search(r"(?<![=!<>+\-*/%&|^])=(?!=)", cleaned):
+        return True
+    return False
+
+
+def _param_expansion_issue(inner: str):
+    """${...} 展开语义判定：返回危险原因或 None。
+
+    算术求值面整体建模（不逐 payload）：子串偏移/长度
+    （${x:y:1}、${x:0:y}）、数组下标（${a[y]}、${#a[y]}、
+    ${a[@]:y:1} 的偏移）只要不是纯数字表达式即递归求值；
+    ${x@P} 等 @ 变换（提示符展开可执行）、${!x} 间接展开、
+    ${VAR:=…}/${VAR=…} 赋值展开（可注入 LD_PRELOAD 到后续段）
+    一律判变更。纯数字子串、长度、大小写/模式替换等只读变换
+    不误伤（echo ${x:1:2}、${#x}、${x^^} 保持只读）。"""
+    text = (inner or "").strip()
+    if text.startswith("#") and len(text) > 1 and \
+            (text[1].isalpha() or text[1] == "_"):
+        # ${#VAR} / ${#a[@]} / ${#a[0]} 长度；${#a[y]} 下标算术
+        m = re.fullmatch(
+            r"#[A-Za-z_][A-Za-z0-9_]*(?:\[([^\]]*)\])?", text)
+        if m:
+            subscript = m.group(1)
+            if subscript is None or subscript in ("@", "*") or \
+                    re.fullmatch(r"-?\d+", subscript.strip()):
+                return None
+            return "参数展开下标算术求值"
+        return "参数展开长度形态无法核实"
+    if text.startswith("!"):
+        # ${!a[@]} / ${!a[*]} 是数组键列表，只读；${!x} 间接展开、
+        # ${!prefix*} 前缀匹配一律走审批
+        if re.fullmatch(r"![A-Za-z_][A-Za-z0-9_]*\[[@*]\]", text):
+            return None
+        return "参数间接展开 ${!…}"
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*|[@*#?$!0-9-])(.*)$",
+                 text, re.S)
+    if not m:
+        return "参数展开形态无法核实"
+    rest = m.group(2)
+    if rest.startswith("["):
+        end = rest.find("]")
+        if end < 0:
+            return "参数展开下标不闭合"
+        subscript = rest[1:end].strip()
+        if subscript not in ("@", "*") and not \
+                re.fullmatch(r"-?\d+", subscript):
+            return "参数展开下标算术求值"
+        rest = rest[end + 1:]
+    if not rest:
+        return None
+    if rest.startswith("@"):
+        return "参数变换展开 ${…@…}（提示符/引用变换）"
+    if rest.startswith("=") or rest.startswith(":="):
+        return "参数赋值展开 ${VAR:=…} 修改 shell 变量"
+    if rest.startswith(":") and not rest.startswith(
+            (":-", ":+", ":?", ":=")):
+        # 子串 ${x:offset[:length]}：偏移/长度是算术表达式
+        parts = rest[1:].split(":")
+        for part in parts[:2]:
+            if _arithmetic_issue(part):
+                return "参数子串偏移/长度算术求值"
+        return None
+    # :-/:+/:? 默认值、#/% 模式删除、/ 模式替换、^/, 大小写：
+    # 本身只读（内嵌展开由外层递归扫描另行判定）
+    return None
+
+
+def _expansion_issues(segment: str) -> list[str]:
+    """段内危险展开（算术递归求值/赋值/间接/@ 变换）原因列表。
+
+    与动词无关：echo/printf/test 不豁免含算术求值的展开——
+    echo $[x]、echo ${x:y:1}、echo ${#a[y]}、echo ${x@P}、
+    echo ${LD_PRELOAD:=…} 都在展开阶段执行或改状态。"""
+    issues = []
+    i, n = 0, len(segment)
+    quote = None
+    while i < n:
+        ch = segment[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch in ("'", '"') and quote is None:
+            quote = ch
+            i += 1
+            continue
+        if ch == '"' and quote == '"':
+            quote = None
+            i += 1
+            continue
+        if ch != "$":
+            i += 1
+            continue
+        nxt = segment[i + 1:i + 2]
+        if nxt == "(" and segment[i + 2:i + 3] == "(":
+            # $((...)) 算术展开（嵌套括号平衡）
+            depth, j = 2, i + 3
+            while j < n and depth:
+                if segment[j] == "(":
+                    depth += 1
+                elif segment[j] == ")":
+                    depth -= 1
+                j += 1
+            inner = segment[i + 3:j - 2 if depth == 0 else n]
+            if _arithmetic_issue(inner):
+                issues.append("算术展开 $((…)) 递归求值")
+            i = j
+            continue
+        if nxt == "[":
+            end = segment.find("]", i + 2)
+            inner = segment[i + 2:end if end >= 0 else n]
+            if _arithmetic_issue(inner):
+                issues.append("旧式算术展开 $[…] 递归求值")
+            i = (end + 1) if end >= 0 else n
+            continue
+        if nxt == "{":
+            end = _balanced_brace_end(segment, i + 2)
+            inner = segment[i + 2:end if end >= 0 else n]
+            issue = _param_expansion_issue(inner)
+            if issue:
+                issues.append(issue)
+            # 内嵌展开（${x:-${y@P}}）递归判定
+            issues.extend(_expansion_issues(inner))
+            i = (end + 1) if end >= 0 else n
+            continue
+        i += 1
+    return issues
+
+
+_ANSI_C_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
+                   "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                   "v": "\v", "\\": "\\", "'": "'", '"': '"',
+                   "?": "?"}
+
+
+def _decode_ansi_c(text: str) -> str:
+    """解码 $'...' ANSI-C 引号与 $"..." 本地化引号（仅引号外）。
+
+    find $'-delete'、sed $'-i'、curl $'-o/tmp/out' 在 bash 里
+    展开后就是写选项，分词前必须解码成字面 token 再判定；
+    $"..." 与普通双引号等价。引号内的 $' 是字面量不解码。"""
+    out, i, n = [], 0, len(text)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == quote and not (quote == '"' and i > 0
+                                    and text[i - 1] == "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == '"':
+            out.append('"')
+            quote = '"'
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            j = i + 2
+            buf = []
+            while j < n and text[j] != "'":
+                if text[j] == "\\" and j + 1 < n:
+                    esc = text[j + 1]
+                    if esc in _ANSI_C_ESCAPES:
+                        buf.append(_ANSI_C_ESCAPES[esc])
+                        j += 2
+                    elif esc == "x":
+                        hexpart = ""
+                        k = j + 2
+                        while k < n and len(hexpart) < 2 and \
+                                text[k] in "0123456789abcdefABCDEF":
+                            hexpart += text[k]
+                            k += 1
+                        buf.append(chr(int(hexpart, 16))
+                                   if hexpart else "x")
+                        j = k
+                    elif esc in "01234567":
+                        octpart = ""
+                        k = j + 1
+                        while k < n and len(octpart) < 3 and \
+                                text[k] in "01234567":
+                            octpart += text[k]
+                            k += 1
+                        buf.append(chr(int(octpart, 8) & 0xFF))
+                        j = k
+                    elif esc in ("u", "U"):
+                        width = 4 if esc == "u" else 8
+                        hexpart = text[j + 2:j + 2 + width]
+                        if re.fullmatch(r"[0-9a-fA-F]+", hexpart or ""):
+                            buf.append(chr(int(hexpart, 16)))
+                            j += 2 + len(hexpart)
+                        else:
+                            buf.append(esc)
+                            j += 2
+                    elif esc == "c" and j + 2 < n:
+                        buf.append(chr(ord(text[j + 2].upper()) & 0x1F))
+                        j += 3
+                    else:
+                        buf.append(esc)
+                        j += 2
+                else:
+                    buf.append(text[j])
+                    j += 1
+            decoded = "".join(buf)
+            out.append("'" + decoded.replace("'", "'\\''") + "'")
+            i = j + 1 if j < n else n
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
+    """单个词的花括号展开（仅未引号部分）：-{delete,print}、
+    {in,out}、{1..3}、{a..z} 与嵌套。引号内 {a,b} 是字面量
+    不展开（grep '{a,b}'、awk '{print $1, $2}' 不误伤）。
+    超过 cap 时原样返回，调用方按 glob 形态保守判定。"""
+    # 找第一个未引号、含逗号或 .. 的 {..} 组
+    i, n = 0, len(word)
+    quote = None
+    while i < n:
+        ch = word[i]
+        if quote:
+            if ch == quote and not (quote == '"' and i > 0
+                                    and word[i - 1] == "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth, j = 1, i + 1
+            inner_quote = None
+            while j < n and depth:
+                cj = word[j]
+                if inner_quote:
+                    if cj == inner_quote:
+                        inner_quote = None
+                elif cj in ("'", '"'):
+                    inner_quote = cj
+                elif cj == "\\":
+                    j += 1
+                elif cj == "{":
+                    depth += 1
+                elif cj == "}":
+                    depth -= 1
+                j += 1
+            if depth:
+                return [word]
+            inner = word[i + 1:j - 1]
+            # 顶层逗号切分（嵌套/引号内逗号不切）
+            parts, buf, d, q = [], [], 0, None
+            for cj in inner:
+                if q:
+                    buf.append(cj)
+                    if cj == q:
+                        q = None
+                    continue
+                if cj in ("'", '"'):
+                    q = cj
+                    buf.append(cj)
+                elif cj == "{":
+                    d += 1
+                    buf.append(cj)
+                elif cj == "}":
+                    d -= 1
+                    buf.append(cj)
+                elif cj == "," and d == 0:
+                    parts.append("".join(buf))
+                    buf = []
+                else:
+                    buf.append(cj)
+            parts.append("".join(buf))
+            alternatives = None
+            if len(parts) > 1:
+                alternatives = parts
+            else:
+                m = re.fullmatch(
+                    r"(-?\d+)\.\.(-?\d+)(?:\.\.-?\d+)?", inner)
+                if m:
+                    lo, hi = int(m.group(1)), int(m.group(2))
+                    if abs(hi - lo) <= cap:
+                        step = 1 if hi >= lo else -1
+                        alternatives = [str(v) for v in
+                                        range(lo, hi + step, step)]
+                else:
+                    m = re.fullmatch(r"([A-Za-z])\.\.([A-Za-z])",
+                                     inner)
+                    if m and abs(ord(m.group(2))
+                                 - ord(m.group(1))) <= cap:
+                        step = 1 if m.group(2) >= m.group(1) else -1
+                        alternatives = [
+                            chr(v) for v in range(
+                                ord(m.group(1)),
+                                ord(m.group(2)) + step, step)]
+            if alternatives is None:
+                # 不是展开组（如 awk {print}），继续找后面的组
+                i = j
+                continue
+            if len(alternatives) > cap:
+                return [word]
+            expanded = []
+            for alt in alternatives:
+                for variant in _brace_expand_word(
+                        word[:i] + alt + word[j:], cap):
+                    expanded.append(variant)
+                    if len(expanded) > cap:
+                        return [word]
+            return expanded
+        i += 1
+    return [word]
+
+
+def _split_raw_words(text: str) -> list[str]:
+    """按未引号空白切原始词（保留引号供花括号展开判定）。"""
+    words, buf, quote = [], [], None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote and not (quote == '"' and i > 0
+                                    and text[i - 1] == "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in " \t\n":
+            if buf:
+                words.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
 def _tokenize(segment: str, spans: list[dict]):
-    """去注释、去重定向跨度、去后台 & 后分词；引号不闭合返回 None。"""
+    """去注释、去重定向跨度、去后台 & 后分词；引号不闭合返回 None。
+
+    分词按 bash 真实展开顺序建模：$'...' ANSI-C 解码、未引号
+    花括号展开（-{delete,print} 变 -delete/-print 两个 token），
+    写选项无法用引号/花括号伪装。"""
     cleaned = list(_strip_comments(segment))
     for span in spans:
         for pos in range(span["start"], min(span["end"], len(cleaned))):
@@ -479,10 +883,15 @@ def _tokenize(segment: str, spans: list[dict]):
             nxt = masked[pos + 1] if pos + 1 < len(masked) else ""
             if prev not in "|><&" and nxt not in ">&":
                 cleaned[pos] = " "
+    text = _decode_ansi_c("".join(cleaned))
+    tokens = []
     try:
-        return shlex.split("".join(cleaned))
+        for word in _split_raw_words(text):
+            for variant in _brace_expand_word(word):
+                tokens.extend(shlex.split(variant))
     except ValueError:
         return None
+    return tokens
 
 
 # ------------------------------------------------------------ 参数解析工具
@@ -531,11 +940,45 @@ def _split_args(rest, short_arg_taking=frozenset(),
 
 
 def _dangerous_env_name(name: str, value: str = "") -> bool:
+    """环境变量按语义类判定（不逐名枚举）：加载代码/插件、写文件、
+    读凭据、切换目标/配置、注入命令任一类命中即危险。
+
+    - 加载类：LD_/DYLD_、*_PLUGIN(S)、*_MODULE_DIR/*_MODULES、
+      *_INJECTION*（CUDA_INJECTION64_PATH）、*_ARCHIVE
+      （LOCALE_ARCHIVE）、OPENSSL_*、UCX_*_DIR/PATH、
+      OMPI_MCA_*_path 等 *_path 小写后缀（OpenMPI 组件路径）；
+    - 写文件类：*_FILE/*_LOGFILE/*_KEYLOG*（SSLKEYLOGFILE）、
+      *_OUTPUT/*_DUMP/*_TRACE*；
+    - 凭据类：NETRC/*_NETRC、*_CREDENTIALS*、*_TOKEN/_SECRET/
+      _PASSWORD/_PASSWD/_API_KEY 结尾；
+    - 目标/配置类：既有名单与前缀、*_HOME（配置目录定位）、
+      *_COMMAND/*_CMD 结尾（外部命令注入）。
+    LC_ALL/TZ/CUDA_VISIBLE_DEVICES/NCCL_DEBUG 等计算与区域变量
+    不命中，正常巡检保持直达。"""
     if name.endswith("_PAGER") or name in ("PAGER", "GIT_PAGER"):
         return value not in ("cat", "")
     if name in _DANGEROUS_ENV_VARS:
         return True
-    if name.startswith(("LD_", "DYLD_") + _DANGEROUS_ENV_PREFIXES):
+    if name.startswith(("LD_", "DYLD_", "OPENSSL_", "KRB5_", "GSS_",
+                        "SASL_", "NSS_") + _DANGEROUS_ENV_PREFIXES):
+        return True
+    upper = name.upper()
+    if "PLUGIN" in upper or "INJECTION" in upper or \
+            "KEYLOG" in upper or "CREDENTIAL" in upper or \
+            upper == "NETRC" or upper.endswith("_NETRC"):
+        return True
+    if upper.endswith(("_MODULE_DIR", "_MODULES", "_MODULE_PATH",
+                       "_ARCHIVE", "_FILE", "_LOGFILE", "_LOG_FILE",
+                       "_OUTPUT", "_DUMP", "_HOME", "_COMMAND",
+                       "_CMD", "_TOKEN", "_SECRET", "_PASSWORD",
+                       "_PASSWD", "_API_KEY", "_PRIVATE_KEY")):
+        return True
+    if "_MODULE_" in upper or upper.startswith("UCX_") and \
+            upper.endswith(("_DIR", "_PATH")):
+        return True
+    if name.endswith(("_path", "_dir", "_file")):
+        return True
+    if upper.endswith("_TRACE") or "_TRACE_" in upper:
         return True
     return False
 
@@ -681,7 +1124,10 @@ def _catastrophic_label(segment: str):
     不触发；rm 选项在后/长选项/多目标/带 --no-preserve-root 等
     形态只要递归+强制且目标含根/家目录即硬拦。"""
     masked = _mask_shell(segment)
-    if re.search(r"(\w+)\s*\(\)\s*\{\s*\1\s*\|\s*\1\s*&", masked) \
+    # 函数名长度有界：无界 \w+ 在超长单词上二次方回溯（40k 字符
+    # 17 秒），有界后线性扫描
+    if re.search(r"(?<![\w])([A-Za-z_][\w]{0,31})\s*\(\)\s*\{\s*"
+                 r"\1\s*\|\s*\1\s*&", masked) \
             or re.search(r":\(\)\s*\{", masked):
         return "fork 炸弹"
     for span in _redirect_spans(segment):
@@ -1064,6 +1510,9 @@ def _classify_ss(rest):
         return _change("medium", "ss 诊断输出写文件")
     if "N" in chars or _has_long(rest, {"netns"}):
         return _change("medium", "ss 切换目标命名空间，保守按变更")
+    if "F" in chars or _has_long(rest, {"filter", "bpf"}):
+        return _change("medium", "ss -F/--filter 读过滤文件或 "
+                                 "--bpf 加载 BPF，保守按变更")
     return _readonly("ss 查询")
 
 
@@ -1083,6 +1532,8 @@ def _classify_dmesg(rest):
             rest, {"clear", "read-clear", "console-off", "console-on",
                    "console-level"}):
         return _change("medium", "dmesg 清除日志/改控制台设置")
+    if "F" in chars or _has_long(rest, {"file"}):
+        return _change("medium", "dmesg -F 读任意日志文件，保守按变更")
     return _readonly("dmesg 查看")
 
 
@@ -1110,9 +1561,11 @@ def _classify_journalctl(rest):
                     "rotate", "flush", "sync", "setup-keys",
                     "update-catalog", "relinquish-var"):
                 return _change("medium", "journalctl 日志维护写操作")
-            if name in ("machine", "root", "image"):
+            if name in ("machine", "root", "image", "file",
+                        "directory", "namespace"):
                 return _change("medium",
-                               "journalctl 切换目标机器/根目录，保守按变更")
+                               "journalctl 切换目标机器/根目录/日志源，"
+                               "保守按变更")
         elif token.startswith("-") and token != "-" and \
                 not token.startswith("--"):
             # -M machine 目标切换（簇内 M 带值，其后是值不是旗标）
@@ -1158,6 +1611,10 @@ def _classify_nvidia_smi(rest):
             "query-gpu-remapped-rows", "query-gpu-c2c"}):
         return _change("high",
                        "nvidia-smi 未识别/缩写长选项，保守按变更")
+    if _has_long(rest, {"loop", "loop-ms"}) or any(
+            re.fullmatch(r"-l(ms)?\d*", t) for t in rest):
+        return _change("medium", "nvidia-smi -l/--loop 持续刷新不退出，"
+                                 "保守按变更走审批")
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -1464,8 +1921,8 @@ def _classify_ip(rest):
     if not positionals:
         return _readonly("ip 网络状态查询")
     if obj == "monitor":
-        # ip monitor [all|link|address|route|file …] 是监听查看
-        return _readonly("ip monitor 监听")
+        return _change("medium", "ip monitor 持续监听不退出，"
+                                 "保守按变更走审批（或 timeout 限时）")
     # 子对象后才是动作：xfrm state/policy、l2tp tunnel/session、
     # ioam namespace
     action_index = 0
@@ -1476,7 +1933,8 @@ def _classify_ip(rest):
     elif obj == "ioam" and positionals[0] == "namespace":
         action_index = 1
     elif obj == "xfrm" and positionals[0] == "monitor":
-        return _readonly("ip xfrm monitor 监听")
+        return _change("medium", "ip xfrm monitor 持续监听不退出，"
+                                 "保守按变更走审批")
     if action_index >= len(positionals):
         return _readonly("ip 网络状态查询")
     action = positionals[action_index]
@@ -1507,6 +1965,9 @@ def _classify_find(rest):
             return _change("high", "find 批量删除/执行命令")
         if token in write_actions:
             return _change("medium", "find 输出写文件")
+        if token == "-files0-from":
+            return _change("medium", "find -files0-from 读文件清单，"
+                                     "保守按变更")
         if token.startswith("--") and token not in ("--help",
                                                     "--version"):
             return _change("medium",
@@ -1685,6 +2146,10 @@ def _awk_program_write(program: str):
         return "awk @load/@include 加载扩展/脚本文件"
     if re.search(r"\bsystem\s*\(", masked):
         return "awk system() 执行命令"
+    # 间接函数调用 @f(...)：函数名来自变量（f="system"; @f("id")）
+    # 可指向 system/getline 等任意内建，一律判变更
+    if re.search(r"@[A-Za-z_]\w*\s*\(", masked):
+        return "awk 间接函数调用 @f() 可指向 system 等内建"
     if re.search(r"\bgetline\b", masked):
         return "awk getline 读取管道/文件"
     if "|&" in masked:
@@ -1750,8 +2215,11 @@ def _classify_awk(rest):
                                     else "")
                     i += 2
                 continue
+            # --lint 值可选（仅 --lint=fatal 形态），绝不吞下一个
+            # token（曾吞 -f 脚本文件选项）；assign/field-separator
+            # 必带值才跳过值 token
             i += 2 if ("=" not in token and name in (
-                "assign", "field-separator", "lint")) else 1
+                "assign", "field-separator")) else 1
             continue
         consumed_next = False
         for pos, ch in enumerate(token[1:]):
@@ -1807,8 +2275,10 @@ def _classify_sort(rest):
             "sort", "classify", "help", "version"}):
         return _change("medium", "sort 未识别/缩写长选项，保守按变更")
     if _has_long(rest, {"output", "compress-program",
-                        "temporary-directory"}):
-        return _change("medium", "sort 输出写文件/执行压缩程序")
+                        "temporary-directory", "files0-from",
+                        "random-source"}):
+        return _change("medium", "sort 输出写文件/执行压缩程序/"
+                                 "读文件清单")
     _, _, chars = _split_args(rest, short_arg_taking=set("ktST"))
     if "o" in chars:
         return _change("medium", "sort -o 输出写文件")
@@ -1838,15 +2308,126 @@ def _classify_sar(rest):
     return _readonly("sar 查询")
 
 
+def _decode_ip_host(host: str):
+    """把整数/十六进制/八进制/分段 IP 形态解码为 IPv4 字符串。
+
+    curl/wget 与 libc 解析器接受 2852039166、0xA9FEA9FE、
+    0251.0376.0251.0376 等形态指向 169.254.169.254，元数据
+    地址判定必须先解码，不能只认点分十进制。"""
+    text = (host or "").strip().strip("[]").lower()
+    if not text:
+        return None
+    def parse_part(part):
+        try:
+            if part.startswith("0x"):
+                return int(part, 16)
+            if len(part) > 1 and part.startswith("0") and part.isdigit():
+                return int(part, 8)
+            if part.isdigit():
+                return int(part, 10)
+        except ValueError:
+            return None
+        return None
+    parts = text.split(".")
+    if len(parts) == 1:
+        value = parse_part(parts[0])
+        if value is None or value > 0xFFFFFFFF:
+            return None
+        return ".".join(str((value >> shift) & 0xFF)
+                        for shift in (24, 16, 8, 0))
+    if len(parts) <= 4:
+        values = [parse_part(part) for part in parts]
+        if any(v is None for v in values):
+            return None
+        if any(v > 255 for v in values[:-1]):
+            return None
+        last_bits = 8 * (4 - (len(values) - 1))
+        if values[-1] >= (1 << last_bits):
+            return None
+        octets = values[:-1]
+        last = values[-1]
+        for shift in range(last_bits - 8, -1, -8):
+            octets.append((last >> shift) & 0xFF)
+        return ".".join(str(v) for v in octets)
+    return None
+
+
+_METADATA_HOSTS = {"169.254.169.254", "100.100.100.200",
+                   "metadata.google", "metadata.google.internal",
+                   "metadata", "fd00:ec2::254"}
+
+
+def _url_issue(url: str):
+    """curl/wget URL 语义：非 http(s) 协议、元数据地址、glob
+    放大判变更。无协议的 host:port/path 按 http 放行（本地
+    健康检查 curl -s 127.0.0.1:8000/v1/models 保持只读）。"""
+    text = url.strip()
+    if re.search(r"\[\d+\s*-\s*\d+\]|\[[a-zA-Z]-[a-zA-Z]\]|"
+                 r"\{[^}]*,[^}]*\}", text):
+        return "URL glob 展开放大请求数"
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)", text)
+    if m:
+        scheme, authority = m.group(1).lower(), m.group(2)
+        if scheme not in ("http", "https"):
+            return f"非 HTTP 协议 {scheme}://（本地文件/其它协议）"
+    else:
+        authority = re.split(r"[/?#]", text, maxsplit=1)[0]
+    host = authority.rsplit("@", 1)[-1]
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.split(":", 1)[0]
+    host = host.lower()
+    decoded = _decode_ip_host(host)
+    if host in _METADATA_HOSTS or decoded in _METADATA_HOSTS:
+        return "指向云元数据地址"
+    return None
+
+
 def _classify_curl(rest):
+    """curl 逐参数语义分类。
+
+    只读面只剩普通 HTTP(S) GET/HEAD 健康检查：写文件/写请求、
+    目标切换（proxy/resolve/connect-to/interface/dns/unix
+    socket）、信任根（cacert/capath/cert/key/engine/降级 TLS）、
+    凭据（user/cookie/netrc/oauth/krb/negotiate/ntlm/delegation）、
+    重定向跟随（-L 可跳内网/元数据）、-k 跳过校验、变量展开
+    读文件/环境（--variable/--expand-*）、-w @file、URL glob
+    与 --parallel 放大、非 HTTP 协议、元数据地址（含整数形态）
+    一律判变更。选项带值表逐项核对：--tlsv1.2 等无值旗标、
+    可选值选项不得吞掉下一个 token（曾吞 -o 写文件选项）。"""
     write_longs = {
         "output", "output-dir", "remote-name", "remote-name-all",
         "json", "upload-file", "config", "libcurl", "trace",
         "body-data", "body-file", "post-data", "post-file",
         "trace-ascii", "dump-header", "cookie-jar", "quote",
         "mail-from", "mail-rcpt", "ftp-create-dirs", "create-dirs",
-        "etag-save", "alt-svc", "hsts",
+        "etag-save", "alt-svc", "hsts", "variable", "expand-header",
+        "expand-json", "expand-output", "expand-url",
+        "expand-variable", "next", "parallel", "parallel-immediate",
+        "parallel-max", "remote-header-name", "create-file-mode",
     }
+    # 目标切换/信任根/凭据语义长选项
+    semantic_longs = {
+        "proxy", "preproxy", "https-proxy", "resolve", "connect-to",
+        "interface", "dns-servers", "dns-interface", "dns-ipv4-addr",
+        "dns-ipv6-addr", "unix-socket", "abstract-unix-socket",
+        "location", "location-trusted", "insecure", "proxy-insecure",
+        "doh-insecure", "doh-url", "cacert", "capath", "cert", "key",
+        "engine", "krb", "delegation", "negotiate", "ntlm", "ntlm-wb",
+        "anyauth", "user", "cookie", "netrc", "netrc-file",
+        "netrc-optional", "oauth2-bearer", "aws-sigv4", "proxy-user",
+        "proxy-header", "cert-type", "key-type", "pass",
+        "pinnedpubkey", "ciphers", "tls13-ciphers", "curves",
+        "signature-hashes", "tlsauthtype", "tlsv1.0", "tlsv1.1",
+        "ssl", "ssl-reqd", "time-cond", "local-port", "ech",
+        "service-name", "login-options", "mail-auth",
+        "socks5", "socks5-hostname", "socks5-basic", "socks5-gssapi",
+        "proxy-cacert", "proxy-cert", "proxy-key", "noproxy",
+        "haproxy-protocol", "proto", "proto-redir", "proto-default",
+    }
+    # 必带值长选项（无值旗标 tlsv1.2/remote-name/create-dirs 等
+    # 与可选值选项不在此列，绝不跳过下一个 token）
     arg_longs = {
         "header", "user-agent", "user", "referer", "cookie", "proxy",
         "interface", "resolve", "connect-to", "max-time",
@@ -1857,72 +2438,67 @@ def _classify_curl(rest):
         "keepalive-time", "expect100-timeout", "max-redirs",
         "retry-delay", "retry-max-time", "dns-servers",
         "unix-socket", "abstract-unix-socket", "tls-max",
-        "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3", "ciphers",
-        "tls13-ciphers", "pinnedpubkey", "cert-type", "key-type",
-        "pass", "engine", "oauth2-bearer", "aws-sigv4", "noproxy",
-        "socks5", "socks5-hostname", "preproxy", "proxy-cacert",
-        "proxy-cert", "proxy-key", "proxy-tlsv1", "service-name",
+        "ciphers", "tls13-ciphers", "pinnedpubkey", "cert-type",
+        "key-type", "pass", "engine", "oauth2-bearer", "aws-sigv4",
+        "noproxy", "socks5", "socks5-hostname", "preproxy",
+        "proxy-cacert", "proxy-cert", "proxy-key", "service-name",
         "delegation", "krb", "login-options", "mail-auth",
         "ftp-port", "ftp-account", "ftp-alternative-to-user",
         "ftp-method", "ftp-ssl-ccc-mode", "tftp-blksize",
-        "tftp-no-options", "resolve", "connect-timeout",
-        "happy-eyeballs-timeout-ms", "max-filesize", "speed-limit",
-        "limit-rate", "upload-file", "data-binary", "data-raw",
-        "data-urlencode", "data-ascii", "form-string", "form-escape",
-        "json", "quote", "config", "libcurl", "trace", "trace-ascii",
-        "dump-header", "cookie-jar", "output", "output-dir",
-        "remote-name", "remote-name-all", "create-dirs", "etag-save",
+        "happy-eyeballs-timeout-ms", "max-filesize",
+        "upload-file", "data-binary", "data-raw", "data-urlencode",
+        "data-ascii", "form-string", "json", "quote", "config",
+        "libcurl", "trace", "trace-ascii", "dump-header",
+        "cookie-jar", "output", "output-dir", "etag-save",
         "alt-svc", "hsts", "mail-from", "mail-rcpt", "body-data",
-        "body-file", "post-data", "post-file", "ftp-create-dirs",
+        "body-file", "post-data", "post-file", "variable",
+        "expand-header", "expand-json", "expand-output",
+        "expand-url", "expand-variable", "url-query",
+        "request-target", "proto", "proto-redir", "proto-default",
+        "curves", "signature-hashes", "tlsauthtype", "ech",
+        "trace-config", "create-file-mode", "dns-interface",
+        "dns-ipv4-addr", "dns-ipv6-addr", "tcp-keepcnt",
+        "tcp-keepidle", "tcp-keepintvl", "https-proxy",
+        "socks5-gssapi-service", "parallel-max", "netrc-file",
+        "doh-url", "proxy-tls-max", "tls-max", "cert-status",
+        "retry-after", "ip-tos", "interface",
     }
-    # 长选项只认精确全名：--out=/tmp、--conf、--upload-fil 等缩写
-    # 会被 curl 展开执行，未知/缩写一律变更
-    if _unknown_long_token(rest, arg_longs | write_longs | {
-            "silent", "show-error", "fail", "fail-with-body",
-            "fail-early", "location", "location-trusted", "include",
-            "head", "verbose", "insecure", "http1.0", "http1.1",
-            "http2", "http2-prior-knowledge", "http3", "http3-only",
-            "compressed", "compressed-ssh", "ipv4", "ipv6",
-            "no-buffer", "progress-bar", "progress-meter",
-            "remote-time", "globoff", "path-as-is", "raw",
-            "ssl-reqd", "ssl", "anyauth", "basic", "digest",
-            "negotiate", "ntlm", "ntlm-wb", "proxy-anyauth",
-            "proxy-basic", "proxy-digest", "proxy-negotiate",
-            "proxy-ntlm", "proxy-insecure", "tlsauthtype",
-            "tcp-nodelay", "tcp-fastopen", "no-keepalive",
-            "retry-all-errors", "retry-connrefused", "parallel",
-            "parallel-immediate", "parallel-max", "next",
-            "disable", "disable-eprt", "disable-epsv", "eprt",
-            "epsv", "ftp-pasv", "ftp-skip-pasv-ip", "ftp-ssl",
-            "ftp-ssl-control", "ftp-ssl-reqd", "crlf", "use-ascii",
-            "append", "list-only", "no-clobber", "remote-header-name",
-            "junk-session-cookies", "location", "post301", "post302",
-            "post303", "proto", "proto-redir", "proto-default",
-            "curves", "signature-hashes", "cert-status",
-            "false-start", "no-alpn", "no-npn", "tls-earlydata",
-            "doh-insecure", "doh-cert-status", "ech", "help",
-            "version", "manual", "verbose", "trace-time",
-            "trace-ids", "trace-config", "styled-output",
-            "no-progress-meter", "no-styled-output", "clobber",
-            "create-file-mode", "variable", "expand-header",
-            "expand-json", "expand-output", "expand-url",
-            "expand-variable", "url-query", "get", "head",
-            "request-target", "suppress-connect-headers",
-            "proxy-http2", "http2", "https-proxy", "socks5-basic",
-            "socks5-gssapi", "socks5-gssapi-service",
-            "socks5-gssapi-nec", "haproxy-protocol", "interface",
-            "dns-interface", "dns-ipv4-addr", "dns-ipv6-addr",
-            "local-port", "tcp-keepcnt", "tcp-keepidle",
-            "tcp-keepintvl", "keepalive-time", "no-keepalive",
-            "expect100-timeout", "max-time", "connect-timeout",
-            "retry", "retry-delay", "retry-max-time", "range",
-            "time-cond", "limit-rate", "speed-limit", "speed-time",
-            "max-redirs", "max-filesize", "buffer", "no-buffer",
-            "write-out", "header", "user-agent", "user", "referer",
-            "cookie", "proxy", "interface", "resolve", "connect-to",
-            "cacert", "capath", "cert", "key", "request", "method",
-            "url", "form", "data"}):
+    flag_longs = {
+        "silent", "show-error", "fail", "fail-with-body",
+        "fail-early", "include", "head", "verbose", "http1.0",
+        "http1.1", "http2", "http2-prior-knowledge", "http3",
+        "http3-only", "compressed", "compressed-ssh", "ipv4",
+        "ipv6", "no-buffer", "progress-bar", "progress-meter",
+        "remote-time", "globoff", "path-as-is", "raw", "basic",
+        "digest", "proxy-anyauth", "proxy-basic", "proxy-digest",
+        "proxy-negotiate", "proxy-ntlm", "tcp-nodelay",
+        "tcp-fastopen", "no-keepalive", "retry-all-errors",
+        "retry-connrefused", "disable", "disable-eprt",
+        "disable-epsv", "eprt", "epsv", "ftp-pasv",
+        "ftp-skip-pasv-ip", "ftp-ssl", "ftp-ssl-control",
+        "ftp-ssl-reqd", "crlf", "use-ascii", "append", "list-only",
+        "no-clobber", "clobber", "junk-session-cookies", "post301",
+        "post302", "post303", "cert-status", "false-start",
+        "no-alpn", "no-npn", "tls-earlydata", "doh-cert-status",
+        "help", "version", "manual", "trace-time", "trace-ids",
+        "styled-output", "no-progress-meter", "no-styled-output",
+        "get", "suppress-connect-headers", "proxy-http2",
+        "socks5-gssapi-nec", "buffer", "form-escape", "tlsv1",
+        "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3", "proxy-tlsv1",
+        "tftp-no-options", "remote-name", "remote-name-all",
+        "create-dirs", "ftp-create-dirs", "location",
+        "location-trusted", "insecure", "proxy-insecure",
+        "doh-insecure", "negotiate", "ntlm", "ntlm-wb", "anyauth",
+        "netrc", "netrc-optional", "ssl", "ssl-reqd", "next",
+        "parallel", "parallel-immediate", "remote-header-name",
+        "haproxy-protocol",
+    }
+    if _unknown_long_token(rest, arg_longs | write_longs
+                           | semantic_longs | flag_longs):
         return _change("medium", "curl 未识别/缩写长选项，保守按变更")
+    globoff = any(t in ("-g", "--globoff") or
+                  (t.startswith("-") and not t.startswith("--")
+                   and "g" in t[1:]) for t in rest)
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -1941,13 +2517,28 @@ def _classify_curl(rest):
             if name == "dump-header" and value == "-":
                 i += 1 if "=" in token else 2
                 continue
+            if name == "write-out" and value.startswith("@"):
+                return _change("medium", "curl -w @file 读本地文件")
+            if name == "header" and value.startswith("@"):
+                return _change("medium", "curl --header @file 读本地文件")
+            if name == "url-query" and "@" in value:
+                return _change("medium",
+                               "curl --url-query @file 读本地文件")
+            if name in semantic_longs or name.startswith(
+                    ("proxy-", "ftp-", "tftp-", "socks", "doh-")):
+                return _change(
+                    "medium",
+                    f"curl --{name} 切换目标/信任根/凭据语义，"
+                    "保守按变更走审批")
             if name in write_longs or name.startswith(("data", "form")):
-                return _change("medium", "curl 写文件/写请求")
+                return _change("medium", "curl 写文件/写请求/变量展开")
+            if name == "url":
+                issue = _url_issue(value) if not globoff else None
+                if issue:
+                    return _change("medium", f"curl {issue}，保守按变更")
             i += 2 if ("=" not in token and name in arg_longs) else 1
             continue
         if token.startswith("-") and token != "-":
-            # 短旗标簇：-so file、-sX POST、-oFILE 都要逐字符看；
-            # 带值旗标吞掉簇内剩余或下一个 token
             arg_taking = set("AbcCDeEFHKoQrTuUwxXyYz")
             consumed_next = False
             for pos, ch in enumerate(token[1:]):
@@ -1976,75 +2567,127 @@ def _classify_curl(rest):
                         return _change("medium", "curl 写文件/写请求")
                     consumed_next = not tail
                     break
+                if ch in "LknEubxUp":
+                    return _change(
+                        "medium",
+                        f"curl -{ch} 重定向/信任根/凭据/代理语义，"
+                        "保守按变更走审批")
+                if ch == "Z":
+                    return _change("medium",
+                                   "curl --parallel 放大请求数")
+                if ch in "123":
+                    return _change("medium",
+                                   "curl 降级 TLS/SSL 版本，保守按变更")
+                if ch == "w" and value.startswith("@"):
+                    return _change("medium", "curl -w @file 读本地文件")
+                if ch == "H" and value.startswith("@"):
+                    return _change("medium",
+                                   "curl -H @file 读本地文件")
                 if ch in arg_taking:
                     consumed_next = not tail
                     break
             i += 2 if consumed_next else 1
             continue
+        # 位置参数即 URL
+        if not globoff:
+            issue = _url_issue(token)
+            if issue:
+                return _change("medium", f"curl {issue}，保守按变更")
         i += 1
     return _readonly("HTTP 只读请求")
 
 
 def _classify_wget(rest):
-    if _unknown_long_token(rest, {
-            "post-data", "post-file", "body-data", "body-file",
-            "save-cookies", "output-file", "append-output",
-            "save-headers", "method", "output-document", "spider",
-            "recursive", "mirror", "page-requisites", "convert-links",
-            "input-file", "execute", "config", "no-config", "header",
-            "user-agent", "user", "password", "timeout", "tries",
-            "wait", "waitretry", "random-wait", "directory-prefix",
-            "load-cookies", "keep-session-cookies", "bind-address",
-            "limit-rate", "quota", "no-dns-cache",
-            "restrict-file-names", "ignore-case", "accept", "reject",
-            "domains", "exclude-domains", "follow-ftp", "follow-tags",
-            "ignore-tags", "relative", "no-parent",
-            "no-host-directories", "cut-dirs", "no-directories",
-            "protocol-directories", "auth-no-challenge",
-            "no-http-keep-alive", "no-cache", "no-cookies",
-            "max-redirect", "retry-connrefused", "ciphers",
-            "secure-protocol", "certificate", "private-key",
-            "ca-certificate", "ca-directory", "random-file",
-            "egd-file", "inet4-only", "inet6-only", "prefer-family",
-            "family", "dns-timeout", "connect-timeout", "read-timeout",
-            "quiet", "verbose", "debug", "help", "version",
-            "no-clobber", "continue", "timestamping", "server-response",
-            "content-disposition", "no-check-certificate",
-            "ask-password", "http-user", "http-password",
-            "proxy-user", "proxy-password", "proxy", "no-proxy",
-            "use-proxy", "base", "force-html", "level", "span-hosts",
-            "include-directories", "exclude-directories",
-            "accept-regex", "reject-regex", "regex-type",
-            "no-iri", "local-encoding", "remote-encoding",
-            "unlink", "keep-badhash", "no-remove-listing",
-            "preserve-permissions", "retr-symlinks", "max-threads",
-            "chunk-size", "start-pos", "report-speed", "xattr",
-            "no-xattr", "hsts-file", "no-hsts", "warc-file",
-            "warc-header", "warc-max-size", "warc-cdx",
-            "warc-dedup", "no-warc-compression", "warc-tempdir",
-            "warc-cdx-dedup", "metalink-over-http",
-            "metalink-index", "preferred-location",
-            "trust-server-names", "content-on-error",
-            "auth-no-challenge", "no-http-keep-alive"}):
+    """wget 逐参数语义分类：只 -O- 输出 stdout 或 --spider 的
+    普通 HTTP(S) GET 只读；目标切换/信任根/凭据（proxy/
+    bind-address/certificate/private-key/ca-*/no-check-
+    certificate/load-cookies/user/password）、写文件/写请求、
+    非 HTTP 协议、元数据地址一律判变更。带值表逐项核对，
+    无值/可选值旗标不吞下一个 token。"""
+    write_longs = {
+        "post-data", "post-file", "body-data", "body-file",
+        "save-cookies", "output-file", "append-output",
+        "save-headers", "execute", "config", "hsts-file",
+        "warc-file", "warc-header", "warc-max-size", "warc-cdx",
+        "warc-dedup", "warc-tempdir", "warc-cdx-dedup",
+        "recursive", "mirror", "page-requisites", "convert-links",
+        "input-file", "directory-prefix", "metalink-over-http",
+        "metalink-index", "preferred-location",
+    }
+    semantic_longs = {
+        "load-cookies", "certificate", "private-key",
+        "ca-certificate", "ca-directory", "no-check-certificate",
+        "proxy", "bind-address", "user", "password", "http-user",
+        "http-password", "proxy-user", "proxy-password",
+        "ask-password", "certificate-type", "private-key-type",
+        "ciphers", "random-file", "egd-file", "base",
+        "secure-protocol", "auth-no-challenge",
+    }
+    arg_longs = {
+        "post-data", "post-file", "body-data", "body-file",
+        "save-cookies", "output-file", "append-output",
+        "save-headers", "method", "output-document", "input-file",
+        "execute", "config", "header", "user-agent", "user",
+        "password", "timeout", "tries", "wait", "waitretry",
+        "directory-prefix", "load-cookies", "bind-address",
+        "limit-rate", "quota", "accept", "reject", "domains",
+        "exclude-domains", "follow-tags", "ignore-tags",
+        "cut-dirs", "max-redirect", "ciphers", "secure-protocol",
+        "certificate", "private-key", "ca-certificate",
+        "ca-directory", "random-file", "egd-file", "prefer-family",
+        "family", "dns-timeout", "connect-timeout", "read-timeout",
+        "proxy", "http-user", "http-password", "proxy-user",
+        "proxy-password", "base", "level", "include-directories",
+        "exclude-directories", "accept-regex", "reject-regex",
+        "regex-type", "local-encoding", "remote-encoding",
+        "max-threads", "chunk-size", "start-pos", "report-speed",
+        "hsts-file", "warc-file", "warc-header", "warc-max-size",
+        "warc-tempdir", "preferred-location", "certificate-type",
+        "private-key-type", "restrict-file-names",
+    }
+    flag_longs = {
+        "spider", "recursive", "mirror", "page-requisites",
+        "convert-links", "no-config", "random-wait",
+        "keep-session-cookies", "no-dns-cache", "ignore-case",
+        "follow-ftp", "relative", "no-parent", "no-host-directories",
+        "cut-dirs", "no-directories", "protocol-directories",
+        "auth-no-challenge", "no-http-keep-alive", "no-cache",
+        "no-cookies", "retry-connrefused", "inet4-only",
+        "inet6-only", "quiet", "verbose", "debug", "help",
+        "version", "no-clobber", "continue", "timestamping",
+        "server-response", "content-disposition",
+        "no-check-certificate", "ask-password", "no-proxy",
+        "use-proxy", "force-html", "span-hosts", "no-iri",
+        "unlink", "keep-badhash", "no-remove-listing",
+        "preserve-permissions", "retr-symlinks", "xattr",
+        "no-xattr", "no-hsts", "no-warc-compression",
+        "trust-server-names", "content-on-error",
+    }
+    if _unknown_long_token(rest, arg_longs | write_longs
+                           | semantic_longs | flag_longs):
         return _change("medium", "wget 未识别/缩写长选项，保守按变更")
     stdout = False
     spider = False
     i = 0
-    arg_shorts = set("OoaPiBe lwtTU".replace(" ", ""))
+    arg_shorts = set("OoaPiBelwtTU")
     while i < len(rest):
         token = rest[i]
         if token.startswith("--"):
             name = _long_name(token)
             value = token.split("=", 1)[1] if "=" in token else (
                 rest[i + 1] if i + 1 < len(rest) else "")
-            if name in ("post-data", "post-file", "body-data",
-                        "body-file", "save-cookies", "output-file",
-                        "append-output", "save-headers", "execute",
-                        "config", "hsts-file", "warc-file"):
-                # --execute 注入 wgetrc 命令（output_document/
-                # post_data 等），--config 读任意配置文件同理
+            if name in semantic_longs:
+                if name == "secure-protocol" and value.upper() in (
+                        "TLSV1_2", "TLSV1_3", "AUTO"):
+                    i += 1 if "=" in token else 2
+                    continue
+                return _change(
+                    "medium",
+                    f"wget --{name} 切换目标/信任根/凭据语义，"
+                    "保守按变更走审批")
+            if name in write_longs:
                 return _change("medium",
-                               "wget 写请求/写文件/注入配置")
+                               "wget 写请求/写文件/注入配置/递归下载")
             if name == "method":
                 if value.upper() not in ("GET", "HEAD"):
                     return _change("medium", "HTTP 写请求")
@@ -2058,13 +2701,9 @@ def _classify_wget(rest):
                 return _change("low", "下载文件到磁盘")
             if name == "spider":
                 spider = True
-            if name in ("recursive", "mirror", "page-requisites",
-                        "convert-links", "input-file"):
-                return _change("low", "下载文件到磁盘")
-            i += 2 if ("=" not in token and name in (
-                "header", "user-agent", "user", "password", "timeout",
-                "tries", "wait", "directory-prefix", "load-cookies",
-                "bind-address", "limit-rate", "execute")) else 1
+            if name == "tries" and value == "0":
+                return _change("medium", "wget --tries=0 无限重试")
+            i += 2 if ("=" not in token and name in arg_longs) else 1
             continue
         if token.startswith("-") and token != "-":
             consumed_next = False
@@ -2086,15 +2725,25 @@ def _classify_wget(rest):
                     return _change("medium", "wget 日志写文件")
                 if ch in "rmpk":
                     return _change("low", "下载文件到磁盘")
+                if ch in "iBP":
+                    return _change(
+                        "medium",
+                        f"wget -{ch} 输入文件/目标切换，保守按变更")
+                if ch == "t" and value == "0":
+                    return _change("medium", "wget -t 0 无限重试")
                 if ch in arg_shorts:
                     consumed_next = not tail
                     break
             i += 2 if consumed_next else 1
             continue
+        issue = _url_issue(token)
+        if issue:
+            return _change("medium", f"wget {issue}，保守按变更")
         i += 1
     if stdout or spider:
         return _readonly("HTTP 只读请求")
     return _change("low", "下载文件到磁盘")
+
 
 
 def _classify_git(rest):
@@ -2110,12 +2759,20 @@ def _classify_git(rest):
                 token.startswith("--exec-path="):
             return _change("medium",
                            "git --exec-path 可执行植入的子命令程序")
-        if token in ("-C", "--git-dir", "--work-tree", "--namespace",
-                     "--super-prefix"):
+        if token in ("-C", "--git-dir", "--work-tree") or \
+                token.startswith(("-C", "--git-dir=", "--work-tree=",
+                                  "--config-env")) and token != "-C" \
+                or token == "--config-env":
+            # 任意仓库的 .git/config 可藏 fsmonitor/外部 diff/
+            # pager/凭据助手，status/diff/log 都会触发执行面；
+            # -C/--git-dir/--work-tree 切到任意仓库一律走审批
+            return _change("medium",
+                           "git -C/--git-dir 切任意仓库（仓库配置可"
+                           "注入 fsmonitor/外部 diff 执行），保守按变更")
+        if token in ("--namespace", "--super-prefix"):
             i += 2
             continue
-        if token.startswith(("--git-dir=", "--work-tree=",
-                             "--namespace=")) or \
+        if token.startswith("--namespace=") or \
                 token in ("--bare", "--no-pager", "--literal-pathspecs",
                           "--glob-pathspecs", "--noglob-pathspecs",
                           "--icase-pathspecs", "--no-optional-locks"):
@@ -2146,6 +2803,11 @@ def _classify_git(rest):
                         "open-files-in-pager")):
                 return _change("medium",
                                "git 写长选项缩写形态，保守按变更")
+    if sub == "cat-file" and any(
+            t.startswith(("--batch", "--batch-check",
+                          "--batch-command")) for t in args):
+        return _change("medium", "git cat-file --batch 从 stdin "
+                                 "持续读不退出，保守按变更")
     if sub in ("status", "rev-parse", "ls-files", "ls-tree", "cat-file",
                "describe", "merge-base", "name-rev", "for-each-ref",
                "show-ref", "count-objects", "check-ignore",
@@ -2191,7 +2853,11 @@ def _classify_git(rest):
         positionals = [t for t in args if not t.startswith("-")]
         if not positionals:
             return _readonly("git remote 只读子命令")
-        if positionals[0] in ("show", "get-url"):
+        if positionals[0] == "show":
+            # remote show 联系远端（ls-remote）并可能触发凭据助手
+            return _change("medium", "git remote show 联系远端/"
+                                     "触发凭据助手，保守按变更")
+        if positionals[0] in ("get-url",):
             return _readonly("git remote 只读子命令")
         return _change("medium", "git remote 变更远端配置")
     if sub == "config":
@@ -2206,6 +2872,9 @@ def _classify_git(rest):
                 "expiry-date", "color", "help"}):
             return _change("medium",
                            "git config 未识别/缩写长选项，保守按变更")
+        if _has_long(args, {"file", "blob"}):
+            return _change("medium", "git config --file/--blob "
+                                     "读任意配置文件，保守按变更")
         # 写选项优先于查询选项（--list --edit 不能按查询放行）
         if _has_long(args, {"unset", "unset-all", "add",
                             "replace-all", "edit", "rename-section",
@@ -2341,7 +3010,8 @@ _TOOL_READONLY_ARG_LONGS = {
     "docker": {"format", "filter", "all", "quiet", "no-trunc", "size",
                "latest", "last", "since", "until", "timestamps",
                "follow", "details", "tail", "type", "digests",
-               "tree", "verbose", "help", "no-trunc", "dangling"},
+               "tree", "verbose", "help", "no-trunc", "dangling",
+               "no-stream"},
     "systemctl": {"lines", "output", "since", "until", "no-pager",
                   "full", "all", "type", "state", "property",
                   "value", "plain", "no-legend", "recursive",
@@ -2407,6 +3077,22 @@ def _classify_subcommand_tool(verb, rest):
                 "medium",
                 f"{verb} --{_long_name(token)} 切换目标/身份或写文件，"
                 "保守按变更走审批")
+    # 目标切换短选项在子命令后同样拦截（systemctl status docker
+    # -H otherhost 的 getopt 置换、kubectl get pods -s server）
+    _target_shorts = {"docker": "H", "systemctl": "HM",
+                      "kubectl": "s"}.get(verb, "")
+    if _target_shorts:
+        for token in rest:
+            if re.fullmatch(r"-[%s].*" % _target_shorts, token):
+                return _change(
+                    "medium",
+                    f"{verb} {token} 切换目标/身份，保守按变更")
+    if verb == "docker" and any(
+            t.startswith("--") and _long_name(t) in (
+                "tls", "tlsverify", "tlscacert", "tlscert", "tlskey")
+            for t in rest):
+        return _change("medium", "docker TLS 信任根/凭据选项，"
+                                 "保守按变更走审批")
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -2460,12 +3146,32 @@ def _classify_subcommand_tool(verb, rest):
                 "medium",
                 f"{verb} {sub} 未识别/缩写长选项，保守按变更")
     if verb == "kubectl" and sub == "config":
+        if _has_long(args, {"raw"}):
+            return _change("medium", "kubectl config view --raw "
+                                     "输出未脱敏凭据，保守按变更")
         positionals = [t for t in args if not t.startswith("-")]
         if positionals and positionals[0] in (
                 "view", "current-context", "get-contexts",
                 "get-clusters", "get-users"):
             return _readonly("kubectl config 查询")
         return _change("medium", "kubectl config 变更配置")
+    if verb == "kubectl" and sub in ("get", "describe"):
+        if _has_long(args, {"raw", "filename", "kustomize"}):
+            return _change("medium", "kubectl get --raw/-f 读本地"
+                                     "文件或原始 API，保守按变更")
+        for token in args:
+            if re.fullmatch(r"-[a-zA-Z]*[fkK].*", token) and \
+                    not token.startswith("--"):
+                return _change("medium", "kubectl get -f/-k 读本地"
+                                         "文件，保守按变更")
+        positionals = [t for t in args if not t.startswith("-")]
+        if positionals and positionals[0].split("/")[0].lower() in (
+                "secret", "secrets"):
+            return _change("medium", "kubectl 读取 Secret 凭据，"
+                                     "保守按变更走审批")
+    if verb == "systemctl" and sub == "show-environment":
+        return _change("medium", "systemctl show-environment 输出"
+                                 "环境变量（可能含凭据），保守按变更")
     if verb == "kubectl" and sub == "auth":
         positionals = [t for t in args if not t.startswith("-")]
         if positionals and positionals[0] == "can-i":
@@ -2637,6 +3343,24 @@ def _classify_ping(rest):
     return _readonly("ping 探测")
 
 
+def _classify_dns(verb, rest):
+    """dig/host/nslookup：AXFR/IXFR 区域传输、host -l 列全区
+    是整区数据外带，判变更；普通解析查询只读。"""
+    upper = [t.upper() for t in rest]
+    if any(t in ("AXFR", "IXFR") or t.endswith("=AXFR")
+           or t.endswith("=IXFR") for t in upper):
+        return _change("medium", f"{verb} 区域传输 AXFR/IXFR，"
+                                 "保守按变更走审批")
+    if verb == "host":
+        _, _, chars = _split_args(rest, short_arg_taking=set("tWc"))
+        if "l" in chars:
+            return _change("medium", "host -l 列出全区（区域传输），"
+                                     "保守按变更走审批")
+    if verb == "dig" and any(t in ("+trace",) for t in rest):
+        return _readonly("dig 查询")
+    return _readonly(f"{verb} DNS 查询")
+
+
 def _classify_df(rest):
     if _unknown_long_token(rest, {
             "sync", "help", "version", "human-readable", "si",
@@ -2688,7 +3412,136 @@ _SPECIAL_VERBS = {
     "curl": _classify_curl,
     "wget": _classify_wget,
     "git": _classify_git,
+    "dig": lambda rest: _classify_dns("dig", rest),
+    "host": lambda rest: _classify_dns("host", rest),
+    "nslookup": lambda rest: _classify_dns("nslookup", rest),
 }
+
+
+_PURE_OUTPUT_VERBS = {"echo", "printf", "test", "[", "[[", "true",
+                      "false", ":", "pwd", "whoami"}
+
+_SENSITIVE_PATH_RES = (
+    re.compile(r"(?:^|/)\.ssh(?:/|$|/(?:id_[^/]+|[^/]+\.(?:pem|key))$)"),
+    re.compile(r"(?:^|/)\.gnupg/"),
+    re.compile(r"(?:^|/)\.aws/credentials$"),
+    re.compile(r"(?:^|/)\.kube/config$"),
+    re.compile(r"(?:^|/)\.docker/config\.json$"),
+    re.compile(r"^/etc/(?:shadow|gshadow)$"),
+    re.compile(r"^/etc/ssl/private/"),
+    re.compile(r"^/proc/[^/]+/environ$"),
+    re.compile(r"(?:^|/)\.(?:netrc|pgpass)$"),
+    re.compile(r"/[^/]+\.(?:pem|key|kdbx)$"),
+    re.compile(r"(?:^|/)credentials$"),
+)
+
+
+def _sensitive_path(token: str) -> bool:
+    """私钥/影子口令/凭据文件/environ 类敏感读面（与 RouterOS
+    show-sensitive 同口径：读也要走审批，普通文件读保持只读）。
+    只认路径形态（含 / 或 ~），grep 的纯词 pattern 不误伤；
+    .env 须带目录或 ~ 前缀。"""
+    value = token.split("=", 1)[1] if "=" in token and \
+        token.split("=", 1)[0].startswith("-") else token
+    if "/" not in value and not value.startswith("~"):
+        return False
+    if re.search(r"(?:^|/)\.env(?:\.[^/]+)?$", value):
+        return True
+    return any(pattern.search(value)
+               for pattern in _SENSITIVE_PATH_RES)
+
+
+def _timeout_bounded_seconds(segment: str):
+    """段首 timeout N 包装的限时秒数（无包装返回 None）。"""
+    m = re.match(
+        r"\s*timeout\s+(?:-\S+\s+)*?(\d+(?:\.\d+)?)([smhd]?)\b",
+        segment)
+    if not m:
+        return None
+    factor = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+    return float(m.group(1)) * factor[m.group(2)]
+
+
+def _hang_issue(verb: str, rest) -> str | None:
+    """挂死形态：follow/watch/无界间隔/长 sleep/无 -c ping 等。
+
+    只读通道靠超时杀进程会留下半截状态与假失败，这类形态判
+    变更走审批（审批执行带超时与进度）；timeout 限时包装的
+    由调用方豁免。正常巡检（journalctl -n、docker logs --tail、
+    docker stats --no-stream、vmstat 1 5、ping -c 3）不误伤。"""
+    longs = {_long_name(t) for t in rest if t.startswith("--")}
+    clusters = [t[1:] for t in rest
+                if t.startswith("-") and not t.startswith("--")
+                and t != "-"]
+    def has_short(ch, arg_taking=""):
+        for cluster in clusters:
+            for pos, c in enumerate(cluster):
+                if c == ch:
+                    return True
+                if c in arg_taking:
+                    break
+        return False
+    if verb == "tail" and (has_short("f", "nc") or has_short("F", "nc")
+                           or "follow" in longs):
+        return "tail -f 持续跟随不退出"
+    if verb == "journalctl" and (has_short("f", "ungptFoDSUMD")
+                                 or "follow" in longs):
+        return "journalctl -f 持续跟随不退出"
+    if verb == "dmesg" and (has_short("w", "lsFn")
+                            or longs & {"follow", "follow-new"}):
+        return "dmesg -w 持续跟随不退出"
+    if verb == "sleep":
+        total = 0.0
+        for token in rest:
+            if token.startswith("-"):
+                continue
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", token)
+            if token in ("infinity", "inf"):
+                return "sleep infinity 不退出"
+            if m:
+                total += float(m.group(1)) * {
+                    "": 1, "s": 1, "m": 60, "h": 3600,
+                    "d": 86400}[m.group(2)]
+        if total > 30:
+            return f"sleep {total:.0f} 秒长等待"
+    if verb in ("ping", "ping6"):
+        count = None
+        for idx, token in enumerate(rest):
+            if token in ("-c", "--count") and idx + 1 < len(rest):
+                count = rest[idx + 1]
+            elif token.startswith("--count="):
+                count = token.split("=", 1)[1]
+            elif re.fullmatch(r"-[a-zA-Z]*c\d+", token):
+                count = re.search(r"c(\d+)$", token).group(1)
+        if count is None and not ({"deadline"} & longs
+                                  or has_short("w", "cisWIMptQSlTFN")):
+            return "ping 无 -c/--deadline 持续发包不退出"
+        if count is not None and count.isdigit() and int(count) > 100:
+            return f"ping -c {count} 包数过大"
+    if verb in ("vmstat", "iostat", "mpstat", "sar"):
+        positionals = [t for t in rest if not t.startswith("-")
+                       and re.fullmatch(r"\d+(?:\.\d+)?", t)]
+        if len(positionals) == 1:
+            return f"{verb} 只给间隔不给次数，持续采样不退出"
+    if verb == "docker":
+        positionals = [t for t in rest if not t.startswith("-")]
+        sub = positionals[0] if positionals else ""
+        if sub == "logs" and (has_short("f", "") or "follow" in longs):
+            return "docker logs -f 持续跟随不退出"
+        if sub == "stats" and "no-stream" not in longs:
+            return "docker stats 无 --no-stream 持续刷新不退出"
+        if sub == "events":
+            return "docker events 持续监听不退出"
+    if verb == "kubectl":
+        if longs & {"watch", "watch-only"} or has_short("w", "nso"):
+            return "kubectl --watch 持续监听不退出"
+        positionals = [t for t in rest if not t.startswith("-")]
+        if positionals and positionals[0] == "logs" and \
+                (has_short("f", "nc") or "follow" in longs):
+            return "kubectl logs -f 持续跟随不退出"
+    if verb == "systemctl" and "follow" in longs:
+        return "systemctl --follow 持续跟随不退出"
+    return None
 
 
 def _classify_segment(segment: str) -> dict:
@@ -2720,16 +3573,80 @@ def _classify_segment(segment: str) -> dict:
             "medium", f"路径型命令 {verb_token}，保守按变更走审批"))
         return _worst(candidates)
     verb = verb_token
+    # 危险展开（算术递归求值/赋值/间接/@ 变换）与动词无关：
+    # echo/printf/test 不豁免，展开阶段即执行或改状态。
+    for issue in _expansion_issues(seg):
+        candidates.append(_change("high", f"含{issue}，保守按变更走审批"))
+        break
     # 未解析变量展开一律判变更走审批（展开值可能变成写选项/额外
-    # 参数，如 A=-delete; find /tmp $A）。纯输出/谓词动词豁免：
-    # echo/printf/test/[/[[ 只打印或判断，展开不产生写操作
-    # （echo $HOME 保持只读；ls $HOME 走审批，见报告说明）。
+    # 参数，如 A=-delete; find /tmp $A）。纯输出/谓词动词只豁免
+    # 普通展开（echo $HOME 保持只读；ls $HOME 走审批）。
     expansions = _variable_expansions(seg)
     if expansions and verb not in ("echo", "printf", "test", "[", "[["):
         candidates.append(_change(
             "medium",
             f"含未解析变量展开 {expansions[0]}，展开值无法核实，"
             "保守按变更走审批"))
+    # dash 开头 glob 可展开成写选项（find -*、find -[d]elete、
+    # curl -del*）：特判/子命令/白名单动词统一判变更；纯输出
+    # 动词参数只是文本，不误伤（echo -*、ls /tmp/*.log 保持）。
+    if verb not in _PURE_OUTPUT_VERBS:
+        for token in rest:
+            if re.match(r"^-{1,2}[^\s]*[*?\[]", token):
+                candidates.append(_change(
+                    "medium",
+                    f"参数 {token} 为 dash 开头 glob，展开后可能"
+                    "变成写选项，保守按变更走审批"))
+                break
+    # /dev/tcp、/dev/udp 打开即建网络连接（任意文件型动词参数）；
+    # 敏感读面（私钥/shadow/environ/凭据）与 RouterOS
+    # show-sensitive 同口径走审批；无限设备读挂死。
+    if verb not in _PURE_OUTPUT_VERBS:
+        for token in rest:
+            if "/dev/tcp/" in token or "/dev/udp/" in token:
+                candidates.append(_change(
+                    "high", "参数含 /dev/tcp|udp 打开即建网络连接，"
+                            "保守按变更走审批"))
+                break
+        for token in rest:
+            if _sensitive_path(token):
+                candidates.append(_change(
+                    "medium",
+                    f"读取敏感文件 {token}（私钥/口令/凭据/environ），"
+                    "保守按变更走审批"))
+                break
+        # head/tail 带 -c/-n 限量读无限设备有界，不误伤
+        bounded_read = verb in ("head", "tail") and any(
+            re.match(r"^-[a-zA-Z]*[cn]", t)
+            or t.startswith(("--bytes", "--lines")) for t in rest)
+        if not bounded_read:
+            for token in rest:
+                if token in ("/dev/zero", "/dev/urandom",
+                             "/dev/random", "/dev/full"):
+                    candidates.append(_change(
+                        "medium",
+                        f"读取无限设备 {token} 不退出，保守按变更走审批"))
+                    break
+    # 挂死形态（timeout 限时 ≤120 秒包装豁免）
+    bounded = _timeout_bounded_seconds(seg)
+    if bounded is None or bounded > 120:
+        hang = _hang_issue(verb, rest)
+        if hang:
+            candidates.append(_change(
+                "medium", f"{hang}，保守按变更走审批"
+                          "（或用 timeout 限时包装）"))
+    # printf -v 改 shell 变量（可改 PATH 影响后续段解析）
+    if verb == "printf" and any(
+            re.fullmatch(r"-[a-zA-Z]*v", t) or t == "-v"
+            for t in rest):
+        candidates.append(_change(
+            "medium", "printf -v 修改 shell 变量，保守按变更走审批"))
+    # test/[[ 算术比较对操作数做算术求值（递归执行面）
+    if verb in ("test", "[", "[[") and any(
+            t in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge")
+            for t in rest):
+        candidates.append(_change(
+            "high", "test 算术比较求值操作数，保守按变更走审批"))
     if verb in ("uniq", "xxd"):
         # glob/花括号展开可能变出第二个位置参数（uniq {in,out}、
         # uniq *、xxd * 的第二文件即写目标）；引号内字面量已掩码
@@ -2777,6 +3694,12 @@ def classify_host_command(command: str) -> dict:
         if label:
             return {"classification": "dangerous", "risk": "critical",
                     "reason": label, "blocked_label": label}
+    if len(text) > 16000:
+        # 超长命令分类成本与审批可读性闸门：判变更走审批
+        # （灾难级已在上方先行判定，不因超长降级）
+        return {"classification": "change", "risk": "medium",
+                "reason": "命令超长（>16000 字符），保守按变更走审批",
+                "blocked_label": ""}
     worst = _readonly("")
     for segment in segments:
         result = _classify_segment(segment)

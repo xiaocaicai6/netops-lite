@@ -2149,7 +2149,8 @@ class BenchmarkBody(BaseModel):
 @app.post("/api/clusters/{cluster_id}/service/benchmark")
 def cluster_service_benchmark(cluster_id: int, body: BenchmarkBody,
                               request: Request):
-    sess = current_session(request)
+    # 测速是真实加压，只验登录不够，必须管理员
+    sess = require_admin(request)
     from . import cluster_ops
     return _target_call(cluster_ops.service_benchmark, cluster_id,
                         fernet_key=sess.get("fernet_key"),

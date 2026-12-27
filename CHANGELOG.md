@@ -2,6 +2,122 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.0.4] - 2026-12-27
+
+安全加固修复版（v3.0.3 推送后对抗审计 31 组问题 + 独立审计
+第二轮新发现，一次修全；按根因/语义类修复，不逐 payload
+打补丁。薄 harness、厚模型、无配方清单、审批后再执行、
+任何一轮不许空气泡口径不变。只读直达必须真只读，拿不准
+判变更走审批（可见可改），仅灾难级硬拦；正常巡检不误伤。）
+
+### 修复
+
+- **审批所见=分类=执行（防诱饵骗批）**：事务 action 按 kind
+  字段白名单校验，host_command 带 commands、device_sequence
+  同时带 command/commands、file_transfer 带 command、未知字段
+  （params 等）、stage/payload 未知字段一律拒绝建单；
+  verification/rollback 同口径。分类与执行共用规范命令选择。
+  前端审批卡/确认框列全动作/验证/回退，高风险行折叠时保持
+  可见。NaN/Inf、超大整数、非字符串 command、超大 target_id
+  结构化拒绝不 500；落库 JSON 清洗 NaN/Inf。expect_regex
+  限长并拒嵌套量词/反向引用、只搜输出前段，防 ReDoS。
+- **回退提案门禁**：持锁串行查唯一性，pending/executing/
+  未执行原单不得生成回退，已有 pending/partial/executing
+  或 executed 回退单拒绝重复；并发只建一张。
+- **目标快照补全**：设备快照含 Console 帧格式
+  （data_bits/parity/stop_bits）与强制改密新密码指纹，集群
+  成员含 key_path、交换机含连接参数，批准后改台账执行前
+  比对拦截。target_interface 换行/控制字符拒绝建单。
+- **file_transfer**：rsync 远程规格（host:path、user@host、
+  rsync://）与相对路径拒绝建单，来源绑定台账；敏感目标
+  （/etc、/root、.ssh、shadow、.pem/.key 等）抬高风险。
+- **http_check/测速**：元数据地址整数/十六进制/八进制形态
+  解码后拒绝；直接 API 测速改管理员门禁。测速加物理合理性
+  上限（单流 5000 tok/s、聚合按并发）与重复样本判定，
+  并发全同回复/瞬时虚高吞吐判无效不报 tok/s。
+- **bash 展开语义整体建模**：算术递归求值面（$((x))、$[x]、
+  ${x:y:1}/${x:0:y} 子串算术、${a[@]:y:1}、${a[y]}、
+  ${#a[y]}）、@ 变换（${x@P}）、间接展开 ${!x}、参数赋值
+  ${VAR:=…}/${VAR=…}、内嵌展开递归，echo/printf/test 不
+  豁免；printf -v、test 算术比较判变更。纯数字子串/长度/
+  普通展开与 $((1+2)) 保持只读。ANSI-C 引号 $'-delete'
+  解码、未引号花括号展开 -{delete,print} 按真实选项判定，
+  引号内不展开。超长命令（>16000 字符）判变更走审批，
+  灾难级先行判定不降级，分类耗时有界。
+- **awk**：间接函数调用 @f(...) 判变更；--lint 值可选仅
+  = 形态，不再误吞 -f 脚本文件。
+- **curl/wget 语义收口**：逐项核对选项带值表，无值旗标
+  （--tlsv1.0/1.1/1.2/1.3 等）不再吞下一 token 写选项。
+  目标切换/信任根/凭据语义判变更：proxy/resolve/connect-to/
+  interface/dns-servers、元数据直达（含整数形态）、-L、-k、
+  cacert/capath/cert/key/-E、engine、krb/delegation/
+  negotiate/ntlm、-w @file、--variable/--expand-*、非
+  http/https 协议、Unix socket、URL glob、--parallel；
+  wget load-cookies/certificate/private-key/ca-certificate/
+  no-check-certificate/proxy/bind-address 同口径。本地健康
+  检查 curl -s http://127.0.0.1:8000/v1/models、
+  wget -qO- http://127.0.0.1/health 保持只读。
+- **dash glob 伪装写选项**：所有特判动词（find/curl/ss/
+  sysctl/sort/wget/nvidia-smi/journalctl/dmesg 等）dash
+  开头 glob（-*、-[d]elete、-del*）统一判变更。
+- **环境变量语义类**：按加载代码/插件、写文件（*_FILE/
+  KEYLOG）、读凭据（NETRC/credentials）、切换配置/目标、
+  注入命令建模，SSLKEYLOGFILE/NETRC/LOCALE_ARCHIVE/
+  UCX_MODULE_DIR/OMPI_MCA_*_path/CUDA_INJECTION64_PATH/
+  NCCL_NET_PLUGIN/OPENSSL_MODULES 等判变更；
+  LC_ALL/TZ/CUDA_VISIBLE_DEVICES 保持只读。
+- **kubectl/git/systemctl/docker 敏感面**：kubectl config
+  view --raw、get --raw、get -f 本地文件、get secrets 判
+  变更；git -C/--git-dir 切任意仓库、git remote show、
+  git config --file 判变更；子命令后目标切换短选项
+  （systemctl status docker -H otherhost 等）任意位置拦截。
+- **网络直连与 DNS**：/dev/tcp、/dev/udp 任意动词参数判
+  变更；dig/host/nslookup AXFR/IXFR、host -l 判变更。
+- **挂死形态**：tail -f、docker logs -f、docker stats 无
+  --no-stream、kubectl --watch、journalctl -f、dmesg -w、
+  长 sleep、ping 无 -c、vmstat 等间隔模式、cat /dev/zero、
+  git cat-file --batch、ip monitor、nvidia-smi -l 判变更；
+  timeout 限时包装、ping -c、vmstat 带次数保持只读。
+- **敏感读面**：私钥（~/.ssh/）、影子口令、environ、
+  .aws/credentials、.kube/config 等判走审批，与 RouterOS
+  show-sensitive 同口径；普通文件读保持只读。
+- **fabric GID 绑定**：GID 本体与 fabric IP 比对（fe80::1、
+  2001:db8::1 等非 IPv4 映射形态不放行），十六进制 IPv4
+  映射 GID 解码；GID 绑 HCA 并做命名归一
+  （rocep1s0f0 与 rocnp1s0f0np0 同核匹配），未知 HCA 判
+  crit；双节点同 fabric IP 不再全 ok。
+- **输出 sanity 新塌缩形态**：句中计数器、长文尾部 token
+  塌缩、后缀周期重复判失败，正常清单/长文不误杀。
+- **RouterOS**：show-sensitive 任意菜单、凭据菜单 print
+  （ppp/secret、snmp/community 等）判非只读；未知菜单段
+  print 走审批，未知动作动词风险不低估。
+- **占位变体**：全角（ＸＸＸ/ＴＯＤＯ）、__DIR__/__VLAN__、
+  待定/待确认、your_ip_here、中文语义占位识别，Python
+  dunder（__name__）不误报。
+- **空气泡**：Hangul filler 等填充字形（U+3164/U+115F/
+  U+1160 等）按不可见判定，短确认「好的/ok」不误判。
+- **其它动词选项审计**：ss -F/--bpf、dmesg -F、journalctl
+  --file/--directory/--namespace、find/sort -files0-from、
+  sed 地址括号类 w 写文件等判变更。
+
+### 测试
+
+- 新增 tests/test_v304_security.py（32 个测试，含大量
+  subTest）覆盖第一轮 31 组与第二轮 H1–H4、M1–M5、低危、
+  敏感读与正常巡检不误拦清单；旧测试中与新口径冲突的
+  预期（curl -L、tail -f、journalctl -f、git -C/remote
+  show、params 未知字段、--delete 相对路径）同步更新。
+- 全量 828 个测试通过。
+
+### 已知限制
+
+- 本版为策略/判定层修复，未经真机验证：MikroTik 回显、
+  Spark 主机 SSH/RDMA、ib_write_bw 与推理服务实测仍为
+  模拟与文档口径；首次真实 fabric 变更与批量/认证下发
+  建议先只读巡检、再小范围试。拿不准的形态一律判变更
+  走审批，可能增加审批量，但不静默放行；http_check 未
+  绑定公网域名靠高风险二次确认兜底，未做 DNS 解析校验。
+
 ## [3.0.3] - 2026-12-26
 
 安全加固修复版（v3.0.2 交付后对抗审计确认绕过一次修全，

@@ -100,7 +100,7 @@ class TestFileTransferInjection(Base):
     def test_meta_path_high_risk_not_medium(self):
         for path in ("/data/a; rm -rf /", "/data/$(id)/",
                      "/data/a && id", "/data/a|id", "/data/`id`",
-                     "--delete", "/data/a\nid"):
+                     "/data/a\nid"):
             with self.subTest(path=path):
                 result = self.create([self._ft_stage(path)])
                 action = result["transaction"]["stages"][0]["actions"][0]

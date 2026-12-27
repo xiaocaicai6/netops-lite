@@ -246,8 +246,11 @@ def node_out(ips, gid_ips=None, mtu=9000, down=False, extra_link="",
         for iface in ifaces:
             dev = "roc" + iface[1:]
             lines.append(f"{dev} port 1 ==> {iface} (Up)")
-    for ip in (gid_ips if gid_ips is not None else ips):
-        lines.append(f"rocep1s0f0  1   3   ::ffff:{ip}   {ip}   v2")
+    gid_list = gid_ips if gid_ips is not None else ips
+    for idx, ip in enumerate(gid_list):
+        # 双口 GID 分别在各自 HCA 上（与真机 show_gids 一致）
+        dev = "rocep1s0f0" if idx == 0 else "roceP2p1s0f0"
+        lines.append(f"{dev}  1   3   ::ffff:{ip}   {ip}   v2")
     return "\n".join(lines)
 
 

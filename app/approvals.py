@@ -53,6 +53,8 @@ _execution_progress: dict[int, dict] = {}
 # 批准抢占锁：状态/窗口/快照校验与 CAS 置 approved 同临界区，
 # 避免窗外批准、取消与批准竞态；执行本身在锁外。
 _claim_lock = threading.Lock()
+# 回退提案锁：查唯一性→建单串行，并发不得生成多张回退单
+_rollback_lock = threading.Lock()
 _cancel_requested_ids: set[int] = set()
 
 
@@ -195,10 +197,17 @@ def _device_snapshot(device: dict) -> dict:
         "connection_type": device.get("connection_type") or "ssh",
         "serial_port": device.get("serial_port") or "",
         "baudrate": device.get("baudrate"),
+        # Console 帧格式与强制改密新密码同为真实执行参数，
+        # 批准后篡改须与快照不一致停步
+        "data_bits": device.get("data_bits"),
+        "parity": device.get("parity") or "",
+        "stop_bits": device.get("stop_bits"),
         "is_mock": bool(device.get("is_mock")),
         "mock_key": device.get("mock_key") or "",
         "password_fp": fp(device.get("password_enc")),
         "enable_password_fp": fp(device.get("enable_password_enc")),
+        "console_new_password_fp": fp(
+            device.get("console_new_password_enc")),
     }
     core = {k: v for k, v in snap.items() if k != "name"}
     snap["fingerprint"] = hashlib.sha256(json.dumps(
@@ -712,6 +721,20 @@ def submit_command(device_id, command="", source="manual", context="",
     context = context or ""
     target_interface = target_interface or ""
     target_context = target_context or ""
+    # target_interface/context 会拼进导航命令，换行/控制字符/
+    # 分号注入直接拒绝建单（不建灾难级死单、不拼第二条命令）
+    for _field, _value in (("target_interface", target_interface),
+                           ("target_context", target_context)):
+        if _value and (any(ord(ch) < 0x20 or ch in ";`"
+                           for ch in _value)
+                       or (not scan_placeholders(_value)
+                           and not re.fullmatch(
+                               r"[A-Za-z0-9][A-Za-z0-9/._\-~, ]*",
+                               _value.strip()))):
+            raise ApprovalError(
+                400, f"{_field} 含非法字符（换行/控制字符/分号等），"
+                     f"拒绝建单：{_value!r}；请只填接口名/范围或"
+                     "上下文（如 Vlanif1、acl 2000）")
     window_start = window_start or ""
     window_end = window_end or ""
     if goal is not None and not isinstance(goal, dict):
@@ -1425,55 +1448,67 @@ def cancel(approval_id, username="") -> dict:
 def propose_rollback(approval_id, username="", role="readonly",
                      fernet_key=None) -> dict:
     """把已执行/失败/取消审批的回退序列生成新的 pending 审批，
-    绝不直接执行；已有未终结回退单时拒绝重复生成。"""
+    绝不直接执行。状态门禁：未终结/未执行原单不得生成；已回退
+    （回退单已执行）不得再次生成；并发靠锁串行查唯一性→建单。"""
     if role != "admin":
         raise ApprovalError(403, "只读账号无权提交回退提案")
-    current = get_approval(approval_id)
-    if current["status"] not in ("executed", "failed", "cancelled"):
-        raise ApprovalError(
-            409, f"审批单 #{current['id']} 状态为 {current['status']}，"
-                 "只有已执行/失败/取消的单可生成回退提案")
-    rollback = current.get("rollback_sequence") or []
-    if not rollback:
-        notes = "；".join(current.get("rollback_notes") or [])
-        raise ApprovalError(
-            400, "该审批单没有可自动生成的回退序列"
-                 + (f"：{notes}" if notes else "，请人工确认原配置后提案。"))
-    # 唯一性：自动回退单（execution.rollback_approval_id）与手动
-    # 回退单（sequence.rollback_of / context 前缀）都查未终结状态。
-    candidates = set()
-    if current.get("rollback_approval_id"):
-        candidates.add(current["rollback_approval_id"])
-    for row in db.query(
-            "SELECT id, context, sequence_json FROM command_approvals"
-            " WHERE status IN ('pending','approved')"):
-        sequence = db.loads(row.get("sequence_json") or "{}", {})
-        if isinstance(sequence, dict) and \
-                sequence.get("rollback_of") == current["id"]:
-            candidates.add(row["id"])
-        elif (row.get("context") or "").startswith(
-                (f"回退审批单 #{current['id']}：",
-                 f"自动回退：审批单 #{current['id']} ")):
-            candidates.add(row["id"])
-    for candidate_id in sorted(candidates):
-        row = db.query_one(
-            "SELECT status FROM command_approvals WHERE id=?",
-            (candidate_id,))
-        if row and row["status"] in ("pending", "approved"):
+    with _rollback_lock:
+        current = get_approval(approval_id)
+        if current["status"] not in ("executed", "failed", "cancelled"):
             raise ApprovalError(
-                409, f"审批单 #{current['id']} 已有未终结回退单 "
-                     f"#{candidate_id}（{row['status']}），"
-                     "拒绝重复生成；请先处理已有回退单")
-    result = submit_command(
-        current["device_id"], command=rollback[0].get("command") or "回退序列",
-        source="manual", context=f"回退审批单 #{current['id']}：{current['command']}",
-        username=username, role=role, fernet_key=fernet_key,
-        command_sequence=sequence_commands(rollback),
-        _rollback_of=current["id"])
-    db.audit(username, "命令回退提案",
-             f"审批单 #{current['id']} 的回退序列已生成新提案"
-             f" #{result.get('approval_id')}")
-    return result
+                409, f"审批单 #{current['id']} 状态为 "
+                     f"{current['status']}，只有已执行/失败/取消的单"
+                     "可生成回退提案（未终结/未执行不得回退）")
+        rollback = current.get("rollback_sequence") or []
+        if not rollback:
+            notes = "；".join(current.get("rollback_notes") or [])
+            raise ApprovalError(
+                400, "该审批单没有可自动生成的回退序列"
+                     + (f"：{notes}" if notes
+                        else "，请人工确认原配置后提案。"))
+        # 唯一性：自动回退单（execution.rollback_approval_id）与
+        # 手动回退单（sequence.rollback_of / context 前缀）都查；
+        # 已执行的回退单意味着原单已回退，拒绝再次生成。
+        candidates = set()
+        if current.get("rollback_approval_id"):
+            candidates.add(current["rollback_approval_id"])
+        for row in db.query(
+                "SELECT id, context, sequence_json, status"
+                " FROM command_approvals"):
+            sequence = db.loads(row.get("sequence_json") or "{}", {})
+            if isinstance(sequence, dict) and \
+                    sequence.get("rollback_of") == current["id"]:
+                candidates.add(row["id"])
+            elif (row.get("context") or "").startswith(
+                    (f"回退审批单 #{current['id']}：",
+                     f"自动回退：审批单 #{current['id']} ")):
+                candidates.add(row["id"])
+        for candidate_id in sorted(candidates):
+            row = db.query_one(
+                "SELECT status FROM command_approvals WHERE id=?",
+                (candidate_id,))
+            if row and row["status"] == "executed":
+                raise ApprovalError(
+                    409, f"审批单 #{current['id']} 已由回退单 "
+                         f"#{candidate_id} 回退完成，拒绝再次生成"
+                         "回退提案（防误删既有配置）")
+            if row and row["status"] in ("pending", "approved"):
+                raise ApprovalError(
+                    409, f"审批单 #{current['id']} 已有未终结回退单 "
+                         f"#{candidate_id}（{row['status']}），"
+                         "拒绝重复生成；请先处理已有回退单")
+        result = submit_command(
+            current["device_id"],
+            command=rollback[0].get("command") or "回退序列",
+            source="manual",
+            context=f"回退审批单 #{current['id']}：{current['command']}",
+            username=username, role=role, fernet_key=fernet_key,
+            command_sequence=sequence_commands(rollback),
+            _rollback_of=current["id"])
+        db.audit(username, "命令回退提案",
+                 f"审批单 #{current['id']} 的回退序列已生成新提案"
+                 f" #{result.get('approval_id')}")
+        return result
 
 
 # ------------------------------------------------------------------ 工作台状态

@@ -31,7 +31,8 @@ from .command_policy import classify_command_detail, normalize_sequence
 from .command_policy import find_placeholders, scan_placeholders  # 与另一审批通道共用占位识别
 from .crypto import decrypt_text
 from .devices.transport import make_transport
-from .host_transport import classify_host_command, run_host_command
+from .host_transport import (classify_host_command, run_host_command,
+                             _decode_ip_host)
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险",
@@ -123,6 +124,11 @@ def _bad_type(field, want, value, status=400):
 def _require_int(value, field, status=400, minimum=None, maximum=None):
     if isinstance(value, bool) or not isinstance(value, int):
         _bad_type(field, "整数", value, status)
+    # 超大整数（>2^63）进 SQLite 绑定会 OverflowError 抛 500，
+    # 结构化拒绝
+    if abs(value) > 2 ** 62:
+        raise TransactionError(
+            status, f"{field} 超出范围：整数过大，拒绝建单/批准")
     if minimum is not None and value < minimum:
         raise TransactionError(status, f"{field} 超出范围：{value} < {minimum}")
     if maximum is not None and value > maximum:
@@ -131,9 +137,14 @@ def _require_int(value, field, status=400, minimum=None, maximum=None):
 
 
 def _require_number(value, field, status=400, minimum=None, maximum=None):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not math.isfinite(float(value)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         _bad_type(field, "数字", value, status)
+    try:
+        finite = math.isfinite(float(value))
+    except OverflowError:
+        finite = False
+    if not finite:
+        _bad_type(field, "有限数字", value, status)
     if minimum is not None and value < minimum:
         raise TransactionError(status, f"{field} 超出范围：{value} < {minimum}")
     if maximum is not None and value > maximum:
@@ -149,6 +160,78 @@ def _require_str(value, field, status=400, allow_empty=True):
     return value
 
 
+# action 字段按 kind 白名单：诱饵字段（host_command 带 commands、
+# device_sequence 同时带 command 与 commands、file_transfer 带
+# command 等）与未知字段一律拒绝建单，审批所见=分类=执行共用
+# 同一字段选择，骗批无处藏。服务端盖章字段建单时覆盖重置。
+_ACTION_COMMON_FIELDS = {
+    "kind", "target_type", "target_id", "expected", "timeout_sec",
+    "long_task", "expect_contains", "expect_not_contains",
+    "expect_regex",
+}
+_ACTION_KIND_FIELDS = {
+    "device_sequence": {"commands", "command", "vendor"},
+    "host_command": {"command"},
+    "file_transfer": {"source_path", "dest_path", "source_host_id",
+                      "dest_host_id"},
+    "service_health": set(),
+    "service_benchmark": {"concurrency", "max_tokens", "prompt"},
+    "http_check": {"url"},
+    "wait": {"seconds"},
+}
+_ACTION_SERVER_FIELDS = {
+    "status", "output", "error", "classification", "risk",
+    "risk_reason", "target_snapshot", "dest_snapshot", "target_name",
+    "source_host_name", "dest_host_name",
+}
+_STAGE_FIELDS = {
+    "title", "target_type", "target_id", "actions", "verification",
+    "rollback_actions", "index", "target_name", "target_snapshot",
+    "risk", "risk_label", "status", "output", "error",
+    "verification_result", "verification_unknown_confirmed",
+}
+
+
+def _canonical_commands(action) -> list:
+    """动作的真实执行命令列表（渲染/分类/执行共用同一选择）。
+
+    device_sequence 只认 commands（或单条 command，二者同带在
+    建单时已拒绝）；host_command 只认 command。"""
+    if not isinstance(action, dict):
+        return []
+    if action.get("kind") == "device_sequence":
+        commands = action.get("commands")
+        if isinstance(commands, list) and commands:
+            return list(commands)
+        return [action["command"]] if action.get("command") else []
+    if action.get("kind") == "host_command":
+        return [action["command"]] if action.get("command") else []
+    return []
+
+
+def _validate_json_safe(obj, status=400, _depth=0, _count=None):
+    """输入规模与 JSON 合法性闸门：NaN/Inf、超深嵌套、超大结构
+    结构化拒绝（NaN 曾产出非法 JSON 让待审批单在前端消失）。"""
+    if _count is None:
+        _count = [0]
+    _count[0] += 1
+    if _count[0] > 20000 or _depth > 24:
+        raise TransactionError(status, "提案结构过大/嵌套过深，拒绝建单")
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise TransactionError(
+            status, "提案含 NaN/Infinity 非法 JSON 数值，拒绝建单")
+    if isinstance(obj, str) and len(obj) > 65536:
+        raise TransactionError(status, "提案字符串过长，拒绝建单")
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if not isinstance(key, str):
+                raise TransactionError(status, "提案字段名须为字符串")
+            _validate_json_safe(value, status, _depth + 1, _count)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            _validate_json_safe(value, status, _depth + 1, _count)
+
+
 def _validate_action_fields(action, idx, label="动作", status=400,
                             reset_server_fields=True):
     """action/verification/rollback 已知字段建单即全校验类型与范围。
@@ -159,6 +242,28 @@ def _validate_action_fields(action, idx, label="动作", status=400,
     """
     if not isinstance(action, dict):
         _bad_type(f"阶段 {idx} {label}", "对象", action, status)
+    _validate_json_safe(action, status)
+    kind = action.get("kind")
+    if kind is not None:
+        _require_str(kind, f"阶段 {idx} {label}.kind", status)
+        if kind in _ACTION_KIND_FIELDS:
+            allowed = (_ACTION_COMMON_FIELDS
+                       | _ACTION_KIND_FIELDS[kind]
+                       | _ACTION_SERVER_FIELDS)
+            unknown = sorted(set(action) - allowed)
+            if unknown:
+                raise TransactionError(
+                    status,
+                    f"阶段 {idx} {label}（{kind}）含不允许字段 "
+                    f"{'、'.join(unknown)}：审批所见必须等于实际执行，"
+                    "诱饵/未知字段拒绝建单，请只保留该动作的执行字段")
+            if kind == "device_sequence" and action.get("commands") \
+                    and action.get("command"):
+                raise TransactionError(
+                    status,
+                    f"阶段 {idx} {label} device_sequence 同时给出 "
+                    "command 与 commands，字段选择歧义（诱饵骗批面），"
+                    "拒绝建单，请只保留 commands 数组")
     for field in ("kind", "command", "url", "source_path", "dest_path",
                   "target_type", "vendor", "expected", "expect_contains",
                   "expect_not_contains", "expect_regex", "prompt"):
@@ -198,8 +303,16 @@ def _validate_action_fields(action, idx, label="动作", status=400,
         _bad_type(f"阶段 {idx} {label}.long_task", "布尔",
                   action["long_task"], status)
     if action.get("expect_regex"):
+        pattern = action["expect_regex"]
+        if len(pattern) > 200 or re.search(
+                r"\([^)]*[+*][^)]*\)[+*]|\\[1-9]|\(\?P=",
+                pattern):
+            raise TransactionError(
+                status, f"阶段 {idx} {label}.expect_regex 过长或含"
+                        "嵌套量词/反向引用（ReDoS 面），拒绝建单；"
+                        "请改用简单子串 expect_contains")
         try:
-            re.compile(action["expect_regex"])
+            re.compile(pattern)
         except re.error as e:
             raise TransactionError(
                 status, f"阶段 {idx} {label}.expect_regex 不是合法"
@@ -260,11 +373,18 @@ def _target_snapshot(target_type, resolved) -> dict:
             "connection_type": row.get("connection_type") or "ssh",
             "serial_port": row.get("serial_port") or "",
             "baudrate": row.get("baudrate"),
+            # Console 帧格式与强制改密新密码同为真实执行参数，
+            # 批准后篡改须与快照不一致停步
+            "data_bits": row.get("data_bits"),
+            "parity": row.get("parity") or "",
+            "stop_bits": row.get("stop_bits"),
             "is_mock": bool(row.get("is_mock")),
             "mock_key": row.get("mock_key") or "",
             "password_fp": _secret_fingerprint(row.get("password_enc")),
             "enable_password_fp": _secret_fingerprint(
                 row.get("enable_password_enc")),
+            "console_new_password_fp": _secret_fingerprint(
+                row.get("console_new_password_enc")),
         }
     elif target_type == "host":
         snap = {
@@ -291,6 +411,7 @@ def _target_snapshot(target_type, resolved) -> dict:
             "members": [{
                 "id": m.get("id"), "ip": m.get("ip") or "",
                 "port": m.get("port"), "username": m.get("username") or "",
+                "key_path": m.get("key_path") or "",
                 "role": m.get("role") or "",
                 "fabric_ips": m.get("fabric_ips") or [],
                 "password_fp": _secret_fingerprint(
@@ -299,7 +420,11 @@ def _target_snapshot(target_type, resolved) -> dict:
                         (m.get("id"),)) or {}).get("password_enc")),
             } for m in cluster.get("members") or []],
             "switch": ({**{k: (cluster.get("switch") or {}).get(k)
-                           for k in ("id", "vendor", "ip")},
+                           for k in ("id", "vendor", "ip", "port",
+                                     "username", "connection_type",
+                                     "serial_port", "baudrate",
+                                     "data_bits", "parity",
+                                     "stop_bits")},
                         "password_fp": _secret_fingerprint(
                             (db.query_one(
                                 "SELECT password_enc FROM devices"
@@ -535,12 +660,16 @@ def _classify_http_check(action, target_type, resolved, err_status):
         raise TransactionError(
             err_status, f"http_check url 端口不合法：{url!r}") from e
     host = parsed.hostname.lower()
-    if host in _METADATA_HOSTS:
+    decoded = _decode_ip_host(host)
+    if host in _METADATA_HOSTS or decoded in _METADATA_HOSTS:
         raise TransactionError(
             err_status, f"http_check 指向云元数据地址 {host}，已拒绝"
-                        "（SSRF 防护），请改查目标服务健康端点")
+                        "（SSRF 防护，含整数/十六进制 IP 形态），"
+                        "请改查目标服务健康端点")
     addresses, endpoint = _target_addresses(target_type, resolved)
-    bound = host in addresses
+    bound = host in addresses or (decoded and decoded in addresses)
+    if decoded:
+        host = decoded
     if endpoint and port == endpoint.get("port") and (
             host == endpoint.get("host")
             or (host in ("127.0.0.1", "localhost", "::1")
@@ -580,8 +709,7 @@ def _classify_action(action: dict, stage_target_type: str,
     """单个动作分级：返回 {classification, risk, reason, blocked}。"""
     kind = action.get("kind") or "host_command"
     if kind == "device_sequence":
-        commands = action.get("commands") or (
-            [action["command"]] if action.get("command") else [])
+        commands = _canonical_commands(action)
         worst = {"classification": "readonly", "risk": "low", "reason": ""}
         # vendor 只取目标设备实际值，忽略提案自带 action.vendor：
         # 否则把 MikroTik 设备谎报成 huawei 即可绕过 RouterOS
@@ -610,6 +738,24 @@ def _classify_action(action: dict, stage_target_type: str,
     if kind == "file_transfer":
         paths = [action.get("source_path") or "",
                  action.get("dest_path") or ""]
+        # rsync 远程规格（host:path / user@host:path / rsync://）
+        # 会让数据来源脱离台账绑定的 source 主机，拒绝建单；
+        # 相对路径依赖远端 cwd 同样拒绝（占位路径批准前拦截，
+        # 建单时放行占位形态）
+        for path in paths:
+            if find_placeholders(path):
+                continue
+            if "://" in path or re.match(r"^[^/\s]+:", path):
+                raise TransactionError(
+                    err_status,
+                    f"file_transfer 路径 {path!r} 是 rsync 远程规格，"
+                    "数据来源/目标必须绑定台账主机，拒绝建单；"
+                    "请填 source/dest 主机上的绝对路径")
+            if not path.startswith("/"):
+                raise TransactionError(
+                    err_status,
+                    f"file_transfer 路径 {path!r} 不是绝对路径，"
+                    "拒绝建单；请填以 / 开头的绝对路径")
         meta = [path for path in paths
                 if _SHELL_META_RE.search(path)
                 or path.lstrip().startswith("-")]
@@ -618,6 +764,16 @@ def _classify_action(action: dict, stage_target_type: str,
                     "reason": "跨节点文件分发路径含 shell 元字符/选项"
                               "形态（执行时已 shlex.quote 并加 -- "
                               "分隔），按高风险变更审批：" + "、".join(meta)}
+        sensitive = [path for path in paths if re.search(
+            r"^/(?:etc|root|usr/bin|usr/sbin|boot|sys|proc)/"
+            r"|/\.ssh/|/\.gnupg/|/\.aws/|/\.kube/"
+            r"|(?:^|/)(?:shadow|gshadow|credentials)$"
+            r"|\.(?:pem|key)$", path)]
+        if sensitive:
+            return {"classification": "change", "risk": "high",
+                    "reason": "跨节点文件分发涉及敏感路径（系统目录/"
+                              "私钥/凭据），按高风险变更审批并二次确认："
+                              + "、".join(sensitive)}
         return {"classification": "change", "risk": "medium",
                 "reason": "跨节点文件分发"}
     if kind == "service_benchmark":
@@ -677,12 +833,20 @@ def _normalize_stages(stages) -> tuple[list[dict], dict]:
         _bad_type("stages", "阶段数组", stages)
     if not stages:
         raise TransactionError(400, "事务至少需要一个阶段")
+    if len(stages) > 50:
+        raise TransactionError(400, "事务阶段过多（上限 50），拒绝建单")
+    _validate_json_safe(stages)
     normalized = []
     overall_risk = "low"
     has_change = False
     for idx, stage in enumerate(stages, start=1):
         if not isinstance(stage, dict):
             _bad_type(f"阶段 {idx}", "对象", stage)
+        unknown_stage = sorted(set(stage) - _STAGE_FIELDS)
+        if unknown_stage:
+            raise TransactionError(
+                400, f"阶段 {idx} 含不允许字段 "
+                     f"{'、'.join(unknown_stage)}，拒绝建单")
         if stage.get("title") is not None:
             _require_str(stage["title"], f"阶段 {idx}.title")
         target_type = stage.get("target_type") or "host"
@@ -708,12 +872,17 @@ def _normalize_stages(stages) -> tuple[list[dict], dict]:
         if not isinstance(actions, list) or not actions:
             raise TransactionError(400, f"阶段 {idx} 没有动作"
                                         "（actions 须为非空数组）")
+        if len(actions) > 100:
+            raise TransactionError(
+                400, f"阶段 {idx} 动作过多（上限 100），拒绝建单")
         stage_risk = "low"
         norm_actions = []
         for action in actions:
             action = dict(action) if isinstance(action, dict) else action
+            if isinstance(action, dict) and not action.get("kind"):
+                action["kind"] = _default_kind(target_type, action)
             _validate_action_fields(action, idx)
-            kind = action.get("kind") or _default_kind(target_type, action)
+            kind = action.get("kind")
             action["kind"] = kind
             if kind not in ACTION_KINDS:
                 raise TransactionError(400, f"阶段 {idx} 动作类型不支持：{kind}")
@@ -739,8 +908,10 @@ def _normalize_stages(stages) -> tuple[list[dict], dict]:
         norm_rollback = []
         for action in rollback_actions:
             action = dict(action) if isinstance(action, dict) else action
+            if isinstance(action, dict) and not action.get("kind"):
+                action["kind"] = _default_kind(target_type, action)
             _validate_action_fields(action, idx, label="回退动作")
-            kind = action.get("kind") or _default_kind(target_type, action)
+            kind = action.get("kind")
             action["kind"] = kind
             if kind not in ACTION_KINDS:
                 raise TransactionError(
@@ -763,6 +934,10 @@ def _normalize_stages(stages) -> tuple[list[dict], dict]:
             if not isinstance(verification, dict):
                 _bad_type(f"阶段 {idx}.verification", "对象", verification)
             verification = dict(verification)
+            if not verification.get("kind"):
+                verification["kind"] = _default_kind(
+                    verification.get("target_type") or target_type,
+                    verification)
             _validate_action_fields(verification, idx, label="验证动作")
             # verification 允许跨目标（合法用法：权重同步阶段目标是
             # head、验证要到 member 上 du 核对），但必须建单时校验
@@ -915,6 +1090,13 @@ def create_transaction(payload: dict, username="", role="readonly",
     """建跨目标事务单。灾难级返回 kind=blocked 可见拦截，不建单。"""
     if not isinstance(payload, dict):
         _bad_type("payload", "对象", payload)
+    _validate_json_safe(payload)
+    unknown_payload = sorted(
+        set(payload) - {"title", "goal", "cluster_id", "stages"})
+    if unknown_payload:
+        raise TransactionError(
+            400, f"事务提案含不允许字段 {'、'.join(unknown_payload)}，"
+                 "拒绝建单")
     for field in ("title", "goal"):
         if payload.get(field) is not None:
             _require_str(payload[field], field)
@@ -1099,7 +1281,7 @@ def _execute_action(action: dict, stage: dict, fernet_key,
         row = db.query_one("SELECT * FROM devices WHERE id=?", (target_id,))
         if not row:
             return {"success": False, "error": f"设备不存在：{target_id}"}
-        commands = action.get("commands") or [action.get("command") or ""]
+        commands = _canonical_commands(action)
         return _execute_device_sequence(row, commands, fernet_key,
                                         progress_callback)
     if kind == "host_command":
@@ -1230,7 +1412,7 @@ def _run_verification(stage: dict, fernet_key) -> dict:
     if expect_not and expect_not in output:
         return {"status": "failed", "output": output[:4000],
                 "detail": f"验证输出仍包含不应出现的内容「{expect_not}」"}
-    if expect_regex and not re.search(expect_regex, output):
+    if expect_regex and not re.search(expect_regex, output[:8000]):
         return {"status": "failed", "output": output[:4000],
                 "detail": f"验证输出未匹配期望模式「{expect_regex}」"}
     if not (expect or expect_not or expect_regex):
@@ -1306,9 +1488,11 @@ def _revalidate_stages(stages) -> str:
 
         def _recheck(action, label="动作"):
             nonlocal stage_risk
+            if not action.get("kind"):
+                action["kind"] = _default_kind(target_type, action)
             _validate_action_fields(action, idx, label=label, status=409,
                                     reset_server_fields=False)
-            kind = action.get("kind") or _default_kind(target_type, action)
+            kind = action.get("kind")
             action["kind"] = kind
             if kind not in ACTION_KINDS:
                 raise TransactionError(
@@ -1365,6 +1549,10 @@ def _revalidate_stages(stages) -> str:
             if not isinstance(verification, dict):
                 raise TransactionError(
                     409, f"阶段 {idx} 验证数据损坏，批准已拦截")
+            if not verification.get("kind"):
+                verification["kind"] = _default_kind(
+                    verification.get("target_type") or target_type,
+                    verification)
             _validate_action_fields(verification, idx, label="验证动作",
                                     status=409, reset_server_fields=False)
             v_type = verification.get("target_type") or target_type
@@ -1935,41 +2123,63 @@ def cancel_transaction(txn_id, username="") -> dict:
 def propose_rollback(txn_id, username="", role="readonly") -> dict:
     """按已执行阶段的 rollback_actions 逆序生成回退事务提案。
 
-    同一事务已有未终结回退单时拒绝重复生成，避免两张回退单
-    先后批准把配置回退两次。
+    状态门禁：未终结（pending/executing）/未执行/已回退原单
+    不得生成回退单（防误删既有配置）；并发靠锁串行
+    「查唯一性→建单」，同一事务至多一张未终结回退单，
+    已执行回退单意味着原单已回退、拒绝再次生成。
     """
     if role != "admin":
         raise TransactionError(403, "只读账号无权提交回退提案")
-    txn = get_transaction(txn_id)
-    existing = db.query_one(
-        "SELECT id, status FROM approval_transactions"
-        " WHERE rollback_of=? AND status IN"
-        " ('pending','partial','executing') ORDER BY id DESC",
-        (txn_id,))
-    if existing:
-        raise TransactionError(
-            409, f"事务 #{txn_id} 已有未终结回退单 #{existing['id']}"
-                 f"（{existing['status']}），拒绝重复生成；"
-                 "请先处理已有回退单")
-    stages = []
-    for stage in reversed(txn["stages"]):
-        if stage["status"] != "executed":
-            continue
-        rollback = stage.get("rollback_actions") or []
-        if not rollback:
-            continue
-        stages.append({
-            "title": f"回退：{stage['title']}",
-            "target_type": stage["target_type"],
-            "target_id": stage["target_id"],
-            "actions": rollback, "verification": None,
-            "rollback_actions": []})
-    if not stages:
-        raise TransactionError(
-            400, "该事务已执行阶段未提供回退动作，无法自动生成回退提案；"
-                 "请让 Agent 基于已确认事实重新提案回退方案")
-    return create_transaction(
-        {"title": f"回退事务 #{txn_id}：{txn['title']}",
-         "goal": f"回退事务 #{txn_id} 已执行阶段",
-         "cluster_id": txn.get("cluster_id"), "stages": stages},
-        username=username, role=role, source="manual", rollback_of=txn_id)
+    _require_int(txn_id, "txn_id")
+    with _claim_lock:
+        txn = get_transaction(txn_id)
+        if txn["status"] not in ("executed", "failed", "partial",
+                                 "cancelled"):
+            raise TransactionError(
+                409, f"事务 #{txn_id} 状态为 {txn['status']}，只有"
+                     "已执行/失败/部分执行/取消的单可生成回退提案"
+                     "（未终结/未执行不得回退）")
+        existing = db.query(
+            "SELECT id, status FROM approval_transactions"
+            " WHERE rollback_of=? ORDER BY id DESC", (txn_id,))
+        for row in existing:
+            if row["status"] == "executed":
+                raise TransactionError(
+                    409, f"事务 #{txn_id} 已由回退单 #{row['id']} "
+                         "回退完成，拒绝再次生成回退提案"
+                         "（防误删既有配置）")
+            if row["status"] in ("pending", "partial", "executing"):
+                raise TransactionError(
+                    409, f"事务 #{txn_id} 已有未终结回退单 "
+                         f"#{row['id']}（{row['status']}），拒绝重复"
+                         "生成；请先处理已有回退单")
+        stages = []
+        for stage in reversed(txn["stages"]):
+            if stage["status"] != "executed":
+                continue
+            rollback = stage.get("rollback_actions") or []
+            if not rollback:
+                continue
+            # 回退动作剥离服务端盖章字段后重新建单校验/分类
+            clean = [{k: v for k, v in action.items()
+                      if k not in _ACTION_SERVER_FIELDS
+                      and k not in ("target_type", "target_id",
+                                    "vendor")}
+                     for action in rollback]
+            stages.append({
+                "title": f"回退：{stage['title']}",
+                "target_type": stage["target_type"],
+                "target_id": stage["target_id"],
+                "actions": clean, "verification": None,
+                "rollback_actions": []})
+        if not stages:
+            raise TransactionError(
+                400, "该事务已执行阶段未提供回退动作，无法自动生成"
+                     "回退提案；请让 Agent 基于已确认事实重新提案"
+                     "回退方案")
+        return create_transaction(
+            {"title": f"回退事务 #{txn_id}：{txn['title']}",
+             "goal": f"回退事务 #{txn_id} 已执行阶段",
+             "cluster_id": txn.get("cluster_id"), "stages": stages},
+            username=username, role=role, source="manual",
+            rollback_of=txn_id)

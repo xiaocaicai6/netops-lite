@@ -1,5 +1,6 @@
 """SQLite 数据层（标准库 sqlite3，无 ORM）。"""
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -816,7 +817,19 @@ def audit(username: str, action: str, detail: str = "") -> None:
 
 
 def dumps(obj) -> str:
-    return json.dumps(obj, ensure_ascii=False)
+    # NaN/Infinity 产出非法 JSON 会让前端解析失败、待审批单
+    # 消失但可经 API 批准；落库前统一清洗为 null（入口另有
+    # 结构化拒绝，见 transactions._validate_json_safe）
+    def clean(value):
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(v) for v in value]
+        return value
+    return json.dumps(clean(obj), ensure_ascii=False,
+                      allow_nan=False)
 
 
 def loads(text: str, default):

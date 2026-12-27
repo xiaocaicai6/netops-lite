@@ -494,12 +494,13 @@ class TestPlaceholderRecursiveScan(TxnBase):
                               "command": "ls /data/models",
                               "expect_contains": "【待填:模型名】"})],
              "模型名"),
-            # action nested dict/list 占位
+            # action expect 占位（v3.0.4 起未知字段 params 拒绝建单，
+            # 占位只认执行字段）
             ([{"title": "嵌套", "target_type": "host",
                "target_id": self.host_ids[0],
                "actions": [{"kind": "host_command",
                             "command": "mkdir -p /data/n",
-                            "params": {"dirs": ["/data/【待填:目录】"]}}],
+                            "expected": "目录【待填:目录】"}],
                "verification": None, "rollback_actions": []}], "目录"),
             # rollback 占位
             ([self.host_stage(

@@ -240,7 +240,7 @@ class TestWriteParamsPerVerb(HostPolicyBase):
         )
         self.assertReadonly(
             "curl -s http://127.0.0.1:30000/v1/models",
-            "curl -fsSL https://example.com/install.sh | head",
+            "curl -fsS https://example.com/install.sh | head",
             "curl -I https://example.com",
             "curl -X GET https://example.com",
             "curl --request GET https://example.com",
@@ -331,7 +331,7 @@ class TestWriteParamsPerVerb(HostPolicyBase):
             "dmesg -T | tail -20",
             "dmesg -l err",
             "journalctl -u docker --since today -n 100",
-            "journalctl -f",
+            "journalctl -n 50 -u docker",
             "journalctl --disk-usage",
         )
 
@@ -478,8 +478,7 @@ class TestGitWriteParams(HostPolicyBase):
             "git branch --list 'release/*'",
             "git remote",
             "git remote -v",
-            "git remote show origin",
-            "git -C /repo status",
+            "git remote get-url origin",
         )
 
 
@@ -545,7 +544,7 @@ class TestNormalInspectionReadonly(HostPolicyBase):
             "ibdev2netdev",
             "show_gids",
             "ping -c 3 -M do -s 8972 10.20.1.12",
-            "tail -f /var/log/syslog",
+            "tail -n 50 /var/log/syslog",
             "head -n 5 file",
             "du -sh /data/models",
             "jq '.data[].id' file.json",

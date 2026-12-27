@@ -75,6 +75,27 @@ ROS_MENU_SEGMENTS = {
     "leds", "mode-button", "power", "reset-button", "usb",
     "console", "login", "screen", "special-login", "serial-terminal",
     "gps", "health", "environment", "voltage", "temperature",
+    "log", "wifi", "wave2", "wireguard", "zerotier", "container",
+    "app", "iot", "lora", "bluetooth", "key", "keys", "lease",
+    "leases", "binding", "bindings", "network", "networks",
+    "option", "options", "relay", "snooping", "storm-control",
+    "switch", "rule", "rules", "list", "lists", "member",
+    "members", "peer", "peers", "connection", "connections",
+    "tracking", "service-port", "web-proxy", "cache", "access",
+    "direct", "parent-proxy", "security-profiles", "security",
+    "wps", "caps-man", "configuration", "registration-table",
+    "provisioning", "datapath", "channel", "rates", "scan",
+    "interworking", "access-list", "connect-list", "traffic",
+    "generator", "sniffer", "ping", "traceroute", "bandwidth-test",
+    "e-mail", "fetch", "wol", "netwatch", "sms", "call",
+    "profile", "profiles", "secret", "secrets", "identity",
+    "policy", "proposal", "mode-config", "keys", "statistics",
+    "counters", "monitor", "torch", "check-installation",
+    "installed", "update", "check-for-updates", "download",
+    "firmware", "settings", "board", "irq", "resources",
+    "cpu", "memory", "disk", "store", "file", "files",
+    "host", "mdb", "cist", "mstp", "rstp", "stp", "settings",
+    "vlan", "port", "bridge", "bonding", "ethernet", "wireless",
 }
 
 
@@ -109,7 +130,8 @@ def _ros_verb_candidates(segment: str) -> list[str]:
 # 即便 shell 里同名变量可能存在：审批下发场景宁可让用户确认。
 _ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff\u00ad"
 _PLACEHOLDER_WORDS = (
-    "待填", "待补充", "待填写", "请填写", "请填入", "占位符", "占位")
+    "待填", "待补充", "待填写", "请填写", "请填入", "占位符", "占位",
+    "待定", "待确认", "未定")
 # ${NAME}/$NAME/%NAME% 的语义占位名（PATH/HOME/PWD 等真实环境变量不在内）
 _SHELL_PLACEHOLDER_NAMES = {
     "DIR", "DIRECTORY", "HOST", "IP", "IPADDR", "IP_ADDRESS", "ADDRESS",
@@ -191,6 +213,11 @@ def _placeholder_spans(text: str) -> list[tuple[int, int]]:
     for idx, ch in enumerate(raw):
         if ch in _ZERO_WIDTH:
             continue
+        # 全角 ASCII 归一（ＸＸＸ/ＴＯＤＯ/＜ＤＩＲ＞ 同半角判定）
+        if "\uff01" <= ch <= "\uff5e":
+            ch = chr(ord(ch) - 0xFEE0)
+        elif ch == "\u3000":
+            ch = " "
         norm_chars.append(ch)
         index_map.append(idx)
     norm = "".join(norm_chars)
@@ -258,7 +285,24 @@ def _placeholder_spans(text: str) -> list[tuple[int, int]]:
     for m in re.finditer(
             r"(?i)\b(?:change[_\-]?me|replace[_\-]?me|fill[_\-]?me|"
             r"your[_\-](?:xxx|todo|token|password|host|ip|name|key|"
-            r"secret|dir|path|user))\b", norm):
+            r"secret|dir|path|user)(?:[_\-][a-z]+)*)\b", norm):
+        add(m)
+    # __DIR__/__VLAN__ 双下划线占位（大写或语义名；__name__ 等
+    # Python dunder 小写名不误报）
+    for m in re.finditer(r"__([A-Za-z][A-Za-z0-9_]*)__", norm):
+        inner = m.group(1)
+        if inner.lower() in ("name", "file", "main", "init", "doc",
+                             "package", "spec", "loader", "builtins",
+                             "all", "version", "author", "license"):
+            continue
+        if inner.upper() == inner and len(inner) >= 2 or \
+                _is_bracket_placeholder_name(inner):
+            add(m)
+    # 【IP地址】/【接口名】等中文语义占位
+    for m in re.finditer(
+            r"[【\[<（(](?:IP地址|接口名|用户名|密码|主机名|设备名|"
+            r"目标地址|网关地址|子网掩码|端口号|模型名|镜像名|目录|"
+            r"文件名)[】\]>）)]", norm):
         add(m)
     if not spans:
         return []
@@ -1279,6 +1323,30 @@ def _symbol_reason(command: str) -> str:
     return reason if level == "catastrophic" else ""
 
 
+# 本身打印凭据的菜单（print 即泄密面，与 show-sensitive 同口径）
+_ROS_SENSITIVE_PATHS = (
+    ("ppp", "secret"), ("snmp", "community"),
+    ("ip", "ipsec", "identity"), ("radius",),
+    ("ip", "hotspot", "user"), ("user-manager", "user"),
+    ("interface", "wireless", "security-profiles"),
+    ("caps-man", "security"),
+)
+
+
+def _ros_sensitive_issue(parsed: dict, base: str):
+    """show-sensitive / 凭据菜单敏感读面判定，返回说明或 None。"""
+    masked = _ros_mask_quoted(base)[0].lower()
+    if "show-sensitive" in masked:
+        return ("show-sensitive 输出未脱敏凭据，不按只读直达，"
+                "将走审批由管理员确认。")
+    path = tuple(parsed.get("path") or ())
+    for sensitive in _ROS_SENSITIVE_PATHS:
+        if path[:len(sensitive)] == sensitive:
+            return (f"/{'/'.join(sensitive)} 打印凭据类信息，"
+                    "不按只读直达，将走审批由管理员确认。")
+    return None
+
+
 def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | None:
     """RouterOS 只读判定；非 RouterOS 形态返回 None 交回通用逻辑。
 
@@ -1317,6 +1385,16 @@ def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | N
     if verb not in ROS_READONLY_VERBS:
         return False, (f"RouterOS {verb} 是变更动词，不按只读直达，"
                        "请提交审批序列。")
+    sensitive = _ros_sensitive_issue(parsed, base)
+    if sensitive:
+        return False, sensitive
+    unknown_menu = [seg for seg in parsed["path"]
+                    if seg not in ROS_MENU_SEGMENTS
+                    and seg not in ROS_VERBS]
+    if unknown_menu:
+        return False, (f"RouterOS 菜单段 {'/'.join(unknown_menu)} "
+                       "未识别，无法确认只读，不按只读直达，"
+                       "将走审批由管理员确认。")
     for segment in segments[1:]:
         parts = segment.split(None, 1)
         action = parts[0].lower() if parts else ""
@@ -1471,6 +1549,14 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
                                   f"{last}（候选 {'/'.join(sorted(candidates))}）"
                                   "为变更动词，按变更审批核对")
     if parsed["menu_only"]:
+        unknown = [seg for seg in path
+                   if seg not in ROS_MENU_SEGMENTS]
+        if unknown:
+            # flush/send/sign 等未知动作动词不是菜单导航，
+            # 风险不得低估为 low
+            return "medium", (f"RouterOS 末段 {'/'.join(unknown)} "
+                              "为未知动作/菜单，无法确认只读，"
+                              "按变更审批核对")
         return "low", "菜单导航，只切换 RouterOS 菜单上下文，不改配置"
     if verb == "":
         # 路径末段不是已知动词又带参数（如 /tool/e-mail/send to=...），
@@ -1524,6 +1610,9 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
     if verb == "quit":
         return "low", "退出 RouterOS 会话，不改配置"
     if verb in ROS_READONLY_VERBS:
+        sensitive = _ros_sensitive_issue(parsed, base)
+        if sensitive:
+            return "medium", sensitive
         # 走到这里说明只读校验未放行（如 print file = 写文件）
         if _ros_file_write(_ros_mask_quoted(base)[0]):
             return "medium", "把输出写入设备文件，可能覆盖已有文件"
