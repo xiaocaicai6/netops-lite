@@ -144,7 +144,7 @@ class TestLongOptionAbbreviation(HostBase):
             "ss --tcp --listening --numeric --processes",
             "arp --numeric",
             "awk --assign=x=1 '{print x}' file",
-            "wget --spider https://example.com",
+            "wget --spider --max-redirect=0 https://example.com",
             "git config --list",
             "git config user.name",
             "git symbolic-ref --short HEAD",
@@ -241,7 +241,7 @@ class TestWhitelistVerbParams(HostBase):
             "ping -c 3 -M do -s 8972 10.20.1.12",
             "df -h / /data",
             "awk '{print $1}' file",
-            "wget -qO- https://example.com",
+            "wget -qO- --max-redirect=0 https://example.com",
         )
 
 
@@ -318,7 +318,9 @@ class TestBareDeviceCatastrophic(HostBase):
         )
 
     def test_device_read_and_regular_file(self):
-        self.assertReadonly("cat /dev/sda", "lsblk /dev/nvme0n1",
+        # v3.0.5：cat 裸设备整盘读判变更（与 cat < /dev/sda 同口径）
+        self.assertChange("cat /dev/sda")
+        self.assertReadonly("lsblk /dev/nvme0n1",
                             "blkid /dev/sda")
         # 普通文件 shred/dd 至少高风险变更，不只 medium
         for cmd in ("shred /tmp/file", "dd if=a of=/tmp/b"):

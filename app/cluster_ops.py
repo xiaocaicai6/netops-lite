@@ -20,7 +20,7 @@ import urllib.request
 
 from . import alerts, db, platform_log, targets
 from .devices.transport import make_transport
-from .host_transport import run_host_command
+from .host_transport import (is_metadata_host, run_host_command)
 
 
 # ------------------------------------------------------------ fabric 核查
@@ -270,14 +270,18 @@ def _parse_gid_entries(output: str) -> list[dict]:
             continue
         gid, ipv4 = m.group(4), m.group(5)
         embedded = gid.rsplit(":", 1)[-1] if ":" in gid else ""
-        is_v4_mapped = gid.lower().startswith("::ffff:") and bool(
-            re.fullmatch(r"\d+\.\d+\.\d+\.\d+", embedded))
+        is_v4_mapped = bool(re.fullmatch(
+            r"(?i)(?:::ffff:|(?:0{1,4}:){5}ffff:)"
+            r"\d+\.\d+\.\d+\.\d+", gid))
         if not is_v4_mapped:
             # 十六进制 IPv4 映射形态 ::ffff:c0a8:0101 /
             # 0000:...:ffff:c0a8:0101 同样解出内嵌 IPv4 绑定
+            # 只认合法 ::ffff:xxxx:xxxx 或全展开
+            # 0:0:0:0:0:ffff:xxxx:xxxx；截断形态
+            # （ffff:0a14:010b、0:ffff:...）不是 IPv4 映射 GID
             hex_m = re.fullmatch(
-                r"(?i)(?:0{0,4}:){0,5}:?ffff:([0-9a-f]{1,4}):"
-                r"([0-9a-f]{1,4})", gid)
+                r"(?i)(?:::ffff:|(?:0{1,4}:){5}ffff:)"
+                r"([0-9a-f]{1,4}):([0-9a-f]{1,4})", gid)
             if hex_m:
                 hi, lo = int(hex_m.group(1), 16), int(hex_m.group(2), 16)
                 embedded = (f"{hi >> 8}.{hi & 0xFF}."
@@ -288,25 +292,31 @@ def _parse_gid_entries(output: str) -> list[dict]:
             "device": m.group(1), "port": int(m.group(2)),
             "index": int(m.group(3)),
             "gid": gid, "gid_ip": gid_ip, "ipv4": ipv4,
-            "mismatch": (not is_v4_mapped
-                         and _normalize_ip_text(gid) != ipv4)
-            or (is_v4_mapped and embedded != ipv4)})
+            # GID 本体非 ::ffff: IPv4 映射一律 mismatch（fe80::、
+            # 裸 IPv4、IPv6 fabric 形态都不算 RoCE v2 IPv4 GID）
+            "mismatch": not is_v4_mapped or embedded != ipv4})
     return entries
 
 
 def _hca_core(name: str) -> str:
-    """HCA 名归一核心：rocep1s0f0 / rocnp1s0f0np0 / enp1s0f0np0
-    同一物理口在 show_gids、ibdev2netdev、ip link 三处命名
-    不同，剥 roce/roc/en 前缀、npN 后缀与前导 n 后比核心
-    （p1s0f0），GID 绑 HCA 不因命名形态误报/漏报。"""
+    """HCA 名归一核心：PCI 形态剥前缀，序号型精确绑定不碰撞。
+
+    rocep1s0f0 / rocnp1s0f0np0 / enp1s0f0np0 / roceP2p1s0f0 /
+    enP2p1s0f0np0 同一物理口在 show_gids、ibdev2netdev、
+    ip link 三处命名不同，剥 roce/roc/en 前缀、npN 后缀与
+    前导 n 后比 PCI 核心（p1s0f0 / p2p1s0f0）；PCI 域前缀
+    （0000:、pci）同样剥掉。序号型（mlx5_0、ib0、roce0）不剥
+    前缀冒充同一核心——mlx5_0 与 ib0 是不同命名空间，核心
+    保留全名精确绑定，避免序号碰撞误绑。"""
     text = (name or "").strip().lower()
-    for prefix in ("roce", "roc", "mlx5_", "ib", "en"):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-            break
-    text = re.sub(r"np\d+$", "", text)
-    if re.match(r"^np\d", text):
-        text = text[1:]
+    text = re.sub(r"^[0-9a-f]{4}:", "", text)
+    if text.startswith("pci"):
+        text = text[3:].lstrip("-_")
+    m = re.fullmatch(
+        r"(?:roce|roc|en)?n?((?:p\d+)?p\d+s\d+f\d+)(?:np\d+)?",
+        text)
+    if m:
+        return m.group(1)
     return text
 
 
@@ -499,15 +509,17 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
             add(f"节点 {member['name']}", "warn",
                 "采集超时或未取得 exit_code，节点 fabric 证据不完整")
             continue
-        rdma = re.findall(r"(\S+)\s+port\s+\d+\s+==>\s+(\S+)\s+"
-                          r"\((Up|Down)\)", out)
+        rdma = [(dev, int(port), iface, state) for dev, port,
+                iface, state in re.findall(
+                    r"(\S+)\s+port\s+(\d+)\s+==>\s+(\S+)\s+"
+                    r"\((Up|Down)\)", out)]
         link_rows = _parse_ip_link(out)
         # MTU 绑对象（5-3）：只看 ibdev2netdev 映射的 fabric
         # 网口本身的状态与 MTU；无关接口 mtu 9000 不能冒充，
         # 映射口 DOWN/缺行/MTU<9000 均不得 ok。无 RDMA 映射时
         # 无法绑定对象，判 unknown 不猜。
         fabric_ifaces = []
-        for _dev, iface, _state in rdma:
+        for _dev, _port, iface, _state in rdma:
             if iface not in fabric_ifaces:
                 fabric_ifaces.append(iface)
         # fabric IP 归属接口（ip -br addr）作第二重绑定证据
@@ -571,13 +583,18 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
                 add(f"节点 {member['name']} 高速接口 MTU", "unknown",
                     f"fabric 接口 {'、'.join(missing)} 未在 ip link "
                     "回显中，MTU 无法判定")
+            elif member_fabric_ips and not addr_seen:
+                add(f"节点 {member['name']} 高速接口 MTU", "unknown",
+                    "ip addr 证据缺失，fabric IP 归属接口无法判定，"
+                    "MTU 绑定不完整")
             else:
                 add(f"节点 {member['name']} 高速接口 MTU", "ok",
                     "fabric 接口 "
                     + "、".join(f"{iface} UP/mtu "
                                 f"{link_rows[iface]['mtu']}"
                                 for iface in fabric_ifaces))
-        down = [dev_name for dev_name, _iface, state in rdma
+        down = [f"{dev_name} port {port}"
+                for dev_name, port, _iface, state in rdma
                 if state == "Down"]
         if down:
             add(f"节点 {member['name']} RDMA 链路", "crit",
@@ -590,8 +607,11 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
                 "ibdev2netdev 无 Up/Down 证据，RDMA 链路状态未知")
         gid_by_member[member["id"]] = _parse_gid_entries(out)
         gid_context[member["id"]] = {
-            "rdma": {dev: iface for dev, iface, _st in rdma},
-            "ip_owner": ip_owner}
+            # (device, port) 精确绑定：双口 HCA 的 port1/port2
+            # 分别绑各自网口，不能只按 device 名取最后一个
+            "rdma": {(dev, port): iface
+                     for dev, port, iface, _st in rdma},
+            "ip_owner": ip_owner, "addr_seen": addr_seen}
     # GID 一致性（5-2）：索引一致还不够——每条 v2 GID 的 IP
     # 必须等于该节点已注册 fabric IP，且每个 fabric IP 都要有
     # 对应 GID；外来/陈旧 IP（如两台都写同一 IP、IP 互换）
@@ -637,34 +657,56 @@ def fabric_checks(cluster_id, fernet_key=None, username="",
                     f"GID 本体 {entry['gid']}（{gid_ip}）不等于该节点 "
                     f"fabric IP {'/'.join(fabric_ips)}")
                 continue
-            if entry["mismatch"] and entry["ipv4"] != gid_ip:
+            if entry["mismatch"]:
                 gid_problems.append(
                     f"{member['name']} GID 索引 {entry['index']} 的 "
-                    f"GID 本体 {entry['gid']} 与 IPv4 列 "
-                    f"{entry['ipv4']} 不一致")
+                    f"GID 本体 {entry['gid']} 非 ::ffff: IPv4 映射"
+                    f"或与 IPv4 列 {entry['ipv4']} 不一致")
                 continue
-            # GID 绑 HCA/接口：条目设备须是 ibdev2netdev 映射的
-            # RDMA 设备，且其网口须是该 fabric IP 的归属接口
+            # GID 绑 HCA/接口：条目 (device, port) 须精确命中
+            # ibdev2netdev 映射（PCI 形态核心归一后仍须 port
+            # 相同、候选唯一），且其网口须是该 fabric IP 的
+            # 归属接口；addr 证据缺失时归属无法判定判 unknown。
             fabric_ip = fabric_norm[gid_ip]
-            matched_device = None
+            hca_iface = None
+            if not rdma_map:
+                gid_unknown.append(
+                    f"{member['name']} 无 RDMA→网口映射，GID 索引 "
+                    f"{entry['index']} 绑定 HCA/接口无法判定")
+                continue
             if rdma_map:
-                if entry["device"] in rdma_map:
-                    matched_device = entry["device"]
+                key = (entry["device"], entry["port"])
+                if key in rdma_map:
+                    hca_iface = rdma_map[key]
                 else:
                     core = _hca_core(entry["device"])
-                    for device in rdma_map:
-                        if _hca_core(device) == core:
-                            matched_device = device
-                            break
-                if matched_device is None:
+                    candidates = [
+                        iface for (device, port), iface
+                        in rdma_map.items()
+                        if port == entry["port"]
+                        and _hca_core(device) == core]
+                    if len(candidates) == 1:
+                        hca_iface = candidates[0]
+                    elif len(candidates) > 1:
+                        gid_problems.append(
+                            f"{member['name']} GID 索引 "
+                            f"{entry['index']} 的 HCA "
+                            f"{entry['device']} port {entry['port']} "
+                            "核心归一后候选不唯一，绑定歧义")
+                        continue
+                if hca_iface is None:
                     gid_problems.append(
                         f"{member['name']} GID 索引 {entry['index']} 在 "
-                        f"未知 HCA {entry['device']} 上，与 RDMA 映射 "
-                        f"{'/'.join(sorted(rdma_map))} 不一致")
+                        f"未知 HCA {entry['device']} port "
+                        f"{entry['port']} 上，与 RDMA 映射 "
+                        f"{'/'.join(sorted(f'{d} port {pt}' for d, pt in rdma_map))} 不一致")
                     continue
             owner = ip_owner.get(fabric_ip)
-            hca_iface = rdma_map.get(matched_device) \
-                if matched_device else None
+            if hca_iface and not owner:
+                gid_unknown.append(
+                    f"{member['name']} fabric IP {fabric_ip} "
+                    "归属接口无 addr 证据，GID 绑定无法判定")
+                continue
             if owner and hca_iface and owner != hca_iface:
                 gid_problems.append(
                     f"{member['name']} GID 索引 {entry['index']} 的 "
@@ -984,22 +1026,24 @@ def service_status(cluster_id, fernet_key=None) -> dict:
             "anomalies": anomalies}
 
 
-_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog",
-                   "instance-data"}
-
-
 def _is_metadata_target(hostname: str) -> bool:
-    """云元数据/链路本地目标：推理服务永不在此，一律拒绝。"""
+    """云元数据/链路本地目标：推理服务永不在此，一律拒绝。
+
+    元数据集合与归一（IPv6 展开、v4 映射解码、metadata 短名）
+    共用 host_transport.is_metadata_host；cluster 通道另加
+    链路本地/组播/未指定地址的宽口径。"""
     host = (hostname or "").strip().lower().rstrip(".")
-    if host in _METADATA_HOSTS:
+    if is_metadata_host(host):
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) \
+            and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return bool(ip.is_link_local or ip.is_multicast
-                or ip.is_unspecified
-                or str(ip) == "100.100.100.200")
+                or ip.is_unspecified)
 
 
 def _validate_http_url(url: str) -> urllib.parse.ParseResult:
@@ -1200,6 +1244,50 @@ def _periodic_segment(scan: str, period: int) -> int:
     return longest + period if longest else 0
 
 
+def _similarity_norm(text: str) -> str:
+    """相似度归一：NFKC + casefold + 去空白标点符号。"""
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    return "".join(
+        ch for ch in normalized.casefold()
+        if unicodedata.category(ch)[0] in ("L", "N"))
+
+
+def _texts_similar(a: str, b: str) -> bool:
+    """归一后相等或字符 3-gram Jaccard ≥0.9 判相似。"""
+    na, nb = _similarity_norm(a), _similarity_norm(b)
+    if not na or not nb:
+        return na == nb and bool(na)
+    if na == nb:
+        return True
+    if len(na) < 3 or len(nb) < 3:
+        return False
+    grams_a = {na[i:i + 3] for i in range(len(na) - 2)}
+    grams_b = {nb[i:i + 3] for i in range(len(nb) - 2)}
+    union = grams_a | grams_b
+    return bool(union) and len(grams_a & grams_b) / len(union) >= 0.9
+
+
+def _largest_similarity_cluster(texts) -> int:
+    """相似度图最大连通簇大小（并查集）。"""
+    items = list(texts or [])
+    parent = list(range(len(items)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            if _texts_similar(items[i], items[j]):
+                parent[find(i)] = find(j)
+    counts: dict[int, int] = {}
+    for i in range(len(items)):
+        counts[find(i)] = counts.get(find(i), 0) + 1
+    return max(counts.values()) if counts else 0
+
+
 def check_output_sanity(text: str) -> dict:
     """输出塌缩检测：防 eager 单 token 塌缩与重复生成冒充高吞吐。
 
@@ -1215,7 +1303,8 @@ def check_output_sanity(text: str) -> dict:
     if not isinstance(text, str):
         return {"ok": False,
                 "reason": f"输出非文本（{type(text).__name__}）"}
-    cleaned = text.strip()
+    # NFKC 归一：全角 token/数字塌缩与半角同级判定
+    cleaned = unicodedata.normalize("NFKC", text).strip()
     if not cleaned:
         return {"ok": False, "reason": "输出为空"}
     if not any(unicodedata.category(ch)[0] in ("L", "N")
@@ -1234,10 +1323,11 @@ def check_output_sanity(text: str) -> dict:
                           f"{len(tokens)} 次"}
     if len(tokens) >= 8 and len(set(tokens)) <= 2:
         return {"ok": False, "reason": "输出塌缩为重复 token"}
-    # token 轮转：周期 2–8 个 token、至少 3 轮且覆盖 ≥70%
-    # （alpha beta gamma alpha beta gamma …；三 token 轮转同理）
+    # token 轮转：周期 2–64 个 token、至少 3 轮且覆盖 ≥70%
+    # （alpha beta gamma alpha beta gamma …；17/20 token
+    # 轮转恰 3 轮空格连接同样是重复生成塌缩）
     if len(tokens) >= 9:
-        for period in range(2, 9):
+        for period in range(2, 65):
             if len(tokens) < period * 3:
                 break
             matches = sum(1 for i in range(period, len(tokens))
@@ -1284,11 +1374,37 @@ def check_output_sanity(text: str) -> dict:
         normalized = []
         for sentence in sentences:
             core = re.sub(
-                r"^\s*(?:第\s*\d+\s*[项条步、.)）]?|\d+\s*[.)、:：]|"
+                r"^\s*(?:第\s*(?:\d+|[零一二三四五六七八九十百千]+)"
+                r"\s*[项条步次、.)）]?|\d+\s*[.)、:：]|"
+                r"[零一二三四五六七八九十百千]+\s*[、.)）]|"
                 r"\d+\s+|[(（]\d+[)）])\s*", "", sentence)
             core = re.sub(r"\s+", "", core).strip("，,、：:")
-            core = re.sub(r"\d+$", "", core)  # 句尾编号同样剥掉
+            # 句尾编号（阿拉伯/中文数字）同样剥掉
+            core = re.sub(r"(?:\d+|[零一二三四五六七八九十百千]+)$",
+                          "", core)
             normalized.append(core)
+        # 两句交替：A B A B A B…（两句不同、至少 3 轮、覆盖过半）
+        cores = [c for c in normalized if len(c) >= 8]
+        if len(cores) >= 6 and cores[0] != cores[1] and all(
+                cores[i] == cores[i % 2] for i in range(len(cores))):
+            covered = sum(len(c) for c in cores)
+            if covered * 2 >= len(cleaned):
+                return {"ok": False,
+                        "reason": "输出为两句交替重复，"
+                                  "疑似重复生成塌缩"}
+        # 相似句簇：句间只改少量字（3-gram Jaccard ≥0.9）的
+        # 相似句成簇 ≥3 且覆盖过半（精确重复已由下方计数覆盖）
+        long_cores = [c for c in normalized if len(c) >= 14][:200]
+        if len(long_cores) >= 3:
+            cluster = _largest_similarity_cluster(long_cores)
+            if cluster >= 3:
+                # 以簇内最长句长估算覆盖（保守下界用平均句长）
+                avg_len = sum(len(c) for c in long_cores) / \
+                    len(long_cores)
+                if cluster * avg_len * 2 >= len(cleaned):
+                    return {"ok": False,
+                            "reason": f"输出为 {cluster} 句相似句"
+                                      "重复，疑似重复生成塌缩"}
         counts = {}
         for core in normalized:
             if len(core) >= 14:
@@ -1302,7 +1418,8 @@ def check_output_sanity(text: str) -> dict:
     # （「第1次检查链路状态正常…第2次检查…」式，剥全部数字后
     # 同一句重复覆盖过半）；正常清单短语已由句长门槛保护
     if len(sentences) >= 3:
-        stripped = [re.sub(r"\d+", "", re.sub(r"\s+", "", sent))
+        stripped = [re.sub(r"(?:\d+|[零一二三四五六七八九十百千]+)",
+                           "", re.sub(r"\s+", "", sent))
                     for sent in sentences]
         counts2 = {}
         for core in stripped:
@@ -1310,7 +1427,8 @@ def check_output_sanity(text: str) -> dict:
                 counts2[core] = counts2.get(core, 0) + 1
         for core, count in counts2.items():
             if count >= 3 and count * len(core) * 2 >= len(
-                    re.sub(r"\d+", "", cleaned)):
+                    re.sub(r"(?:\d+|[零一二三四五六七八九十百千]+)",
+                           "", cleaned)):
                 return {"ok": False,
                         "reason": f"输出为同一句换计数器重复 {count} 遍，"
                                   "疑似重复生成塌缩"}
@@ -1666,11 +1784,19 @@ def service_benchmark(cluster_id, fernet_key=None, concurrency: int = 1,
             f"吞吐 {aggregate_raw:,.0f} tok/s 超过物理合理性上限"
             f"（单流 5000 tok/s × 并发 {concurrency}），"
             "疑似虚报 usage/瞬时返回")
-    elif ok and concurrency >= 4 and len(replies) >= 4 and \
-            len({r.strip() for r in replies if r.strip()}) == 1:
-        plausibility = (
-            f"并发 {concurrency} 条回复完全相同，重复样本无独立"
-            "证据，疑似缓存/虚报")
+    elif ok and replies:
+        # 重复样本按相似度簇判（NFKC+去空白标点相等或 3-gram
+        # Jaccard ≥0.9）：并发 ≥3 时最大簇 ≥3 且占比 ≥50%，或
+        # 总样本 ≤3 时簇 ≥2，吞吐数字无效（无独立证据）。
+        cluster = _largest_similarity_cluster(
+            [r for r in replies if r.strip()])
+        total = len([r for r in replies if r.strip()])
+        if (concurrency >= 3 and cluster >= 3
+                and cluster * 2 >= total) or \
+                (total <= 3 and cluster >= 2):
+            plausibility = (
+                f"并发 {concurrency} 条回复中 {cluster} 条高度"
+                "相似（重复样本簇），无独立证据，疑似缓存/虚报")
     if plausibility:
         ok = False
         failed = [{"index": 1, "ok": False,

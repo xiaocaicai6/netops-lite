@@ -2,6 +2,158 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.0.5] - 2026-12-28
+
+安全加固修复版（v3.0.4 独立对抗审计补跑确认问题 + 审计中
+新发现的一组高危，一次按根因/语义类修复，不逐 payload
+打补丁。薄 harness、厚模型、无配方清单、审批后再执行、
+任何一轮不许空气泡口径不变。只读直达必须真只读，拿不准
+判变更走审批（可见可改），仅灾难级硬拦；正常巡检不误伤。
+本版未声称独立审计通过：修复后仍待独立对抗审计复测。）
+
+### 界面与日志调优（同版追加）
+
+- **审批单视图塌陷根治**：命令序列行改网格布局，命令列保底
+  190px、按词换行（长词兜底断行，不再逐字竖排），风险徽标与
+  状态不换行，分类/风险说明/实际执行命令移入第二行说明区；
+  窄屏自动堆叠。预演结果行同口径。
+- **标签页图标与登录页**：新增天枢北斗七星 favicon（内嵌
+  SVG，离线可用）与侧边栏/登录页品牌标记；登录页排版重整，
+  主密码显示/隐藏切换、错误内嵌提示、回车提交、自动聚焦、
+  登录中防重复提交。
+- **日志降噪（据平台日志）**：Console 连接失败前端加连接中
+  防重复点击与失败冷却，后端同设备同因 60 秒只记首次；
+  经验沉淀只在新增/推翻时记录，命中累计不再刷屏；拓扑全量
+  刷新全成功且无变化不再记日志；脱敏不再误伤「密码错误」
+  等状态词。
+
+### 修复
+
+- **ANSI-C 引号脱同步与转义状态机（高危，含审计新发现）**：
+  `echo $'\'';任意命令` 与 `echo "a\\"; echo $'\''; reboot`
+  不再判只读。分类入口把 `$'...'`/`$"..."` 规范化为普通
+  引号形态，注释感知、未闭合判变更；所有扫描器统一为逐字
+  跟踪 escaped 标志的转义状态机，偶数反斜杠不转义。
+- **输入重定向敏感读（高危）**：`<`/`<>` 目标与参数同过
+  敏感路径/特殊设备检查，纯输出动词也查；`cat < /etc/shadow`、
+  `cat < /dev/tcp/...`、`cat /dev/sda`、`dd if=/dev/sda`
+  不再只读直达，裸块设备抬高风险。`/dev/kmsg|mem|tty|stdin|pts`、
+  `/proc/<pid>/cmdline` 同步收紧。
+- **事务通道 RouterOS 相对菜单行（高危）**：device_sequence
+  用 normalize_sequence 上下文 effective command 分类，
+  action/verification/rollback 共用一处，两通道同口径，
+  相对菜单行不再降级。
+- **灾难缩写展开（高危）**：华为/思科命令宇宙唯一前缀缩写
+  展开同级判定（reset saved-c、fo flash:、wr er、
+  era startup-config、rel），厂商最小缩写长 2、未知厂商
+  并集最小长 3，歧义首词不硬拦，RouterOS 不走此归一。
+- **主机中危**：敏感路径段模式+归一消解 `//`、`.`、`..`，
+  glob 段按可能展开判；.ssh/.gnupg/.aws/.kube 子路径敏感、
+  目录本身只拦读内容/递归；sed r/R 文件名过敏感检查；
+  花括号超 64 备选哨兵不回退原文；环境变量后缀语义类
+  （_PROXY/_CA_BUNDLE/_ENDPOINT/_URL 等）判变更；
+  nvidia-smi 写短选项粘连解析；kubectl Secret 任意位置；
+  docker/systemctl/kubectl 目标短选项簇内任意位置；
+  wget 非回环默认跟随重定向判变更；ss -E、dmesg -W、
+  ip monitor 挂死形态（timeout 包裹豁免）。
+- **设备中危**：RouterOS wifi security-profiles、system
+  script、/file print detail|contents 敏感读；/user 与
+  user/group、script/scheduler/netwatch、container、
+  开 telnet/ftp/www/api、certificate import 抬高风险
+  （开 ssh 中风险）；follow/interval=/无 once monitor/
+  torch/ping 无 count 或 count>100 挂死形态走审批；
+  整段配置行尾中文注释只剥注释保留命令，description/
+  remark/banner/alias、引号内 #、ACL 序号行不剥。
+- **fabric/测速**：GID 本体非 ::ffff: 映射一律 mismatch；
+  HCA 序号型精确绑定不碰撞、PCI 形态剥前缀，ibdev2netdev
+  按 (device,port) 精确命中；addr 证据缺失判 unknown；
+  测速重复按相似度簇判定无效；sanity 塌缩补 NFKC、
+  轮转周期 2–16、两句交替、相似句簇、中文数字编号剥离。
+- **API/其它**：expect_regex 拒反向引用与量词作用于含
+  交替/量词/可选的组，存量危险 pattern 执行拒绝；cluster
+  元数据地址共用整数/十六进制/八进制解码判定；
+  file_transfer 路径规范化后判敏感、扩 /dev 与目录形态、
+  穿越判高风险；空气泡长文本线性扫描，10 万字 <2 秒。
+- **独立审计 A/C 两路复测修复（中危降级与假成功/空气泡）**：
+  RouterOS 菜单上下文跟踪支持逐段相对进入（/interface 后
+  bridge 再 set、/ip 后 service 再 enable telnet、无斜杠
+  user 后 add、.. 回退后重入），effective command 与绝对
+  形态同口径判 high，菜单行 + 相对 print 判只读不过拦；
+  菜单/动词 2 字母缩写（/us/add、/ip/se/enable、
+  /interface/br/set、/system/scr|sc/add、相对行
+  ad/en/se/re/di）与参数缩写（det/cont/fol/show-sens/
+  inter=/fil=）按可能展开的最坏语义 fail-closed 抬级，
+  不依赖真机是否接受；华为/思科缩写宇宙补 reboot/restart
+  （reb/rebo 与 reboot 同为 high）。空气短语/语气词按
+  重复分段剥离判定（模型未返回内容×2000、暂无回复×3、
+  hmm/um/lol 重复仍是空气），长文本空链接超长 URL、
+  脚注标记堆叠、隐藏元素不算可见实质。元数据地址各通道
+  共用同一集合与归一（fd00:ec2::254 展开式、
+  ::ffff:169.254.169.254、::ffff:a9fe:a9fe、
+  metadata.google/metadata 短名）。expect_regex 拒相邻
+  可变长量词/组串（a*a*a*a*b、.*.*.*x、
+  [a-z]*[a-z]*[a-z]*!、(?:a|aa) 重复），全局标志
+  (?i)ok、(?s).* 放行。低危顺手修：截断十六进制 GID
+  （ffff:0a14:010b）不认映射、无 RDMA 映射时 GID 项判
+  unknown、sanity token 轮转周期扩至 64（17/20 token
+  恰 3 轮）、file_transfer 写 id_rsa/authorized_keys/
+  .bashrc/cron 目录//usr/local/bin 抬 high。
+
+- **独立复审两组中危 + 低危修复**：expect_regex 判定层
+  量词串计数不被必选单字/零长组清零——零长/可空组
+  （(?:)、(?:a{0})、(?:|)）不算分隔，必选单字分隔后
+  可变长原子累计 >3 即拒（.*a×8+b、a*(?:)×8+b 等），
+  分隔字与两侧字符集不交时分区确定不累计；定长交替组
+  （(abc|def)+，分支等长且首字不交）与 IP 形态
+  （\d{1,3}(\.\d{1,3}){3}）放行。执行层验证正则改
+  子进程搜索带 2 秒超时兜底，超时判验证 failed 并杀
+  子进程，不挂调用线程、不留僵尸线程。RouterOS 短缩写
+  阈值残留清零：短参数名（in=/fi=/f=/show/d/s）按
+  interval/file/show-sensitive/detail 最坏语义判
+  change，1 字母菜单/动词/服务名段（/u/add、
+  /i/se/enable telnet、/s/script/add、
+  /ip/service/enable t）按可能展开的最坏语义判 high，
+  正常巡检 print/stats/where/count-only 不误伤。空气
+  短语同义补全：模型未返回任何内容/模型没有返回内容/
+  暂无回复内容/没有回复/暂无内容、繁体模型未返回內容、
+  全角 ｈｍｍ/ＨＭＭ（NFKC 归一）、no response 与
+  处理中/请稍候重复、空气短语加单个尾字均判空气，
+  正常短确认（好的/ok/已完成）不受影响。
+
+- **终审两组中危 + 一组低危修复**：expect_regex 判定层
+  建模标志与转义语义——(?i) 全局/作用域（(?-i:) 关闭）
+  使字符集大小写折叠（含 i/İ/ı、s/ſ、k/K 等价类）后判
+  重叠，(?i)[a]*A 重复、(?i)(aB|Ab)+ 与包装组
+  (?i:(aB|Ab))+$ 拒；(?x) 类外空白/# 注释不是必选分隔，
+  (?x)a* a* 重复与注释分隔版按相邻串拒，类内空白、\ 、
+  \# 仍字面量；字符类内转义正确解码建集
+  （[\x41]=[\101]=A、[\b]=退格、范围端点可转义），
+  类外 \xHH/\uHHHH/\0oo 同解码，拿不准按重叠拒；
+  IP、定长交替、(?i)ok 等正常形态不误拒，执行层子进程
+  超时兜底保留。RouterOS /ip/service enable 的未知/
+  选择器/序号目标（[find]、[find name~"tel"]、0、无目标）
+  按最坏语义（可能含 telnet 等明文服务）抬 high，与
+  enable telnet、set [find] disabled=no 同级，相对菜单行
+  同口径；明确 ssh/https/winbox（含 [find name=ssh]、
+  set ssh disabled=no）保持 medium。空气同义按构成语义
+  组合生成（否定×任何×回复类名词、否定×给出/收到等动词、
+  为空类、等待类、英文 no/empty×output/content 与
+  model returned nothing），暂无任何回复/没有任何内容/
+  未收到任何回复/暫無任何回覆、返回为空/输出为空/
+  模型返回为空、尚未/还未回复、稍等一下/等一下/稍候
+  片刻/正在等待回复、模型未给出回复/模型沒有給出回覆
+  均判空气，正常短确认不受影响。
+- **空气同义低危漏判补齐**：回复类名词集加答复/答案/
+  回应，否定集加还没有/还没/尚未有/暂未收到，组合生成
+  暂无答复/没有答复/暂无任何答复/未收到答复、还没有/
+  还没回复、尚未有答复、暂未收到回应、答案为空/回应
+  为空等整类（裸还没有/还没是短答复，不判空）；英文补
+  response/answer/reply/output is empty、waiting for
+  reply/response、please wait a moment/second、no reply
+  yet、model gave no reply、the model returned nothing
+  形态。正常短确认（好的/ok/已完成）与带实质后文
+  （等一下端口已恢复、no output from device）不误杀。
+
 ## [3.0.4] - 2026-12-27
 
 安全加固修复版（v3.0.3 推送后对抗审计 31 组问题 + 独立审计

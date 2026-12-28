@@ -514,10 +514,12 @@ def refresh_topology(fernet_key, username="", device_ids=None) -> dict:
         if not device_ids:
             db.set_setting("topology_last_refresh_at", refreshed_at)
         ok_count = sum(1 for d in details if d["ok"])
-        db.audit(username, "拓扑刷新",
-                 f"刷新 {len(devices)} 台设备：成功 {ok_count} 台，"
-                 f"失败 {len(devices) - ok_count} 台，"
-                 f"变化事件 {len(all_events)} 条")
+        # 定时刷新全成功且无变化不刷日志；手动/失败/有变化照常记录
+        if device_ids or all_events or ok_count != len(devices):
+            db.audit(username, "拓扑刷新",
+                     f"刷新 {len(devices)} 台设备：成功 {ok_count} 台，"
+                     f"失败 {len(devices) - ok_count} 台，"
+                     f"变化事件 {len(all_events)} 条")
         return {"ok": ok_count == len(devices), "running": False,
                 "refreshed_at": refreshed_at,
                 "refreshed": ok_count,

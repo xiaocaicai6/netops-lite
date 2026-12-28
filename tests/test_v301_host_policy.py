@@ -245,8 +245,8 @@ class TestWriteParamsPerVerb(HostPolicyBase):
             "curl -X GET https://example.com",
             "curl --request GET https://example.com",
             "curl -o- https://example.com",
-            "wget -qO- https://example.com",
-            "wget --spider https://example.com",
+            "wget -qO- --max-redirect=0 https://example.com",
+            "wget --spider --max-redirect=0 https://example.com",
         )
 
     def test_sort_uniq_sar_output(self):

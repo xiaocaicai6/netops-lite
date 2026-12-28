@@ -1000,16 +1000,258 @@ SYSTEM_PROMPT = """你是网络与算力基础设施运维专家，服务于一�
 _INTERJECTION_ONLY = set("嗯啊哦喔噢唔呃额哈嘿哎呀啦吧呢嘛哇哼呵嘻哟")
 _INTERJECTION_WORDS = {"uh", "um", "er", "ah", "oh", "hmm", "huh",
                        "mm", "mhm", "lol", "hehe", "haha"}
-_AIR_PHRASES = {"模型未返回内容", "模型没有回答", "模型未返回",
-                "没有返回任何内容", "无回复", "暂无回复"}
+# 空气短语按构成语义组合生成，不逐条枚举同义句：主语
+# （空/模型）× 否定（未/没有/没/暂无/无/尚未/还未/未曾/
+# 还没有/还没/尚未有/暂未收到）×（任何）× 回复类名词
+# （回复/回答/响应/内容/输出/结果/返回/答复/答案/回应），
+# 及否定×动词（返回/回复/回答/响应/输出/给出/收到/
+# 提供）×（任何）× 名词——暂无任何回复、没有任何内容、
+# 未收到任何回复、模型未给出回复、尚未/还未回复、暂无
+# 答复、未收到答复、还没有/还没回复、尚未有答复、暂未
+# 收到回应同类全覆盖（裸还没有/还没是短答复，不判空）；
+# 为空类（名词 + 为空/是空的，空+名词，含答案/回应为
+# 空）；等待类（稍等/稍候/等/等待 + 一下/片刻/一会，
+# 正在/还在等待+回复类名词）；英文（no/empty × response/
+# reply/answer/output/content/result、名词 is empty、
+# waiting for（a/the）名词、（please）wait a moment/
+# second、no 名词 yet、（the）model gave/returned/
+# provided no 名词、the model returned nothing、wait
+# please，核心已去空格标点并小写）。繁体经
+# _AIR_TRAD_MAP 归一后命中（暫無任何回覆/模型沒有給出
+# 回覆/輸出為空/還未回覆/暫無答覆/還沒有回應），
+# 全角经 NFKC 归一（ｈｍｍ/ＨＭＭ -> hmm）。只在核心能被
+# 空气短语完整分段（或加单个尾字）时判空，带实质后文的
+# 句子与正常短确认不受影响。
+def _build_air_phrases() -> set:
+    phrases = set()
+    nouns = ("回复", "回答", "响应", "内容", "输出", "结果",
+             "返回", "答复", "答案", "回应")
+    # 给出/收到/提供的宾语是回复类名词（返回作宾语不通，
+    # 排除；答复/答案/回应同入）
+    object_nouns = tuple(n for n in nouns if n != "返回")
+    verb_nouns = {
+        "返回": ("", "内容", "结果", "回复"),
+        "回复": ("", "内容"), "回答": ("", "内容"),
+        "响应": ("", "内容"),
+        "输出": ("", "内容", "结果"),
+        "给出": object_nouns, "收到": object_nouns,
+        "提供": object_nouns,
+    }
+    for subject in ("", "模型"):
+        for negation in ("未", "没有", "没", "暂无", "无",
+                         "尚未", "还未", "未曾", "不曾",
+                         "还没有", "还没", "尚未有",
+                         "暂未收到"):
+            for noun in nouns:
+                phrases.add(f"{subject}{negation}{noun}")
+                phrases.add(f"{subject}{negation}任何{noun}")
+            for verb, objects in verb_nouns.items():
+                phrases.add(f"{subject}{negation}{verb}")
+                for obj in objects:
+                    if obj:
+                        phrases.add(
+                            f"{subject}{negation}{verb}{obj}")
+                        phrases.add(
+                            f"{subject}{negation}{verb}任何{obj}")
+        for noun in nouns:
+            phrases.add(f"{subject}{noun}为空")
+            phrases.add(f"{subject}{noun}是空的")
+            phrases.add(f"{subject}空{noun}")
+    phrases |= {"为空", "是空的", "空的"}
+    # 等待/处理类
+    for prefix in ("", "请"):
+        for wait in ("稍等", "稍候"):
+            for suffix in ("", "一下", "片刻", "一会", "一会儿"):
+                phrases.add(f"{prefix}{wait}{suffix}")
+        for suffix in ("一下", "片刻", "一会", "一会儿"):
+            phrases.add(f"{prefix}等{suffix}")
+        phrases.add(f"{prefix}等待")
+        phrases.add(f"{prefix}等待一下")
+        phrases.add(f"{prefix}等待片刻")
+    for prefix in ("正在", "还在", "仍在"):
+        phrases.add(f"{prefix}等待")
+        phrases.add(f"{prefix}等")
+        for noun in nouns:
+            phrases.add(f"{prefix}等待{noun}")
+            phrases.add(f"{prefix}等{noun}")
+        for doing in ("处理", "生成", "思考", "加载", "载入"):
+            phrases.add(f"{prefix}{doing}")
+            phrases.add(f"{prefix}{doing}中")
+    phrases |= {"等待中", "处理中", "加载中", "载入中",
+                "思考中", "生成中"}
+    for noun in nouns:
+        phrases.add(f"等待{noun}")
+    # 英文等价（核心去空格标点小写后形态）
+    en_nouns = ("response", "reply", "answer", "output",
+                "content", "result")
+    for subject in ("", "model", "themodel"):
+        for negation in ("no", "empty"):
+            for noun in en_nouns:
+                phrases.add(f"{subject}{negation}{noun}")
+        for verb in ("returned", "gave", "provided", ""):
+            phrases.add(f"{subject}{verb}nothing")
+        # （the）model gave/returned/provided no + 名词
+        for verb in ("gave", "returned", "provided"):
+            for noun in en_nouns:
+                phrases.add(f"{subject}{verb}no{noun}")
+    for noun in en_nouns:
+        # 名词 is empty（含 the/model 前缀）、no 名词 yet
+        for subject in ("", "the", "model"):
+            phrases.add(f"{subject}{noun}isempty")
+        phrases.add(f"no{noun}yet")
+        # （still）waiting for（a/an/the）名词
+        for prefix in ("", "still"):
+            for article in ("", "a", "an", "the"):
+                phrases.add(
+                    f"{prefix}waitingfor{article}{noun}")
+    phrases.add("nothingyet")
+    # （please）wait a moment/second
+    for prefix in ("", "please"):
+        for unit in ("moment", "second"):
+            phrases.add(f"{prefix}waita{unit}")
+    phrases |= {"nothing", "empty", "nothingreturned",
+                "processing", "pleasewait", "waitplease",
+                "waitamoment", "justamoment", "onemoment",
+                "pleaseholdon", "holdonplease", "loading",
+                "thinking"}
+    return phrases
+
+
+_AIR_PHRASES = _build_air_phrases()
+_AIR_TRAD_MAP = str.maketrans({
+    "內": "内", "暫": "暂", "無": "无", "覆": "复", "沒": "没",
+    "請": "请", "處": "处", "應": "应", "輸": "输", "響": "响",
+    "載": "载", "給": "给", "還": "还", "為": "为", "麼": "么",
+    "這": "这", "個": "个", "們": "们", "時": "时", "間": "间",
+    "會": "会"})
+
+
+def _visible_core_long(text: str) -> str:
+    """长文本可见核心的线性扫描（空气泡判定限长路径）。
+
+    逐字一遍：HTML 注释/隐藏元素与 Markdown 链接 URL 跳过
+    （空链接 [](超长URL) 的 URL 不算可见结论，闭合括号位置
+    预计算后指针查找，不回溯），图片 alt/链接文字保留，
+    链接引用定义整行、脚注标记跳过；收集全部 L/N 核心供
+    空气短语重复剥离判定（模型未返回内容×2000 仍是空气）。
+    10 万字对抗输入（未闭合括号/注释/标签）仍线性完成。"""
+    s = html.unescape(text)
+    core = []
+    i, n = 0, len(s)
+    line_start = True
+    close_positions = None  # {')': [...], ']': [...]} 懒预计算
+    close_ptr = {")": 0, "]": 0}
+    lowered = None
+
+    def add_text(segment):
+        for c in segment:
+            if unicodedata.category(c)[0] in ("L", "N") and c not in (
+                    "\u115f\u1160\u3164\uffa0\u17b4\u17b5\u2800"
+                    "\u034f\u061c\u180e\ufffc\u2065"):
+                core.append(c)
+
+    while i < n:
+        ch = s[i]
+        if line_start:
+            # 链接引用定义行：[id]: url 整行渲染无文本
+            if ch == "[":
+                close = s.find("]:", i, i + 200)
+                if close >= 0:
+                    end = s.find("\n", close)
+                    i = n if end < 0 else end + 1
+                    continue
+            line_start = ch in " \t"
+        if ch == "\n":
+            line_start = True
+            i += 1
+            continue
+        if ch == "<":
+            if s.startswith("<!--", i):
+                end = s.find("-->", i + 4)
+                if end < 0:
+                    break  # 未闭合注释吞掉其余（线性收尾）
+                i = end + 3
+                continue
+            end = s.find(">", i + 1, i + 2000)
+            if end >= 0:
+                tag = s[i + 1:end]
+                tag_low = tag.lower()
+                hidden = re.match(
+                    r"(span|div|p|section|article)\b", tag_low)
+                if hidden and ("hidden" in tag_low
+                               or "display:none" in tag_low.replace(
+                                   " ", "")
+                               or "visibility:hidden" in
+                               tag_low.replace(" ", "")):
+                    # 隐藏元素整段不可见，跳到闭合标签
+                    if lowered is None:
+                        lowered = s.lower()
+                    close_tag = lowered.find(
+                        "</" + hidden.group(1), end)
+                    if close_tag < 0:
+                        break
+                    gt = s.find(">", close_tag)
+                    i = n if gt < 0 else gt + 1
+                    continue
+                alt = re.search(
+                    r"(?i)\balt\s*=\s*[\"']([^\"']*)[\"']", tag) \
+                    if tag[:3].lower() == "img" else None
+                if alt:
+                    add_text(alt.group(1))
+                i = end + 1
+                continue
+            i += 1
+            continue
+        if ch == "[" or (ch == "!" and s[i + 1:i + 2] == "["):
+            start = i + 1 if ch == "!" else i
+            close = s.find("]", start + 1, start + 2000)
+            if close >= 0 and s[start + 1:start + 2] == "^":
+                # 脚注标记 [^1] 本身无正文，重复堆叠也不算实质
+                i = close + 1
+                continue
+            if close >= 0 and s[close + 1:close + 2] in ("(", "["):
+                bracket = s[close + 1]
+                want = ")" if bracket == "(" else "]"
+                if close_positions is None:
+                    close_positions = {")": [], "]": []}
+                    for pos, c in enumerate(s):
+                        if c in close_positions:
+                            close_positions[c].append(pos)
+                positions = close_positions[want]
+                ptr = close_ptr[want]
+                while ptr < len(positions) \
+                        and positions[ptr] < close + 2:
+                    ptr += 1
+                close_ptr[want] = ptr
+                if ptr < len(positions):
+                    # 只留链接文字/图片 alt，URL 不算可见结论
+                    # （空链接 + 超长 URL 同样不算）
+                    add_text(s[start + 1:close])
+                    i = positions[ptr] + 1
+                    continue
+            i += 1
+            continue
+        add_text(ch)
+        i += 1
+    return "".join(core)
 
 
 def _visible_reply_core(text) -> str:
     """提取渲染后可见的字母/数字核心（供空气泡判定）。"""
     if not isinstance(text, str):
         return ""
+    # NFKC 归一：全角字母/数字（ｈｍｍ/ＨＭＭ/ｏｋ）与兼容
+    # 字形先折成普通形态再判定，空气与实质口径一致
+    text = unicodedata.normalize("NFKC", text)
+    if len(text) > 8000:
+        return _visible_core_long(text)
     s = html.unescape(text)
     s = re.sub(r"<!--.*?-->", " ", s, flags=re.S)
+    # 隐藏元素（hidden/display:none）渲染不可见，整段剥离
+    s = re.sub(
+        r"<(span|div|p|section|article)\b[^>]*"
+        r"(?:hidden|display\s*:\s*none|visibility\s*:\s*hidden)"
+        r"[^>]*>.*?</\1>", " ", s, flags=re.S | re.I)
     # 图片只留 alt、链接只留链接文字（URL 本身不算可见结论）
     s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r" \1 ", s)
     s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r" \1 ", s)
@@ -1066,16 +1308,47 @@ def _visible_reply_core(text) -> str:
     return "".join(core_chars)
 
 
+def _air_only_core(core: str) -> bool:
+    """核心是否全由空气短语/语气词重复拼接而成。
+
+    模型未返回内容×2、暂无回复×3、hmm/um/lol 重复、长文本
+    空气短语×2000 都不增实质：按空气短语+语气词字典做
+    分段可达判定（首字索引，线性），能完整分段即空气。
+    归一口径：NFKC（全角 ｈｍｍ/ＨＭＭ）+ 小写 + 繁体转简
+    （模型未返回內容/暫無回覆）；空气短语后只剩单个尾字
+    （模型未返回内容x/没有回复了/处理中…）同样是空气，
+    尾字不构成结论。纯语气词加一字（如嗯好）不走尾字
+    容忍，短确认不受影响。"""
+    lowered = unicodedata.normalize("NFKC", core).lower() \
+        .translate(_AIR_TRAD_MAP)
+    by_first: dict[str, list[str]] = {}
+    for token in _AIR_PHRASES | _INTERJECTION_WORDS \
+            | _INTERJECTION_ONLY:
+        by_first.setdefault(token[0], []).append(token)
+    reachable = bytearray(len(lowered) + 1)
+    with_phrase = bytearray(len(lowered) + 1)
+    reachable[0] = 1
+    for i in range(len(lowered)):
+        if not reachable[i]:
+            continue
+        for token in by_first.get(lowered[i], ()):
+            if lowered.startswith(token, i):
+                end = i + len(token)
+                reachable[end] = 1
+                if with_phrase[i] or token in _AIR_PHRASES:
+                    with_phrase[end] = 1
+    if reachable[len(lowered)]:
+        return True
+    # 空气短语 + 单个尾字：分段到倒数第二字且含空气短语
+    return len(lowered) >= 2 and bool(with_phrase[len(lowered) - 1])
+
+
 def _is_substantive_reply(text) -> bool:
     """回复是否有可见实质内容（短确认放行、纯语气词拦截）。"""
     core = _visible_reply_core(text)
     if not core:
         return False
-    if core in _AIR_PHRASES:
-        return False
-    if all(ch in _INTERJECTION_ONLY for ch in core):
-        return False
-    if core.lower() in _INTERJECTION_WORDS:
+    if _air_only_core(core):
         return False
     return True
 

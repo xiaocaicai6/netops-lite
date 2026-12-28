@@ -110,13 +110,30 @@ def _ros_expand_segment(segment: str) -> str:
 
 
 def _ros_verb_candidates(segment: str) -> list[str]:
-    """段作为动词缩写的候选完整动词（精确命中返回自身）。"""
+    """段作为动词缩写的候选完整动词（精确命中返回自身）。
+
+    2 字母缩写（ad/en/se/re/di）与 1 字母段同样有候选：
+    RouterOS 接受唯一前缀缩写，歧义缩写按可能展开的最坏
+    语义抬级，不依赖真机是否接受（fail-closed）。"""
     seg = segment.lower()
     if seg in ROS_VERBS:
         return [seg]
-    if len(seg) < 3:
+    if not seg:
         return []
     return [verb for verb in ROS_VERBS if verb.startswith(seg)]
+
+
+def _ros_menu_candidates(segment: str) -> list[str]:
+    """段作为菜单缩写的候选完整菜单段（精确命中返回自身）。"""
+    seg = segment.lower()
+    if seg in ROS_MENU_SEGMENTS:
+        return [seg]
+    if not seg:
+        return []
+    # 1 字母菜单段（/u/add、/i/se/enable、/s/script/add）同样
+    # 按可能展开的最坏语义判定，不因过短跳过降为 medium
+    return [word for word in ROS_MENU_SEGMENTS
+            if word.startswith(seg)]
 
 
 # ------------------------------------------------------------------ 占位参数
@@ -566,7 +583,19 @@ def syntax_family(vendor: str | None, commands: list[str] | None = None) -> str:
         return "cn"
     text = "\n".join(commands or []).lower()
     if re.search(r"(?m)^\s*/[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)+", text) \
-            or re.search(r"(?m)^\s*/(export|ping|quit)\b", text):
+            or re.search(r"(?m)^\s*/(export|ping|quit)\b", text) \
+            or re.search(
+                r"(?m)^\s*/(interface|ip|ipv6|system|user|tool|file|"
+                r"log|container|certificate|ppp|queue|routing|snmp|"
+                r"radius|disk|store|caps-man|mpls)\b", text) \
+            or (re.search(r"(?m)^\s*(interface|bridge|service|"
+                          r"script|user|system|ip)\s*$", text)
+                and re.search(
+                    r"(?m)^\s*(add|set|enable|disable|remove|print)"
+                    r"\s+\S+=", text)):
+        # 嵌套菜单相对行序列（/ip + service + enable telnet、
+        # user + add name=...）同样是 RouterOS 独有形态，
+        # 未知厂商时不得落到 cn 口径降级。
         return "mikrotik"
     if re.search(r"(?m)^\s*(configure terminal|conf t|show |hostname |"
                  r"router (ospf|bgp)|line (vty|console)|switchport)\b", text):
@@ -608,7 +637,7 @@ def parse_ros_command(command: str, vendor: str | None = None) -> dict | None:
     cmd = str(command or "").strip()
     if not cmd or not _ros_applicable(cmd, vendor):
         return None
-    if cmd in ("/", ".."):
+    if cmd == "/" or re.fullmatch(r"(?:\.\./)*\.\.", cmd):
         return {"path": [], "verb": "", "args": "", "menu_only": True,
                 "absolute": cmd == "/", "nav": cmd}
     if cmd.startswith(":") or cmd.startswith("{"):
@@ -620,49 +649,126 @@ def parse_ros_command(command: str, vendor: str | None = None) -> dict | None:
     absolute = tokens[0].startswith("/")
     segments: list[str] = []
     idx = 0
-    if absolute:
-        segments = [_ros_expand_segment(s)
-                    for s in tokens[0].split("/") if s]
-        idx = 1
-    # 消费后续纯词 token 作为菜单段，直到命中动词或参数形态
     verb = ""
+    verb_candidates: list[str] = []
+
+    def append_segment(raw: str) -> None:
+        # .. 回退一段：相对路径里与前段相消，消不掉的保留标记
+        # 交序列上下文解析；绝对路径在根目录回退仍是根。
+        if raw == ".":
+            return
+        if raw == "..":
+            if segments and segments[-1] != "..":
+                segments.pop()
+            elif not absolute:
+                segments.append("..")
+            return
+        segments.append(_ros_expand_segment(raw))
+
+    def verb_abbrev_at(pos: int) -> list[str]:
+        """pos 处 token 作为动词缩写的候选（带参数才成立）。
+
+        ad name=x / en telnet / se bridge1 mtu= / re admin /
+        di ssh 的首词是动词缩写；se en telnet 的 se 后跟动词
+        缩写 en，是菜单段缩写（service）不是 set。精确菜单段
+        （bridge/script/ssh）不当动词缩写。"""
+        if pos >= len(tokens):
+            return []
+        low = tokens[pos].lower()
+        if low in ROS_MENU_SEGMENTS or low in ROS_VERBS:
+            return []
+        if not re.fullmatch(r"[a-z][a-z-]*", low):
+            return []
+        candidates = _ros_verb_candidates(low)
+        if not candidates or pos + 1 >= len(tokens):
+            return []
+        nxt = tokens[pos + 1].lower()
+        if _ros_expand_segment(nxt) in ROS_VERBS:
+            return []
+        if verb_abbrev_at(pos + 1):
+            return []
+        return candidates
+
+    if absolute or "/" in tokens[0]:
+        # 斜杠路径（绝对 /user/add、相对 user/add、../user/add）
+        for raw in tokens[0].split("/"):
+            if raw:
+                append_segment(raw.lower())
+        idx = 1
+    # 动词已在首段路径末尾（如 /user/remove admin、/user/dis admin）：
+    # 其后全是参数，admin/ssh/where 等纯字母参数不能再吞成菜单段。
     if segments and segments[-1] in ROS_VERBS:
-        # 动词已在首段路径末尾（如 /user/remove admin）：其后全是参数，
-        # admin/ssh/where 等纯字母参数不能再吞成菜单段。
         verb = segments.pop()
         return {"path": segments, "verb": verb,
                 "args": " ".join(tokens[idx:]),
                 "menu_only": False, "absolute": absolute, "nav": ""}
+    if segments and idx < len(tokens):
+        last = segments[-1]
+        candidates = _ros_verb_candidates(last) \
+            if last not in ROS_MENU_SEGMENTS else []
+        if candidates:
+            segments.pop()
+            verb_candidates = candidates
+            verb = candidates[0] if len(candidates) == 1 else last
+            return {"path": segments, "verb": verb,
+                    "verb_candidates": verb_candidates,
+                    "args": " ".join(tokens[idx:]),
+                    "menu_only": False, "absolute": absolute,
+                    "nav": ""}
+    # 消费后续纯词 token 作为菜单段，直到命中动词或参数形态
     while idx < len(tokens):
         token = tokens[idx]
         low = token.lower()
+        if low == "..":
+            append_segment("..")
+            idx += 1
+            continue
         expanded = _ros_expand_segment(low)
         if expanded in ROS_VERBS:
             verb = expanded
+            idx += 1
+            break
+        candidates = verb_abbrev_at(idx)
+        if candidates:
+            verb_candidates = candidates
+            verb = candidates[0] if len(candidates) == 1 else low
             idx += 1
             break
         if re.fullmatch(r"[a-z][a-z-]*", low):
             # 菜单段为纯字母/连字符；ether1/qsfp28-1-1 等带数字的
             # 目标名是参数，不能吞成菜单段（否则动词判定错位）。
             # 缩写段归一（inter->interface、prin->print 已在上方判动词）。
-            segments.append(expanded)
+            append_segment(low)
             idx += 1
             continue
         break
     if not verb and segments and segments[-1] in ROS_VERBS:
         verb = segments.pop()
-    if not absolute and not verb:
-        # 相对形态只认动词开头的行（add/set/print/...）；
-        # 裸菜单词（如 interface bridge）上下文不明，不猜。
-        return None
-    if not absolute and segments:
-        # 动词前还有菜单段（如 bridge port print）：相对路径，保留。
-        pass
     args = " ".join(tokens[idx:])
-    return {"path": segments, "verb": verb, "args": args,
-            "menu_only": bool(absolute and not verb and not args),
-            "absolute": absolute, "nav": ""}
-
+    if not verb and not args:
+        # 菜单导航行：绝对路径，或相对逐段进入（bridge、service、
+        # user、interface bridge、菜单缩写 se/br）。相对段必须
+        # 是已知菜单段或菜单缩写候选，未知裸词不猜成导航。
+        if absolute:
+            menu_only = True
+        else:
+            menu_only = bool(segments) and all(
+                seg == ".." or seg in ROS_MENU_SEGMENTS
+                or _ros_menu_candidates(seg) for seg in segments)
+            if not segments and "/" in tokens[0]:
+                menu_only = True  # user/.. 等回退到当前菜单
+        if menu_only:
+            return {"path": segments, "verb": "", "args": "",
+                    "menu_only": True, "absolute": absolute,
+                    "nav": ""}
+        return None
+    if not absolute and not verb:
+        return None
+    result = {"path": segments, "verb": verb, "args": args,
+              "menu_only": False, "absolute": absolute, "nav": ""}
+    if verb_candidates:
+        result["verb_candidates"] = verb_candidates
+    return result
 
 def _ros_strip_quoted(command: str) -> str:
     """去掉引号内文本，避免 comment="reboot" 等参数值误触发分级。"""
@@ -710,8 +816,36 @@ def _ros_file_write(masked: str) -> bool:
 
     只认参数位 file（行首或空白/[/{/;/（ 之后），profile=、
     file-name=、name=file=x 等值内文本不触发；引号内已掩码。
+    参数名缩写 fil=/fi=/f= 同样按 file 写文件 fail-closed，
+    不因参数名过短跳过（/export fi=out、/interface/print
+    fi=out.txt 不得只读直达）。
     """
-    return bool(re.search(r"(?i)(?:^|[\s\[\{\(;])file\s*=", masked))
+    return bool(re.search(
+        r"(?i)(?:^|[\s\[\{\(;])(?:file|fil|fi|f)\s*=", masked))
+
+
+def _ros_param_abbrev(args_masked: str, full: str,
+                      min_len: int = 1) -> bool:
+    """参数区是否含 full 的缩写形态（裸词或 name= 参数名）。
+
+    det/cont/fol/show-sens/inter= 这类缩写按完整参数的最坏
+    语义判定，不依赖真机是否接受缩写；短参数名同样不跳过
+    ——in=/i= 可能是 interval（挂死）、fi=/f= 可能是 file
+    （写文件）、裸 d 可能是 detail、show/s 可能是
+    show-sensitive（泄密），歧义按最坏语义判 change 走审批，
+    与 fail-closed 口径一致。精确形态也算命中。裸词只认
+    完整 token（where 值、name= 值不算），参数名只认
+    = 前的名称位。正常巡检的完整参数（stats/where/
+    count-only/detail 于非 file 菜单）不命中敏感/挂死表，
+    不误伤。"""
+    for token in re.split(r"[\s\[\](),;]+", args_masked.lower()):
+        if not token:
+            continue
+        name = token.split("=", 1)[0] if "=" in token else token
+        if len(name) >= min_len and full.startswith(name) \
+                and re.fullmatch(r"[a-z][a-z-]*", name):
+            return True
+    return False
 
 
 def _ros_bracket_spans(masked: str) -> tuple[list[tuple[int, int, int]], bool]:
@@ -1329,21 +1463,61 @@ _ROS_SENSITIVE_PATHS = (
     ("ip", "ipsec", "identity"), ("radius",),
     ("ip", "hotspot", "user"), ("user-manager", "user"),
     ("interface", "wireless", "security-profiles"),
+    ("interface", "wifi", "security-profiles"),
     ("caps-man", "security"),
+    # 脚本源码常含明文口令，print 即泄密面
+    ("system", "script"),
 )
 
 
 def _ros_sensitive_issue(parsed: dict, base: str):
     """show-sensitive / 凭据菜单敏感读面判定，返回说明或 None。"""
     masked = _ros_mask_quoted(base)[0].lower()
-    if "show-sensitive" in masked:
-        return ("show-sensitive 输出未脱敏凭据，不按只读直达，"
-                "将走审批由管理员确认。")
+    args_masked = _ros_mask_quoted(parsed.get("args") or "")[0].lower()
+    if "show-sensitive" in masked or _ros_param_abbrev(
+            args_masked, "show-sensitive"):
+        return ("show-sensitive（含缩写 show-sens）输出未脱敏凭据，"
+                "不按只读直达，将走审批由管理员确认。")
     path = tuple(parsed.get("path") or ())
     for sensitive in _ROS_SENSITIVE_PATHS:
         if path[:len(sensitive)] == sensitive:
             return (f"/{'/'.join(sensitive)} 打印凭据类信息，"
                     "不按只读直达，将走审批由管理员确认。")
+    # /file print detail|contents 读文件内容（普通 /file print
+    # 只列文件名，保持只读）
+    if path == ("file",) and parsed.get("verb") == "print":
+        args = _ros_mask_quoted(parsed.get("args") or "")[0].lower()
+        if _ros_param_abbrev(args, "detail") \
+                or _ros_param_abbrev(args, "contents"):
+            return ("/file print detail/contents（含缩写 det/cont）"
+                    "读取文件内容，不按只读直达，"
+                    "将走审批由管理员确认。")
+    return None
+
+
+def _ros_hang_issue(parsed: dict) -> str | None:
+    """RouterOS 挂死形态：follow/interval=/无 once 的 monitor/
+    torch/ping 无 count 或 count>100，持续输出不退出，不按
+    只读直达（走审批，执行带超时与进度）。"""
+    verb = parsed.get("verb") or ""
+    args = _ros_mask_quoted(parsed.get("args") or "")[0].lower()
+    if re.search(r"\bfollow(?:-only)?\b", args) \
+            or _ros_param_abbrev(args, "follow") \
+            or _ros_param_abbrev(args, "follow-only"):
+        return "带 follow（含缩写 fol）持续跟随不退出"
+    if re.search(r"\binterval\s*=", args) \
+            or _ros_param_abbrev(args, "interval"):
+        return "带 interval=（含缩写 inter=）周期刷新不退出"
+    if verb == "monitor" and not re.search(r"\bonce\b", args):
+        return "monitor 无 once 持续监听不退出"
+    if verb == "torch":
+        return "torch 持续抓流量统计不退出"
+    if verb == "ping":
+        m = re.search(r"\bcount\s*=\s*(\d+)", args)
+        if not m:
+            return "ping 无 count 持续发包不退出"
+        if int(m.group(1)) > 100:
+            return f"ping count={m.group(1)} 包数过大"
     return None
 
 
@@ -1388,6 +1562,10 @@ def _validate_ros_readonly(cmd: str, vendor: str | None) -> tuple[bool, str] | N
     sensitive = _ros_sensitive_issue(parsed, base)
     if sensitive:
         return False, sensitive
+    hang = _ros_hang_issue(parsed)
+    if hang:
+        return False, (f"RouterOS {hang}，不按只读直达，"
+                       "将走审批由管理员确认。")
     unknown_menu = [seg for seg in parsed["path"]
                     if seg not in ROS_MENU_SEGMENTS
                     and seg not in ROS_VERBS]
@@ -1418,6 +1596,8 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
         return False, "命令为空"
     if len(cmd) > MAX_COMMAND_LEN:
         return False, f"命令过长（上限 {MAX_COMMAND_LEN} 字符）"
+    # 缩写展开同级判定（dis ver 只读、reset saved-c 不只读）
+    cmd = expand_device_abbreviations(cmd, vendor)
     level, reason = symbol_risk(cmd, vendor)
     if level == "catastrophic":
         return False, reason
@@ -1457,6 +1637,155 @@ def validate_readonly_command(command: str, vendor: str | None = None) -> tuple[
     return True, ""
 
 
+# ------------------------------------------------------------------ 缩写展开
+# 华为/华三（CN）与思科/锐捷（IOS）CLI 接受命令唯一前缀缩写：
+# reset saved-c、fo flash:、wr er、era startup-config、rel 在
+# 设备端都会展开为灾难/高风险命令，风险判定必须与完整写法
+# 同级，不能因缩写降为 medium 可批准。归一规则：厂商已知时
+# 最小缩写长 2、未知厂商用 CN+IOS 并集最小长 3；只有在命令
+# 宇宙内唯一前缀才展开，歧义不猜（in/cl/de 首词歧义、含灾难
+# 候选也不硬拦，设备端同样会报歧义）。RouterOS 有自己的缩写
+# 归一（_ros_expand_segment），不走此路。
+_CN_FIRST_WORDS = {
+    "display", "delete", "debug", "description", "dhcp", "dns",
+    "dot1x", "domain", "download", "format", "factory-reset",
+    "ftp", "hostname", "info-center", "initialize", "interface",
+    "ip", "ipv6", "isis", "lldp", "local-user", "logging",
+    "mac-address", "ntp-service", "ospf", "bgp", "ping", "port",
+    "port-group", "portswitch", "quit", "radius-server", "remark",
+    "reload", "reboot", "restart", "reset", "return", "rip",
+    "route-policy", "rule",
+    "save", "screen-length", "shutdown", "snmp-agent", "ssh",
+    "stelnet", "stp", "super", "sysname", "system-view", "telnet",
+    "terminal", "tftp", "tracert", "traffic", "undo", "user-interface",
+    "vlan", "vlanif", "aaa", "acl", "alias", "arp", "banner",
+    "boot-loader", "clear", "clock", "commit", "copy", "cpu",
+    "enable", "erase", "exit", "header", "http", "idle-timeout",
+    "authentication-profile", "authorization-scheme",
+    "accounting-scheme", "authentication-scheme", "service-scheme",
+    "hwtacacs-server", "history-command", "user", "write",
+    "startup", "peer", "network", "area", "permit", "deny",
+    "gateway-list", "dns-list", "lease", "option", "speed",
+    "duplex", "mtu", "negotiation", "flow-control", "eth-trunk",
+    "lacp", "mode", "trust", "storm-control", "loopback-detect",
+    "qos", "protocol", "transport", "password", "set",
+}
+_IOS_FIRST_WORDS = {
+    "show", "shutdown", "switchport", "configure", "copy", "clear",
+    "clock", "debug", "delete", "description", "dir", "disable",
+    "enable", "end", "erase", "errdisable", "exit", "format",
+    "hostname", "interface", "ip", "ipv6", "line", "logging",
+    "mac-address", "no", "ntp", "ping", "reload", "reboot",
+    "restart", "rename",
+    "router", "service", "snmp-server", "spanning-tree", "speed",
+    "duplex", "mtu", "terminal", "traceroute", "username", "vlan",
+    "write", "aaa", "access-list", "archive", "banner", "boot",
+    "cdp", "channel-group", "crypto", "domain", "duplex",
+    "exec-timeout", "history", "idle-timeout", "lacp", "lldp",
+    "mode", "monitor", "name", "neighbor", "network", "passive-interface",
+    "permit", "deny", "redistribute", "remark", "route-map",
+    "session", "setup", "standby", "switch", "transport", "trunk",
+    "tunnel", "verify", "version", "voice", "vtp",
+}
+# 第二词上下文宇宙：首词决定候选集（wr er 的 er 在 write 上下文
+# 唯一指向 erase；reset saved-c 的 saved-c 唯一指向
+# saved-configuration）。无上下文时用通用词表。
+_ABBREV_CONTEXT = {
+    "reset": {"saved-configuration", "factory", "boot-loader",
+              "counters", "interface", "ospf", "bgp", "isis"},
+    "write": {"erase", "memory", "terminal", "network"},
+    "erase": {"startup-config", "nvram", "flash", "slot0"},
+    "delete": {"startup-config", "nvram", "flash"},
+    "clear": {"configuration", "counters", "arp-cache", "logging",
+              "ip", "mac-address", "route"},
+    "copy": {"running-config", "startup-config", "tftp", "ftp",
+             "flash", "usb"},
+    "startup": {"saved-configuration", "system-software"},
+    "boot": {"system", "config", "flash"},
+    "undo": None,  # 后接首词宇宙（undo ospf/shutdown/port...）
+    "no": None,
+}
+_ABBREV_GENERAL_WORDS = {
+    "saved-configuration", "startup-config", "running-config",
+    "configuration", "factory", "boot-loader", "memory", "terminal",
+    "network", "nvram", "flash", "version", "interface", "vlan",
+    "ospf", "bgp", "isis", "rip", "shutdown", "server", "route",
+    "address", "route-static", "current-configuration", "counters",
+    "logging", "arp", "mac-address", "ip", "ipv6", "ssh", "telnet",
+    "stelnet", "http", "https", "enable", "disable", "batch",
+    "default", "trunk", "access", "hybrid", "link-type", "pvid",
+    "allow-pass", "permit", "group-member", "range", "brief",
+    "status", "description", "name", "number", "standard",
+    "extended", "source", "destination", "any", "host",
+}
+
+
+def _expand_abbrev_token(token: str, universe, min_len: int) -> str:
+    low = token.lower()
+    if len(low) < min_len or low in universe:
+        return token
+    # 厂商惯例缩写（唯一前缀有歧义但真机口径固定）：sh=show
+    # （与 shutdown 歧义）、dis=display
+    conventional = {"sh": "show", "dis": "display"}
+    if low in conventional and conventional[low] in universe:
+        return conventional[low]
+    if not re.fullmatch(r"[a-z][a-z-]*", low):
+        return token
+    matches = [w for w in universe if w.startswith(low)]
+    return matches[0] if len(matches) == 1 else token
+
+
+def expand_device_abbreviations(command: str,
+                                vendor: str | None = None) -> str:
+    """把 CN/IOS 命令缩写展开为完整写法供风险判定（原文不变）。
+
+    只展开管道前段的前几个词位：首词用厂商首词宇宙，第二词起
+    用首词上下文宇宙（无上下文用通用词表）；undo/no 后第二词
+    用首词宇宙。description/remark/banner 等文本命令与引号内
+    内容不展开；RouterOS 路径式命令不走此归一。"""
+    cmd = str(command or "").strip()
+    if not cmd or cmd.startswith("/"):
+        return cmd
+    vendor_norm = normalize_vendor(vendor)
+    if vendor_norm in MIKROTIK_VENDORS:
+        return cmd
+    if vendor_norm in CN_VENDORS:
+        first_words, min_len = _CN_FIRST_WORDS, 2
+    elif vendor_norm in IOS_VENDORS:
+        first_words, min_len = _IOS_FIRST_WORDS, 2
+    else:
+        first_words, min_len = _CN_FIRST_WORDS | _IOS_FIRST_WORDS, 3
+    segments = split_pipe_segments(cmd)
+    head = segments[0]
+    tokens = head.split()
+    if not tokens:
+        return cmd
+    first = _expand_abbrev_token(tokens[0], first_words, min_len)
+    expanded = [first]
+    first_low = first.lower()
+    if first_low in ("description", "remark", "banner", "header",
+                     "alias", "sysname", "hostname"):
+        expanded.extend(tokens[1:])
+    else:
+        for idx, token in enumerate(tokens[1:5], start=1):
+            if '"' in token or "'" in token:
+                expanded.append(token)
+                continue
+            if idx == 1 and first_low in _ABBREV_CONTEXT:
+                universe = _ABBREV_CONTEXT[first_low] or first_words
+            elif first_low == "copy":
+                universe = _ABBREV_CONTEXT["copy"]
+            else:
+                universe = _ABBREV_GENERAL_WORDS
+            expanded.append(
+                _expand_abbrev_token(token, universe, min_len))
+        expanded.extend(tokens[5:])
+    result = " ".join(expanded)
+    if len(segments) > 1:
+        result += " | " + " | ".join(segments[1:])
+    return result
+
+
 def _command_candidates(line: str) -> list[str]:
     """拆出真正要执行的命令段首候选；管道过滤 pattern 不算命令。"""
     segments = split_pipe_segments(line)
@@ -1480,6 +1809,10 @@ def catastrophic_command_label(command: str | None,
     if ros_label:
         return ros_label
     for candidate in _command_candidates(line):
+        # 缩写展开同级：reset saved-c / fo flash: / wr er /
+        # era startup-config 与完整写法同为灾难级；歧义缩写
+        # （in/cl/de）不展开、不硬拦。
+        candidate = expand_device_abbreviations(candidate, vendor)
         if candidate.lower().startswith(("description", "remark", "banner")):
             continue
         for pattern, label in _CATASTROPHIC_RE:
@@ -1493,6 +1826,139 @@ def dangerous_command_label(command: str | None,
     """兼容旧名（配置下发共用）：v1.7 起仅灾难级返回标签并硬拦截；
     重启/删普通文件等高风险不再返回，改走高风险审批。"""
     return catastrophic_command_label(command, vendor)
+
+
+def _ros_risk_for(path, verb, args_low, parsed, base, issue):
+    """已展开的 (菜单路径, 动词) 风险判定，口径见 _ros_risk_level。"""
+    if verb in ("reboot", "shutdown"):
+        return "high", "重启/关闭设备，业务会中断直至恢复"
+    if path[:1] == ["user"] and verb in ("add", "remove", "disable",
+                                         "set"):
+        return "high", "新增/删除/禁用/修改登录用户，可能把自己锁在设备外或留后门"
+    if path[:2] == ["user", "group"] and verb in ROS_CHANGE_VERBS:
+        return "high", "修改用户组权限，可能提权或锁死管理"
+    if path[:2] in (["system", "script"], ["system", "scheduler"],
+                    ["tool", "netwatch"]) and verb in (
+            "add", "remove", "set", "enable", "disable"):
+        return "high", "脚本/定时任务/Netwatch 增删改，可定时执行任意配置变更"
+    if path[:1] == ["container"] and verb in ROS_CHANGE_VERBS:
+        return "high", "容器增删改/启停，可在设备上运行任意镜像代码"
+    if path[:2] == ["ip", "service"] and verb in (
+            "enable", "disable", "set", "remove"):
+        # 开明文/弱管理服务（telnet/ftp/www/api）高风险二次确认；
+        # 明确开 ssh/https/winbox 中风险；enable 的未知/选择器/
+        # 序号目标（[find]、[find name~"tel"]、0、无目标）可能
+        # 命中 telnet 等明文服务，按最坏语义抬 high，不因没写出
+        # 服务名降 medium；关/改远程管理可能锁死自己，保持 high。
+        service = ""
+        bare_tokens = [t for t in re.split(r"[\s\[\](),;]+", args_low)
+                       if re.fullmatch(r"[a-z][a-z-]*", t)]
+        for name in ("telnet", "ftp", "www-ssl", "www", "api-ssl",
+                     "api", "ssh", "winbox", "https"):
+            # 服务名缩写（tel/ft/win）按完整服务判定
+            if re.search(rf"\b{name}\b", args_low) or any(
+                    len(t) >= 1 and name.startswith(t)
+                    for t in bare_tokens):
+                service = name
+                break
+        opening = verb == "enable" or (
+            verb == "set"
+            and re.search(r"(?:disabled|disabl|disab|disa|dis|di|d)"
+                          r"\s*=\s*(?:no|n)\b", args_low))
+        if opening and service in ("telnet", "ftp", "www", "api",
+                                   "api-ssl", "www-ssl"):
+            return "high", (f"开启 {service} 管理服务（明文/弱认证"
+                            "暴露面），批准时二次确认")
+        # 明确的安全服务目标：裸服务名（可缩写/逗号多选全为
+        # ssh/https/winbox）或选择器精确 name=<安全服务>；
+        # 其余形态（[find]、name~ 正则、序号、未知词、无目标）
+        # 都不是明确目标。
+        safe_services = ("ssh", "https", "winbox")
+        args_orig_low = str(parsed.get("args") or "").lower().strip()
+        target_tokens = [t for t in re.split(r"[\s,]+", args_low)
+                         if t]
+        selector_safe = re.match(
+            r"\[\s*find\s+name\s*=\s*\"?(?:ssh|https|winbox)"
+            r"\"?\s*\]", args_orig_low)
+        explicit_safe = bool(selector_safe) and (
+            verb == "set"
+            or selector_safe.end() == len(args_orig_low)) or (
+            bool(target_tokens) and all(
+                t in safe_services for t in target_tokens)) or (
+            len(target_tokens) == 1 and service in safe_services
+            and service.startswith(target_tokens[0])) or (
+            # set ssh disabled=no：首目标明确为安全服务，
+            # 其余是参数，与 enable ssh 同为 medium
+            verb == "set" and service in safe_services
+            and bool(target_tokens)
+            and service.startswith(target_tokens[0]))
+        if opening and explicit_safe:
+            return "medium", ("开启 ssh/https/winbox 管理服务，"
+                              "批准前核对来源限制")
+        if verb in ("disable", "set", "remove"):
+            return "high", "修改远程管理服务（ssh/winbox/api 等），可能锁死管理通道"
+        if opening:
+            return "high", ("开启远程管理服务但目标不明确"
+                            "（选择器/序号/未知目标可能含 telnet "
+                            "等明文服务），批准时二次确认")
+        return "medium", "开启远程管理服务，批准前核对来源限制"
+    if verb in ("import", "load") or path[:2] == ["system", "backup"] \
+            and verb in ("load",):
+        return "high", "导入配置/恢复备份，将覆盖现网配置"
+    if path[:2] == ["system", "package"] and verb in (
+            "upgrade", "downgrade", "install", "uninstall"):
+        return "high", "系统软件包升级/安装，涉及重启与版本变更"
+    if path[:2] == ["system", "script"] and verb == "run" or verb == "execute":
+        return "high", "执行设备端脚本，可能批量改配置"
+    if path[:1] == ["file"] and verb == "remove":
+        return "high", "删除设备文件，删错可能影响启动或回滚"
+    if verb == "fetch":
+        return "high", "从外部地址抓取文件到设备，批准时确认来源与目标文件"
+    # fabric 相关：bridge 转发面与高速口物理/QoS 参数
+    fabric_path = path[:3] in (["interface", "bridge", "port"],
+                               ["interface", "bridge", "vlan"]) \
+        or "qos" in path or path[:2] == ["interface", "bonding"]
+    fabric_param = re.search(
+        r"(l2mtu|l2mt|l2m|fec-mode|fec|pfc|priority-flow-control|"
+        r"hw-offload|hw-off|vlan-filtering|vlan-filt|"
+        r"tx-flow-control|rx-flow-control)\s*=", args_low)
+    if verb in ROS_CHANGE_VERBS and (fabric_path or fabric_param):
+        return "high", ("fabric 相关变更（bridge port/vlan、l2mtu、"
+                        "fec-mode、pfc/qos 等），可能影响整机转发，"
+                        "批准时二次确认影响范围")
+    if path == ["interface", "bridge"] and verb in ROS_CHANGE_VERBS:
+        return "high", "修改 bridge 本体（vlan-filtering/协议模式等），可能影响整机转发"
+    if issue:
+        # medium 下限：嵌套括号/非白名单子查询/file = 写文件等，
+        # 不被下面的 low 口径（comment/identity/quit）掩盖；
+        # 上面的 high 口径已先返回，不会被降级。
+        return issue
+    if verb == "comment" or verb == "reset-counters":
+        return "low", "影响面小的变更，可回退"
+    if verb == "set" and path[:2] in (["system", "identity"],
+                                      ["system", "clock"],
+                                      ["system", "note"]) :
+        return "low", "影响面小的变更，可回退"
+    if verb == "set" and re.fullmatch(
+            r"(\[[^\]]*\]|\S+)?\s*comment\s*=\S*", args_low.strip()):
+        return "low", "仅修改注释，可回退"
+    if verb == "quit":
+        return "low", "退出 RouterOS 会话，不改配置"
+    if verb in ROS_READONLY_VERBS:
+        sensitive = _ros_sensitive_issue(parsed, base)
+        if sensitive:
+            return "medium", sensitive
+        hang = _ros_hang_issue(parsed)
+        if hang:
+            return "medium", f"RouterOS {hang}，走审批执行"
+        # 走到这里说明只读校验未放行（如 print file = 写文件）
+        if _ros_file_write(_ros_mask_quoted(base)[0]):
+            return "medium", "把输出写入设备文件，可能覆盖已有文件"
+        return "medium", "RouterOS 查看类命令含风险参数，批准前核对"
+    if verb in ROS_CHANGE_VERBS:
+        return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
+    return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
+
 
 
 def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
@@ -1562,64 +2028,43 @@ def _ros_risk_level(cmd: str, vendor: str | None) -> tuple[str, str] | None:
         # 路径末段不是已知动词又带参数（如 /tool/e-mail/send to=...），
         # 不是菜单导航，拿不准按变更核对。
         return "medium", "RouterOS 路径末段不是已知只读/菜单动词，无法确认只读，按变更审批核对"
-    if verb in ("reboot", "shutdown"):
-        return "high", "重启/关闭设备，业务会中断直至恢复"
-    if path[:1] == ["user"] and verb in ("remove", "disable", "set"):
-        return "high", "删除/禁用/修改登录用户，可能把自己锁在设备外"
-    if path[:2] == ["ip", "service"] and verb in ("disable", "set", "remove"):
-        return "high", "修改远程管理服务（ssh/winbox/api 等），可能锁死管理通道"
-    if verb in ("import", "load") or path[:2] == ["system", "backup"] \
-            and verb in ("load",):
-        return "high", "导入配置/恢复备份，将覆盖现网配置"
-    if path[:2] == ["system", "package"] and verb in (
-            "upgrade", "downgrade", "install", "uninstall"):
-        return "high", "系统软件包升级/安装，涉及重启与版本变更"
-    if path[:2] == ["system", "script"] and verb == "run" or verb == "execute":
-        return "high", "执行设备端脚本，可能批量改配置"
-    if path[:1] == ["file"] and verb == "remove":
-        return "high", "删除设备文件，删错可能影响启动或回滚"
-    if verb == "fetch":
-        return "high", "从外部地址抓取文件到设备，批准时确认来源与目标文件"
-    # fabric 相关：bridge 转发面与高速口物理/QoS 参数
-    fabric_path = path[:3] in (["interface", "bridge", "port"],
-                               ["interface", "bridge", "vlan"]) \
-        or "qos" in path or path[:2] == ["interface", "bonding"]
-    fabric_param = re.search(
-        r"(l2mtu|fec-mode|pfc|priority-flow-control|hw-offload|"
-        r"vlan-filtering|tx-flow-control|rx-flow-control)\s*=", args_low)
-    if verb in ROS_CHANGE_VERBS and (fabric_path or fabric_param):
-        return "high", ("fabric 相关变更（bridge port/vlan、l2mtu、"
-                        "fec-mode、pfc/qos 等），可能影响整机转发，"
-                        "批准时二次确认影响范围")
-    if path == ["interface", "bridge"] and verb in ROS_CHANGE_VERBS:
-        return "high", "修改 bridge 本体（vlan-filtering/协议模式等），可能影响整机转发"
-    if issue:
-        # medium 下限：嵌套括号/非白名单子查询/file = 写文件等，
-        # 不被下面的 low 口径（comment/identity/quit）掩盖；
-        # 上面的 high 口径已先返回，不会被降级。
-        return issue
-    if verb == "comment" or verb == "reset-counters":
-        return "low", "影响面小的变更，可回退"
-    if verb == "set" and path[:2] in (["system", "identity"],
-                                      ["system", "clock"],
-                                      ["system", "note"]) :
-        return "low", "影响面小的变更，可回退"
-    if verb == "set" and re.fullmatch(
-            r"(\[[^\]]*\]|\S+)?\s*comment\s*=\S*", args_low.strip()):
-        return "low", "仅修改注释，可回退"
-    if verb == "quit":
-        return "low", "退出 RouterOS 会话，不改配置"
-    if verb in ROS_READONLY_VERBS:
-        sensitive = _ros_sensitive_issue(parsed, base)
-        if sensitive:
-            return "medium", sensitive
-        # 走到这里说明只读校验未放行（如 print file = 写文件）
-        if _ros_file_write(_ros_mask_quoted(base)[0]):
-            return "medium", "把输出写入设备文件，可能覆盖已有文件"
-        return "medium", "RouterOS 查看类命令含风险参数，批准前核对"
-    if verb in ROS_CHANGE_VERBS:
-        return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
-    return "medium", "常规配置变更，可能影响业务，批准前核对序列与回退"
+    # 菜单段/动词缩写按可能展开的最坏语义判定：/us/add、
+    # /ip/se/enable telnet、/interface/br/set ... mtu=9000、
+    # /system/scr/add 与相对行 ad/en/se/re/di 都与完整写法
+    # 同级，不因缩写降为 medium 绕二次确认。
+    path_options = []
+    for seg in path:
+        if seg in ROS_MENU_SEGMENTS or seg in ROS_VERBS \
+                or seg == "..":
+            path_options.append([seg])
+        else:
+            candidates = _ros_menu_candidates(seg)
+            path_options.append(candidates or [seg])
+    verb_options = parsed.get("verb_candidates") or [verb]
+    total = len(verb_options)
+    for options in path_options:
+        total *= len(options)
+    if total > 4096:
+        level = "high" if any(
+            v in ROS_CHANGE_VERBS for v in verb_options) else "medium"
+        return level, ("RouterOS 缩写歧义过大，无法确认展开形态，"
+                       "按最坏语义走审批核对")
+    best = None
+    combos = [[]]
+    for options in path_options:
+        combos = [combo + [option] for combo in combos
+                  for option in options]
+    for combo in combos:
+        for verb_option in verb_options:
+            candidate = dict(parsed, path=combo, verb=verb_option)
+            result = _ros_risk_for(combo, verb_option, args_low,
+                                   candidate, base, issue)
+            if best is None or _RISK_ORDER[result[0]] > \
+                    _RISK_ORDER[best[0]]:
+                best = result
+    if total > 1 and best[0] in ("high", "medium"):
+        return best[0], best[1] + "（缩写按可能展开的最坏语义判定）"
+    return best
 
 
 def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str]:
@@ -1635,6 +2080,7 @@ def risk_level(command: str | None, vendor: str | None = None) -> tuple[str, str
     label = catastrophic_command_label(cmd, vendor)
     if label:
         return "catastrophic", f"灾难级命令 {label}，硬拦截不进入审批"
+    cmd = expand_device_abbreviations(cmd, vendor)
     level, reason = symbol_risk(cmd, vendor)
     if level == "catastrophic":
         return level, reason
@@ -1840,10 +2286,30 @@ def navigation_transition(command: str, current: dict, family: str) -> dict | No
         if parsed and parsed["menu_only"]:
             if parsed["nav"] == "/":
                 return _view("user")
-            if parsed["nav"] == "..":
-                parent = str(current.get("target") or "").rsplit("/", 1)[0]
-                return _view("user", parent)
-            return _view("user", "/" + "/".join(parsed["path"]))
+            if parsed["nav"]:
+                # .. / ../.. 逐级回退
+                parts = [p for p in str(
+                    current.get("target") or "").split("/") if p]
+                for _ in range(parsed["nav"].count("..")):
+                    if parts:
+                        parts.pop()
+                return _view("user",
+                             "/" + "/".join(parts) if parts else "")
+            if parsed["absolute"]:
+                parts = list(parsed["path"])
+            else:
+                # 相对逐段进入：bridge/service/user 在当前菜单下
+                # 追加一段，.. 标记回退一段后重入。
+                parts = [p for p in str(
+                    current.get("target") or "").split("/") if p]
+                for seg in parsed["path"]:
+                    if seg == "..":
+                        if parts:
+                            parts.pop()
+                    else:
+                        parts.append(seg)
+            return _view("user",
+                         "/" + "/".join(parts) if parts else "")
         return None
     if low in ("system-view", "sys", "configure terminal", "conf t",
                "configure", "config terminal"):
@@ -2344,9 +2810,24 @@ def _normalize_ros_sequence(cleaned, warnings, target_interface,
         # /system 菜单下的 reset-configuration 是灾难级。
         parsed = parse_ros_command(command, "mikrotik")
         effective = command
-        if parsed and not parsed["absolute"] and parsed["verb"] \
-                and current.get("target"):
-            effective = current["target"] + "/" + command
+        if parsed and not parsed["absolute"] and not parsed["nav"]:
+            # 相对行结合当前菜单上下文判定，与绝对形态同口径：
+            # 逐段进入的菜单行（bridge/service/user）、相对动词行
+            # （set/enable/add/print 及缩写 ad/en/se/re/di）、
+            # .. 回退后重入都拼成绝对 effective command 分类。
+            base = str(current.get("target") or "")
+            if parsed["menu_only"]:
+                parts = [p for p in base.split("/") if p]
+                for seg in parsed["path"]:
+                    if seg == "..":
+                        if parts:
+                            parts.pop()
+                    else:
+                        parts.append(seg)
+                effective = "/" + "/".join(parts) if parts else "/"
+            elif parsed["verb"]:
+                effective = base + "/" + command if base \
+                    else "/" + command
         detail = classify_command_detail(effective, "mikrotik")
         if detail["classification"] == "dangerous":
             return {"ok": False, "kind": "blocked",
@@ -2385,8 +2866,13 @@ def _normalize_ros_sequence(cleaned, warnings, target_interface,
            for c in cleaned):
         warnings.append("序列含 display/show/system-view 等非 RouterOS "
                         "语法，RouterOS 设备会报错，请改路径式 print/set 命令。")
-    classifications = {item["classification"] for item in items}
-    classification = "change" if "change" in classifications else "readonly"
+    # 菜单导航行不决定整单分类：菜单行 + 相对 print 是只读序列
+    # （/interface/bridge 后 print 应只读直达，不过拦成变更）；
+    # 纯导航序列仍按低风险变更建单展示。
+    non_nav = [item for item in items if not item["is_navigation"]]
+    classification = "change" if not non_nav or any(
+        item["classification"] == "change" for item in non_nav) \
+        else "readonly"
     summary = next((item["command"] for item in items
                     if item["classification"] == "change"
                     and not item["is_navigation"]), cleaned[0])
@@ -2468,7 +2954,8 @@ def _normalize_ros_sequence(cleaned, warnings, target_interface,
                   "interface_count": len(interfaces),
                   "summary": f"影响 {len(interfaces)} 个接口："
                              + "、".join(interfaces)}
-    overall_risk = max_risk(items)
+    overall_risk = max_risk(items) if classification == "change" \
+        else "none"
     return {
         "ok": True, "kind": "pending" if classification == "change" else "readonly",
         "classification": classification, "reason": "",
@@ -2828,6 +3315,71 @@ def _looks_like_config_line(command: str) -> bool:
     return low.startswith(_CONFIG_PREFIXES)
 
 
+def _strip_trailing_comment(command: str) -> str:
+    """剥整段配置行尾注释，只留命令本体。
+
+    行尾中文注释（# 办公网、// 上联口、无标记的尾随中文）只剥
+    注释保留命令，不整行丢弃。description/remark/banner/header/
+    alias 的参数本身是文本（含中文/#）不剥；引号内 #（如
+    comment="上联 #1"）不剥；ACL 序号行保留序号与规则本体，
+    只剥其后注释。"""
+    low = command.lower()
+    if low.startswith(("description", "remark", "banner", "header",
+                       "alias ", "sysname", "hostname", "local-user",
+                       "username")):
+        return command
+    # ACL remark 形态（rule 10 remark 中文 / access-list 100
+    # remark 中文）的中文是规则说明本体，不剥
+    if re.search(r"\bremark\b", low):
+        return command
+    # 引号感知扫描：找引号外的 # 或 // 注释起点（须空白分隔，
+    # 密码/URL 内的 #、// 不算），或首个引号外中文字符
+    quote = None
+    i, n = 0, len(command)
+    cut = None
+    while i < n:
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and i > 0 and command[i - 1] in " \t":
+            cut = i
+            break
+        if command.startswith("//", i) and i > 0 \
+                and command[i - 1] in " \t":
+            cut = i
+            break
+        if "\u4e00" <= ch <= "\u9fff":
+            # 占位符内中文（【待填：接口】、<待填>）是命令本体
+            head = command[:i]
+            if head.rfind("【") > head.rfind("】") or \
+                    head.rfind("<") > head.rfind(">") or \
+                    head.rfind("{{") > head.rfind("}}"):
+                i += 1
+                continue
+            cut = i
+            break
+        i += 1
+    if cut is None:
+        return command
+    head = command[:cut].rstrip()
+    head = re.sub(r"(?:#|//|/\*|;)\s*$", "", head).rstrip()
+    if not head:
+        return command
+    # 只有命令本体像配置行时才剥（散文行仍按无法解析跳过）
+    if _looks_like_config_line(head) or head.startswith("/") \
+            or re.match(r"(?i)(rule\s+\d+|\d+\s+(permit|deny)|"
+                        r"add|set|remove|enable|disable)\b", head):
+        return head
+    return command
+
+
 def parse_config_text(text: str, vendor: str | None = None) -> dict:
     """解析用户粘贴的整段设备配置，容错提取可执行命令序列。
 
@@ -2856,6 +3408,8 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
         if command in ("#", "!") or command.startswith(("#", "!")):
             skipped.append({"line": stripped, "reason": "注释/分隔行"})
             continue
+        # 行尾注释只剥注释保留命令（中文注释不整行丢弃）
+        command = _strip_trailing_comment(command)
         low = command.lower()
         if any(pat.search(command) for pat in _HEADER_PATTERNS[:-1]):
             skipped.append({"line": stripped, "reason": "配置回显头，非命令"})
@@ -2876,7 +3430,8 @@ def parse_config_text(text: str, vendor: str | None = None) -> dict:
             _ros_strip_quoted(without_placeholders)))
         if has_cjk and not low.startswith(
                 ("description", "remark", "sysname", "hostname", "banner",
-                 "header", "alias ", "local-user", "username")):
+                 "header", "alias ", "local-user", "username")) \
+                and not re.search(r"\bremark\b", low):
             skipped.append({"line": stripped,
                             "reason": "无法解析为设备命令的文本行"})
             continue

@@ -19,6 +19,8 @@ import json
 import math
 import re
 import shlex
+import sys
+import subprocess
 import threading
 import time
 import urllib.error
@@ -32,7 +34,7 @@ from .command_policy import find_placeholders, scan_placeholders  # 与另一审
 from .crypto import decrypt_text
 from .devices.transport import make_transport
 from .host_transport import (classify_host_command, run_host_command,
-                             _decode_ip_host)
+                             _decode_ip_host, is_metadata_host)
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险",
@@ -232,6 +234,569 @@ def _validate_json_safe(obj, status=400, _depth=0, _count=None):
             _validate_json_safe(value, status, _depth + 1, _count)
 
 
+def _expect_regex_issue(pattern: str) -> str | None:
+    """expect_regex ReDoS 面判定：返回问题说明或 None。
+
+    拒绝反向引用（\\1、(?P=name)、\\k<name>、递归 (?R/(?&name)）、
+    量词作用于含交替/量词/可选的组（(a|aa)+、(a+)+、(a?)*、
+    ((a)+)+ 等指数回溯形态），以及可变长原子串：相邻 ≥3 个
+    （a*a*a*b、.*.*.*x），或被必选单字/短分隔隔开但分隔字
+    能被可变长原子吞掉时累计 >3 个（.*a.*a.*a.*a+b、
+    a*a a*a a*a a*b——单字分隔不清零计数）。零长/可空组
+    （(?:)、(?:a{0})、(?:|)）不算分隔，a*(?:) 重复与
+    a*a*a* 同样拒绝。分隔字与两侧可变长原子字符集不交时
+    分区确定、不累计（\\d+\\.\\d+\\.\\d+\\.\\d+ 放行）。
+    定长交替组量词放行（(abc|def)+、(a|b)+：各分支等长且
+    首字集不交）；有界小量词作用于带不交必选分隔的组放行
+    （IP 形态 \\d{1,3}(\\.\\d{1,3}){3}）。全局标志形态
+    (?i)ok、(?s).* 合法放行。标志语义建模：(?i)（全局与
+    (?i:...) 作用域、(?-i:...) 关闭）使字符集大小写折叠后
+    再判重叠（(?i)[a]*A 重复、(?i)(aB|Ab)+ 不放行）；
+    (?x) 下类外空白与 # 注释不是必选分隔（(?x)a* a* 重复
+    按相邻串判），类内空白、\\ 、\\# 仍是字面量。字符类内
+    转义正确解码建集（[\\x41]=A、[\\101]=A、[\\b]=退格），
+    类外 \\xHH/\\uHHHH/\\0oo 同样解码；拿不准按重叠拒。
+    判定只是第一层：执行层 _expect_regex_search 另有子进程
+    超时兜底，判定放行但实际回溯过久的形态判验证失败。"""
+    if len(pattern) > 200:
+        return "过长（上限 200 字符）"
+    INF = float("inf")
+    ANY = frozenset({("any", "")})
+
+    def char_set(ch):
+        return frozenset({("char", ch)})
+
+    def sets_overlap(left, right):
+        """两个原子字符集是否可能匹配同一字符（拿不准按重叠）。"""
+        if not left or not right:
+            return True
+        for kind_a, val_a in left:
+            for kind_b, val_b in right:
+                if kind_a == "any" or kind_b == "any":
+                    return True
+                if kind_a == "char" and kind_b == "char":
+                    if val_a == val_b:
+                        return True
+                elif kind_a == "char" or kind_b == "char":
+                    ch, kind = (val_a, kind_b) if kind_a == "char" \
+                        else (val_b, kind_a)
+                    if kind == "digit" and ch.isdigit():
+                        return True
+                    if kind == "word" and (ch.isalnum() or ch == "_"):
+                        return True
+                    if kind == "space" and ch.isspace():
+                        return True
+                elif kind_a == kind_b:
+                    return True
+                elif {kind_a, kind_b} == {"digit", "word"}:
+                    return True
+        return False
+
+    # (?i) 大小写折叠的特殊等价类（Python re IGNORECASE 口径）：
+    # i/İ/ı、s/ſ、k/K 互认，只按 lower/upper 会漏判重叠。
+    _FOLD_GROUPS = (frozenset("iIİı"), frozenset("sSſ"),
+                    frozenset("kKK"), frozenset("ßẞ"))
+
+    def fold_charset(charset, ignorecase):
+        """(?i) 下把字符集按大小写折叠展开后再判重叠。"""
+        if not ignorecase:
+            return charset
+        result = set(charset)
+        for kind, val in charset:
+            if kind != "char":
+                continue
+            for variant in (val.lower(), val.upper(),
+                            val.title(), val.swapcase(),
+                            val.casefold()):
+                if len(variant) == 1:
+                    result.add(("char", variant))
+            for group in _FOLD_GROUPS:
+                if val in group:
+                    result |= {("char", c) for c in group}
+        return frozenset(result)
+
+    def escape_charset(nxt):
+        if nxt == "d":
+            return frozenset({("digit", "")})
+        if nxt == "w":
+            return frozenset({("word", "")})
+        if nxt == "s":
+            return frozenset({("space", "")})
+        if nxt in "DWS":
+            return ANY
+        return char_set({"n": "\n", "r": "\r", "t": "\t",
+                         "f": "\f", "v": "\v", "a": "\a",
+                         "0": "\0"}.get(nxt, nxt))
+
+    def decode_escape(text, pos, in_class):
+        """解码 text[pos] 为反斜杠处的转义，返回 (字符集,
+        单字或 None, 新 pos)。\\xHH/\\uHHHH/\\UHHHHHHHH/八进制
+        正确解码（[\\x41]=[\\101]=A）；类内 \\b 是退格、类外
+        是词界（调用方先行处理）；\\N{...}/非法形态按 any
+        （拿不准按重叠拒），不把转义字母误算进字符集。"""
+        nxt = text[pos + 1:pos + 2]
+        if not nxt:
+            return ANY, None, pos + 1
+        if nxt in "dwsDWS":
+            return escape_charset(nxt), None, pos + 2
+        if nxt in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[nxt]
+            digits = text[pos + 2:pos + 2 + width]
+            if len(digits) == width and all(
+                    c in "0123456789abcdefABCDEF" for c in digits):
+                ch = chr(int(digits, 16))
+                return char_set(ch), ch, pos + 2 + width
+            return ANY, None, pos + 2
+        if nxt == "N":
+            end = text.find("}", pos + 2)
+            return ANY, None, (end + 1 if end >= 0 else pos + 2)
+        if nxt in "01234567":
+            # 类内八进制 1-3 位（\101=A、\1=\x01）；类外仅
+            # \0 开头是八进制（\012），\1-\9 是反向引用已在
+            # 调用方拒绝。最多取 3 位。
+            end = pos + 1
+            while end < len(text) and end < pos + 4 \
+                    and text[end] in "01234567":
+                end += 1
+            ch = chr(int(text[pos + 1:end], 8))
+            return char_set(ch), ch, end
+        lit = {"n": "\n", "r": "\r", "t": "\t", "f": "\f",
+               "v": "\v", "a": "\a"}.get(nxt)
+        if lit is None and nxt == "b" and in_class:
+            lit = "\x08"  # 类内 \b 是退格，不是词界
+        if lit is None:
+            if nxt.isalnum():
+                return ANY, None, pos + 2  # 未知字母转义拿不准
+            lit = nxt  # \- \] \\ \space \# 等字面量
+        return char_set(lit), lit, pos + 2
+
+    def class_charset(content, ignorecase=False):
+        """字符类内容 -> 字符集；取反/大范围/复杂形态按 any。
+
+        类内转义经 decode_escape 解码（[\\x41]/[\\101]/[\\b]
+        与字面 A/退格同集），范围端点同样可为转义
+        （[\\x41-\\x5a]）；(?i) 下整集大小写折叠。"""
+        if content.startswith("^"):
+            return ANY
+        items = []  # (单字或 None, 字符集)
+        i = 0
+        while i < len(content):
+            ch = content[i]
+            if ch == "\\" and i + 1 < len(content):
+                charset, lit, i = decode_escape(content, i, True)
+                if charset == ANY:
+                    return ANY
+                items.append((lit, charset))
+                continue
+            items.append((ch, char_set(ch)))
+            i += 1
+        result = set()
+        idx = 0
+        while idx < len(items):
+            if idx + 2 < len(items) \
+                    and items[idx + 1][0] == "-" \
+                    and items[idx][0] is not None \
+                    and items[idx + 2][0] is not None:
+                lo, hi = ord(items[idx][0]), ord(items[idx + 2][0])
+                if hi < lo or hi - lo > 128:
+                    return ANY
+                for code in range(lo, hi + 1):
+                    result.add(("char", chr(code)))
+                idx += 3
+                continue
+            if items[idx][0] == "-" and idx > 0 \
+                    and idx + 1 < len(items) \
+                    and (items[idx - 1][0] is None
+                         or items[idx + 1][0] is None):
+                return ANY  # [\d-z] 类非法范围，拿不准按 any
+            result |= items[idx][1]
+            idx += 1
+        if not result:
+            return ANY
+        return fold_charset(frozenset(result), ignorecase)
+
+    # 组栈帧：alt/quant/optional 供量词作用组判定；branch/cur
+    # 长度区间供可变长/定长组判定；run/total 供可变长原子串
+    # 判定（run=相邻串，total=被可吞分隔隔开的累计危险链，
+    # 组原子按组内累计权重计入 total）；sig/first 供定长交替
+    # 分支重复/首字重叠判定；charset 为帧内全部原子字符集并。
+    def new_frame(flags=None):
+        return {"alt": False, "quant": False, "optional": False,
+                "atomic": False, "lookaround": False,
+                # 标志作用域：子组继承父帧，(?i:)/(?x:) 只改
+                # 本帧、(?-i:)/(?-x:) 关闭，全局 (?i)/(?x)
+                # 改全部帧（作用于其后全部内容）
+                "flags": dict(flags) if flags
+                else {"i": False, "x": False},
+                "branches": [], "branch_sigs": [],
+                "branch_firsts": [], "cur_min": 0, "cur_max": 0,
+                "run": 0, "total": 0, "max_total": 0,
+                "last_amb": None, "separators": [],
+                "sig": [], "first": None, "charset": frozenset(),
+                "alt_groups": [],
+                "amb_charsets": [], "mandatory_charsets": [],
+                "pending": None}
+    stack = [new_frame()]
+
+    def finalize(frame):
+        """结算待定原子。零长原子（max==0）透明：不分隔、
+        不清零、不计入字符集。"""
+        pending = frame["pending"]
+        if pending is None:
+            return None
+        frame["pending"] = None
+        if pending["max"] == 0:
+            return None
+        frame["cur_min"] += pending["min"]
+        frame["cur_max"] = INF if INF in (frame["cur_max"],
+                                          pending["max"]) \
+            else frame["cur_max"] + pending["max"]
+        frame["charset"] = frame["charset"] | pending["charset"]
+        if frame["first"] is None:
+            frame["first"] = pending["first"]
+        frame["sig"].append(pending["sig"])
+        if pending["ambiguous"]:
+            frame["amb_charsets"].append(pending["charset"])
+            weight = pending.get("weight") or 1
+            if frame["total"] == 0:
+                frame["run"] = 1
+                frame["total"] = weight
+            elif frame["separators"]:
+                strong = all(
+                    not sets_overlap(sep, frame["last_amb"])
+                    and not sets_overlap(sep, pending["charset"])
+                    for sep in frame["separators"])
+                frame["run"] = 1
+                frame["total"] = weight if strong \
+                    else frame["total"] + weight
+            else:
+                frame["run"] += 1
+                frame["total"] += weight
+            frame["separators"] = []
+            frame["last_amb"] = pending["charset"]
+            if frame["run"] >= 3 or frame["total"] > 3:
+                return ("可变长量词/组串累计过多（a*a*a*b、"
+                        ".*a.*a.*a.*a+b、a*(?:) 重复等 ReDoS 面）")
+        else:
+            frame["mandatory_charsets"].append(pending["charset"])
+            if frame["total"]:
+                frame["separators"].append(pending["charset"])
+        return None
+
+    def add_atom(frame, atom_min, atom_max, ambiguous,
+                 charset=ANY, sig="?", group=None, weight=1,
+                 first=None):
+        issue = finalize(frame)
+        if issue:
+            return issue
+        frame["pending"] = {"min": atom_min, "max": atom_max,
+                            "ambiguous": ambiguous,
+                            "charset": charset,
+                            "first": first if first is not None
+                            else charset,
+                            "sig": sig, "weight": weight,
+                            "group": group}
+        return None
+
+    def close_branch(frame):
+        frame["branches"].append((frame["cur_min"],
+                                  frame["cur_max"]))
+        frame["branch_sigs"].append(tuple(frame["sig"]))
+        frame["branch_firsts"].append(frame["first"])
+        frame["max_total"] = max(frame["max_total"],
+                                 frame["total"])
+        frame["cur_min"] = frame["cur_max"] = 0
+        frame["run"] = frame["total"] = 0
+        frame["last_amb"] = None
+        frame["separators"] = []
+        frame["sig"] = []
+        frame["first"] = None
+
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        frame = stack[-1]
+        if frame["flags"]["x"] and ch in " \t\n\r\f\v#":
+            # (?x) verbose：类外空白忽略、# 注释到行尾忽略，
+            # 都不是必选分隔，不清零可变长串计数；待定原子
+            # 不结算（a * 仍是 a*）。类内空白走字符类分支，
+            # \space/\# 走转义分支，仍是字面量。
+            if ch == "#":
+                end = pattern.find("\n", i)
+                i = n if end < 0 else end + 1
+            else:
+                i += 1
+            continue
+        if ch == "\\":
+            nxt = pattern[i + 1:i + 2]
+            if nxt.isdigit() and nxt != "0":
+                return "含反向引用"
+            if nxt == "k" and pattern[i + 2:i + 3] in ("<", "'", "{"):
+                return "含反向引用"
+            if nxt in ("b", "B", "A", "z", "Z", "G"):
+                i += 2  # 类外 \b/\B/\A/\z/\Z/\G 是零宽断言
+                continue
+            # \xHH/\uHHHH/\0oo 解码为字面字（\x41=A，不按
+            # any 误算也不漏判分隔重叠）；(?i) 下折叠。
+            charset, _lit, end = decode_escape(pattern, i, False)
+            issue = add_atom(
+                frame, 1, 1, False,
+                fold_charset(charset, frame["flags"]["i"]),
+                sig=pattern[i:end])
+            if issue:
+                return issue
+            i = end
+            continue
+        if ch == "[":
+            j = i + 1
+            if pattern[j:j + 1] == "^":
+                j += 1
+            if pattern[j:j + 1] == "]":
+                j += 1
+            while j < n:
+                if pattern[j] == "\\":
+                    j += 2
+                    continue
+                if pattern[j] == "]":
+                    break
+                j += 1
+            if j >= n:
+                return "字符类不闭合"
+            content = pattern[i + 1:j]
+            charset = ANY if "[:" in content else \
+                class_charset(content, frame["flags"]["i"])
+            issue = add_atom(frame, 1, 1, False, charset,
+                             sig=pattern[i:j + 1])
+            if issue:
+                return issue
+            i = j + 1
+            continue
+        if ch == "(":
+            if pattern.startswith("(?P=", i) or \
+                    pattern.startswith("(?R", i) or \
+                    pattern.startswith("(?&", i):
+                return "含反向引用/递归"
+            m = re.match(r"\(\?([aiLmsuxU]+)(?:-[aiLmsuxU]*)?\)",
+                         pattern[i:])
+            if m:
+                # 全局标志作用于其后全部内容（含外层帧组后
+                # 部分）；只开不关——(?i-m) 在 Python 本就
+                # 非法，关标志拿不准按仍开启判（更严）。
+                for open_frame in stack:
+                    if "i" in m.group(1):
+                        open_frame["flags"]["i"] = True
+                    if "x" in m.group(1):
+                        open_frame["flags"]["x"] = True
+                i += m.end()
+                continue
+            if pattern.startswith("(?#", i):
+                end = pattern.find(")", i)
+                if end < 0:
+                    return "括号不闭合"
+                i = end + 1
+                continue
+            issue = finalize(frame)
+            if issue:
+                return issue
+            child = new_frame(frame["flags"])
+            i += 1
+            m = re.match(r"\?(?:P<[^>]+>|[aiLmsuxU-]*[:=!)<>])",
+                         pattern[i:])
+            if m:
+                prefix = m.group(0)
+                if prefix.endswith(">") and prefix.startswith("?>"):
+                    child["atomic"] = True
+                if prefix[-1] in "=!":
+                    child["lookaround"] = True
+                if prefix.endswith("<=") or prefix.endswith("<!"):
+                    child["lookaround"] = True
+                # 作用域标志 (?i:)/(?x:)/(?i-m:)/(?-i:) 只改
+                # 本帧，组外恢复父帧标志
+                scoped = re.fullmatch(
+                    r"\?([aiLmsuxU]*)(?:-([aiLmsuxU]*))?:", prefix)
+                if scoped:
+                    for flag in ("i", "x"):
+                        if flag in scoped.group(1):
+                            child["flags"][flag] = True
+                        if flag in (scoped.group(2) or ""):
+                            child["flags"][flag] = False
+                i += m.end()
+            stack.append(child)
+            continue
+        if ch == ")":
+            if len(stack) == 1:
+                return "括号不配平"
+            issue = finalize(frame)
+            if issue:
+                return issue
+            close_branch(frame)
+            stack.pop()
+            parent = stack[-1]
+            if frame["lookaround"]:
+                i += 1
+                continue
+            group_min = min(b[0] for b in frame["branches"])
+            group_max = max(b[1] for b in frame["branches"])
+            variable = group_max > group_min and (
+                frame["alt"] or frame["quant"] or frame["optional"])
+            first = frozenset().union(
+                *[f for f in frame["branch_firsts"] if f]) \
+                if any(frame["branch_firsts"]) else ANY
+            group_info = {
+                "alt": frame["alt"], "quant": frame["quant"],
+                "optional": frame["optional"],
+                "atomic": frame["atomic"],
+                "min": group_min, "max": group_max,
+                "branches": frame["branches"],
+                "branch_firsts": frame["branch_firsts"],
+                "branch_sigs": frame["branch_sigs"],
+                # 各层交替的分支首字集：包装组 ((aB|Ab))+
+                # 不得丢掉内层交替重叠信息
+                "alt_groups": frame["alt_groups"] + (
+                    [frame["branch_firsts"]] if frame["alt"]
+                    else []),
+                "mandatory_charsets": frame["mandatory_charsets"],
+                "amb_charsets": frame["amb_charsets"]}
+            parent["pending"] = {
+                "min": group_min, "max": group_max,
+                "ambiguous": bool(variable
+                                  and not frame["atomic"]),
+                "charset": frame["charset"] or ANY,
+                "first": first,
+                "sig": "(" + "|".join(
+                    "".join(s) for s in frame["branch_sigs"]) + ")",
+                "weight": max(1, frame["max_total"]),
+                "group": group_info}
+            parent["alt_groups"].extend(group_info["alt_groups"])
+            if len(stack) > 1:
+                grand = stack[-1]
+                grand["alt"] = grand["alt"] or frame["alt"]
+                grand["quant"] = grand["quant"] or frame["quant"]
+                grand["optional"] = grand["optional"] or \
+                    frame["optional"]
+            i += 1
+            continue
+        if ch == "|":
+            issue = finalize(frame)
+            if issue:
+                return issue
+            close_branch(frame)
+            frame["alt"] = True
+            i += 1
+            continue
+        if ch in "+*?" or (ch == "{" and re.match(
+                r"\{(\d*)(,(\d*))?\}", pattern[i:])
+                and (re.match(r"\{(\d*)(,(\d*))?\}",
+                              pattern[i:]).group(1)
+                     or re.match(r"\{(\d*)(,(\d*))?\}",
+                                 pattern[i:]).group(3))):
+            if ch == "{":
+                m = re.match(r"\{(\d*)(,(\d*))?\}", pattern[i:])
+                lo = int(m.group(1)) if m.group(1) else 0
+                hi = int(m.group(3)) if m.group(3) else \
+                    (lo if m.group(2) is None else None)
+                quant_sig = m.group(0)
+                i += m.end()
+            elif ch == "*":
+                lo, hi, quant_sig = 0, None, "*"
+                i += 1
+            elif ch == "+":
+                lo, hi, quant_sig = 1, None, "+"
+                i += 1
+            else:
+                lo, hi, quant_sig = 0, 1, "?"
+                i += 1
+            possessive = pattern[i:i + 1] == "+"
+            if pattern[i:i + 1] in ("?", "+"):
+                quant_sig += pattern[i]
+                i += 1
+            pending = frame["pending"]
+            if pending is None:
+                continue
+            group = pending.get("group")
+            if group and not group["atomic"] and (
+                    group["alt"] or group["quant"]
+                    or group["optional"]):
+                fixed = group["min"] == group["max"] \
+                    and group["min"] > 0
+                if fixed and group["alt"]:
+                    # 每层交替分支首字集都须两两不交，包装组
+                    # ((aB|Ab))+ 与直写 (?i)(aB|Ab)+ 同判
+                    fixed = all(
+                        all(firsts) and all(
+                            not sets_overlap(firsts[a], firsts[b])
+                            for a in range(len(firsts))
+                            for b in range(a + 1, len(firsts)))
+                        for firsts in group["alt_groups"])
+                bounded = hi is not None and hi <= 4 \
+                    and group["min"] >= 2 and any(
+                        all(not sets_overlap(mand, amb)
+                            for amb in group["amb_charsets"])
+                        for mand in group["mandatory_charsets"])
+                if not (fixed or bounded):
+                    return "量词作用于含交替/量词/可选的组（ReDoS 面）"
+            frame["quant"] = True
+            if lo == 0:
+                frame["optional"] = True
+            new_min = pending["min"] * lo
+            new_max = INF if hi is None or pending["max"] == INF \
+                else pending["max"] * hi
+            if hi is not None and pending["max"] == 0:
+                new_max = 0
+            pending["min"], pending["max"] = new_min, new_max
+            pending["sig"] += quant_sig
+            pending["ambiguous"] = bool(
+                not possessive and new_max > new_min)
+            continue
+        if ch in "^$":
+            i += 1
+            continue
+        charset = ANY if ch == "." else fold_charset(
+            char_set(ch), frame["flags"]["i"])
+        issue = add_atom(frame, 1, 1, False, charset, sig=ch)
+        if issue:
+            return issue
+        i += 1
+    if len(stack) > 1:
+        return "括号不闭合"
+    issue = finalize(stack[0])
+    if issue:
+        return issue
+    return None
+
+
+_EXPECT_REGEX_TIMEOUT_SEC = 2.0
+_EXPECT_REGEX_CHILD = (
+    "import json,re,sys\n"
+    "data=json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
+    "print(1 if re.search(data['pattern'], data['text']) else 0)\n")
+
+
+def _expect_regex_search(pattern: str, text: str,
+                         timeout: float | None = None):
+    """子进程内执行 expect_regex 搜索，超时可杀、不挂调用线程。
+
+    返回 True/False；超时、子进程失败或正则非法返回 None
+    （调用方判验证 failed）。判定层放行但实际回溯过久的
+    形态（如 .*a.*a.*a+b 长输出）在此兜底：subprocess.run
+    超时杀子进程，不留烧 CPU 的僵尸线程。pattern/text 经
+    stdin JSON 传递，不进 shell。"""
+    limit = _EXPECT_REGEX_TIMEOUT_SEC if timeout is None else timeout
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _EXPECT_REGEX_CHILD],
+            input=json.dumps(
+                {"pattern": pattern, "text": text[:8000]},
+                ensure_ascii=False).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=limit)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() == b"1"
+
+
 def _validate_action_fields(action, idx, label="动作", status=400,
                             reset_server_fields=True):
     """action/verification/rollback 已知字段建单即全校验类型与范围。
@@ -304,12 +869,11 @@ def _validate_action_fields(action, idx, label="动作", status=400,
                   action["long_task"], status)
     if action.get("expect_regex"):
         pattern = action["expect_regex"]
-        if len(pattern) > 200 or re.search(
-                r"\([^)]*[+*][^)]*\)[+*]|\\[1-9]|\(\?P=",
-                pattern):
+        issue = _expect_regex_issue(pattern)
+        if issue:
             raise TransactionError(
-                status, f"阶段 {idx} {label}.expect_regex 过长或含"
-                        "嵌套量词/反向引用（ReDoS 面），拒绝建单；"
+                status, f"阶段 {idx} {label}.expect_regex {issue}"
+                        "（ReDoS 面），拒绝建单/批准；"
                         "请改用简单子串 expect_contains")
         try:
             re.compile(pattern)
@@ -584,9 +1148,7 @@ def _expire_at() -> str:
 
 # ------------------------------------------------------------ 阶段校验分级
 _SHELL_META_RE = re.compile(r"[;|&`$<>(){}\n\r]|\$\(|&&|\|\|")
-_METADATA_HOSTS = {"169.254.169.254", "metadata.google",
-                   "metadata.google.internal", "metadata",
-                   "100.100.100.200", "fd00:ec2::254"}
+# 元数据集合与归一共用 host_transport.is_metadata_host
 
 
 def _target_addresses(target_type, resolved) -> tuple[set, dict]:
@@ -661,7 +1223,7 @@ def _classify_http_check(action, target_type, resolved, err_status):
             err_status, f"http_check url 端口不合法：{url!r}") from e
     host = parsed.hostname.lower()
     decoded = _decode_ip_host(host)
-    if host in _METADATA_HOSTS or decoded in _METADATA_HOSTS:
+    if is_metadata_host(host):
         raise TransactionError(
             err_status, f"http_check 指向云元数据地址 {host}，已拒绝"
                         "（SSRF 防护，含整数/十六进制 IP 形态），"
@@ -710,24 +1272,43 @@ def _classify_action(action: dict, stage_target_type: str,
     kind = action.get("kind") or "host_command"
     if kind == "device_sequence":
         commands = _canonical_commands(action)
-        worst = {"classification": "readonly", "risk": "low", "reason": ""}
         # vendor 只取目标设备实际值，忽略提案自带 action.vendor：
         # 否则把 MikroTik 设备谎报成 huawei 即可绕过 RouterOS
         # 灾难级/高风险分类。目标非 device 时 vendor 一律忽略（None）。
         vendor = _actual_vendor(stage_target_type, stage_target_id)
-        for command in commands:
-            detail = classify_command_detail(command, vendor)
-            risk = detail.get("risk_level") or "medium"
-            if detail.get("classification") == "dangerous":
-                return {"classification": "dangerous", "risk": "critical",
-                        "reason": detail.get("reason") or command,
-                        "blocked": command}
-            if detail.get("classification") == "change" and (
-                    worst["classification"] != "change"
-                    or RISK_ORDER[risk] > RISK_ORDER[worst["risk"]]):
-                worst = {"classification": "change", "risk": risk,
-                         "reason": detail.get("reason") or ""}
-        return worst
+        # 与执行通道同一口径：normalize_sequence 上下文 effective
+        # command 分类。RouterOS 相对菜单行（先 /interface/bridge
+        # 再 set bridge1 mtu=9000）按绝对形态判 high，不因相对
+        # 写法降为 medium；action/verification/rollback 共用此
+        # 一处，两通道同口径。
+        normalized = normalize_sequence(commands, vendor=vendor)
+        if not normalized.get("ok"):
+            if normalized.get("classification") == "dangerous" or \
+                    normalized.get("kind") == "blocked":
+                return {"classification": "dangerous",
+                        "risk": "critical",
+                        "reason": normalized.get("reason") or "",
+                        "blocked": normalized.get("blocked_command")
+                        or (commands[0] if commands else "")}
+            risk = normalized.get("risk_level") or "medium"
+            if risk not in RISK_ORDER:
+                risk = "medium"
+            return {"classification": "change", "risk": risk,
+                    "reason": normalized.get("reason") or ""}
+        if normalized.get("classification") != "change":
+            return {"classification": "readonly", "risk": "low",
+                    "reason": "只读命令序列"}
+        risk = normalized.get("risk_level") or "medium"
+        if risk in ("none", "low"):
+            risk = "low"
+        reason = ""
+        for item in normalized.get("items") or []:
+            if item.get("risk_level") == normalized.get("risk_level") \
+                    and item.get("classification") == "change":
+                reason = item.get("risk_reason") or ""
+                break
+        return {"classification": "change", "risk": risk,
+                "reason": reason or "设备配置变更"}
     if kind == "host_command":
         result = classify_host_command(action.get("command") or "")
         return {"classification": result["classification"],
@@ -764,15 +1345,60 @@ def _classify_action(action: dict, stage_target_type: str,
                     "reason": "跨节点文件分发路径含 shell 元字符/选项"
                               "形态（执行时已 shlex.quote 并加 -- "
                               "分隔），按高风险变更审批：" + "、".join(meta)}
-        sensitive = [path for path in paths if re.search(
-            r"^/(?:etc|root|usr/bin|usr/sbin|boot|sys|proc)/"
-            r"|/\.ssh/|/\.gnupg/|/\.aws/|/\.kube/"
-            r"|(?:^|/)(?:shadow|gshadow|credentials)$"
-            r"|\.(?:pem|key)$", path)]
+        # 路径规范化后判敏感：//etc/shadow、/data/../etc/shadow、
+        # /etc/./shadow 与完整写法同级；/dev 与目录形态（/etc、
+        # /root、/home/x/.ssh 本身）同样敏感；含 .. 穿越段一律
+        # 抬 high（目标与审批所见路径不一致面）。
+        def _path_issue(path):
+            if find_placeholders(path):
+                return ""
+            segments = []
+            traversal = False
+            for part in path.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    traversal = True
+                    if segments:
+                        segments.pop()
+                    continue
+                segments.append(part)
+            if traversal:
+                return "穿越"
+            if not segments:
+                return "敏感"
+            if segments[0] in ("etc", "root", "boot", "sys",
+                               "proc", "dev"):
+                return "敏感"
+            if segments[:2] in (["usr", "bin"], ["usr", "sbin"]):
+                return "敏感"
+            if segments[:3] in (["usr", "local", "bin"],
+                                ["usr", "local", "sbin"],
+                                ["var", "spool", "cron"]):
+                return "敏感"
+            if any(seg in ("cron.d", "cron.daily", "cron.hourly",
+                           "cron.weekly", "cron.monthly")
+                   for seg in segments):
+                return "敏感"
+            if any(seg in (".ssh", ".gnupg", ".aws", ".kube",
+                           ".docker") for seg in segments):
+                return "敏感"
+            last = segments[-1]
+            if last in ("shadow", "gshadow", "credentials",
+                        ".netrc", ".pgpass", "id_rsa", "id_dsa",
+                        "id_ecdsa", "id_ed25519", "authorized_keys",
+                        ".bashrc", ".bash_profile", ".profile",
+                        ".zshrc", "crontab") or \
+                    last == ".env" or last.startswith(".env.") or \
+                    re.search(r"\.(?:pem|key|kdbx)$", last):
+                return "敏感"
+            return ""
+        sensitive = [path for path in paths if _path_issue(path)]
         if sensitive:
             return {"classification": "change", "risk": "high",
-                    "reason": "跨节点文件分发涉及敏感路径（系统目录/"
-                              "私钥/凭据），按高风险变更审批并二次确认："
+                    "reason": "跨节点文件分发涉及敏感/穿越路径"
+                              "（系统目录/私钥/凭据/设备/.. 穿越），"
+                              "按高风险变更审批并二次确认："
                               + "、".join(sensitive)}
         return {"classification": "change", "risk": "medium",
                 "reason": "跨节点文件分发"}
@@ -1412,9 +2038,21 @@ def _run_verification(stage: dict, fernet_key) -> dict:
     if expect_not and expect_not in output:
         return {"status": "failed", "output": output[:4000],
                 "detail": f"验证输出仍包含不应出现的内容「{expect_not}」"}
-    if expect_regex and not re.search(expect_regex, output[:8000]):
+    if expect_regex and _expect_regex_issue(expect_regex):
         return {"status": "failed", "output": output[:4000],
-                "detail": f"验证输出未匹配期望模式「{expect_regex}」"}
+                "detail": f"验证期望模式「{expect_regex}」含危险"
+                          "正则形态（反向引用/嵌套量词 ReDoS 面），"
+                          "拒绝执行，请改用 expect_contains 重新提案"}
+    if expect_regex:
+        matched = _expect_regex_search(expect_regex, output[:8000])
+        if matched is None:
+            return {"status": "failed", "output": output[:4000],
+                    "detail": f"验证期望模式「{expect_regex}」匹配"
+                              "超时或执行失败（回溯过久），判验证"
+                              "失败，请改用 expect_contains 重新提案"}
+        if not matched:
+            return {"status": "failed", "output": output[:4000],
+                    "detail": f"验证输出未匹配期望模式「{expect_regex}」"}
     if not (expect or expect_not or expect_regex):
         return {"status": "unknown", "output": output[:4000],
                 "detail": "验证命令已执行但未给期望判据，无法自动判定"}

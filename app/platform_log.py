@@ -46,7 +46,10 @@ _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[-_ ]?key|"
                 r"access[-_ ]?key|private[-_ ]?key)\b(\s*[:=]?\s*)\S+"),
      r"\1\2***"),
-    (re.compile(r"(密码|密钥|口令)(\s*[:：=]?\s*)\S+"), r"\1\2***"),
+    # 「密码错误/不正确」等状态词不是密钥值，不掩码（日志可读性）
+    (re.compile(r"(密码|密钥|口令)(\s*[:：=]\s*|\s+)"
+                r"(?!错误|不正确|失败|过期|为空|已|未|的|同时|请)\S+"),
+     r"\1\2***"),
     # snmp community read/write <值>
     (re.compile(r"(?i)\b(community)\s+(read|write)\s+\S+"), r"\1 \2 ***"),
     (re.compile(r"(?i)\b(community)\s*[:=]\s*\S+"), r"\1=***"),

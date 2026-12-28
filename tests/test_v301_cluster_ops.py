@@ -53,6 +53,9 @@ def node_output(mtu=True, rdma="up", gid_index=3, gid_ip="10.20.1.11"):
     if gid_index is not None:
         lines.append(f"rocep1s0f0  1   {gid_index}   ::ffff:{gid_ip}"
                      f"   {gid_ip}   v2")
+    # v3.0.5 收紧：addr 证据缺失判 unknown，fixture 补
+    # ip -br addr 行（fabric IP 归属 enp1s0f0np0）
+    lines.append(f"enp1s0f0np0 UP {gid_ip}/24")
     return "\n".join(lines)
 
 
@@ -236,7 +239,9 @@ class TestFabricEvidence(unittest.TestCase):
         self.assertEqual(node["status"], "crit")
 
     def test_node_mtu_missing_unknown(self):
-        result = run_fabric(node_results={2: node_output(mtu=False)})
+        # v3.0.5：addr 证据行须带 spark-2 的 fabric IP
+        result = run_fabric(node_results={
+            2: node_output(mtu=False, gid_ip="10.20.1.12")})
         mtu = self.assert_not_ok_with_anomaly(result, "spark-2 高速接口 MTU")
         self.assertEqual(mtu["status"], "unknown")
 

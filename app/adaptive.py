@@ -350,6 +350,7 @@ def record_experience(device: dict, command: str, outcome: str,
                 "UPDATE agent_experience SET status='overturned',"
                 " updated_at=? WHERE id=?", (now, existing["id"]))
             existing = None
+        is_new = not existing
         if existing:
             db.execute(
                 "UPDATE agent_experience SET hits=hits+1, category=?,"
@@ -376,6 +377,8 @@ def record_experience(device: dict, command: str, outcome: str,
         update_profile(device, pitfall=(
             f"「{pattern}」{category or '失败'}"
             + (f"：{detail}" if detail else "")))
+    if not is_new:
+        return {"id": entry_id, "signature": signature, "outcome": outcome}
     platform_log.record(
         "agent", f"经验沉淀（{device.get('name')}）：{outcome} {pattern}"
         + (f"（{category}）" if category else ""),

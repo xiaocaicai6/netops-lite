@@ -162,7 +162,7 @@ class TestCurlWget(HostBase):
             "curl -fsS http://127.0.0.1/health",
             "curl -s -w '%{http_code}' http://127.0.0.1/",
             "wget -qO- http://127.0.0.1/health",
-            "wget --spider https://example.com",
+            "wget --spider --max-redirect=0 https://example.com",
         )
 
 

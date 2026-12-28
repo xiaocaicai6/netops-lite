@@ -14,6 +14,7 @@
 校验复用 devices.hostkeys。Mock 主机与真主机走同一代码路径，供演示与
 测试（模拟 Spark 节点：GB10/128GB 统一内存/双路径 RoCE/Docker/推理容器）。
 """
+import ipaddress
 import re
 import shlex
 import time
@@ -212,23 +213,44 @@ def _mask_shell(text: str) -> str:
     return "".join(out)
 
 
+def _quote_step(quote, escaped, ch):
+    """统一引号状态机（各扫描器共用同一词法）。
+
+    逐字跟踪 escaped 标志：双引号内反斜杠转义下一字符，偶数个
+    反斜杠不转义（"a\\" 的闭合引号是真闭合，不能用「前一字符
+    是反斜杠」判断——那会把状态停留在引号内，后续 $'...' 不
+    解码、; reboot 被掩进引号）。单引号内无转义。返回
+    (新 quote, 新 escaped)；quote 为 None 表示引号外。"""
+    if quote == '"':
+        if escaped:
+            return quote, False
+        if ch == "\\":
+            return quote, True
+        if ch == '"':
+            return None, False
+        return quote, False
+    if quote == "'":
+        return (None, False) if ch == "'" else (quote, False)
+    if ch in ("'", '"'):
+        return ch, False
+    return None, False
+
+
 def _strip_comments(text: str) -> str:
     """去掉注释（等长空格填充），保留引号内容供分词。"""
     masked = _mask_shell(text)
     chars = list(text)
     i, n = 0, len(text)
     # 注释在掩码中表现为 # 起始的空格段；用同样的词首规则定位
-    quote = None
+    quote, escaped = None, False
     while i < n:
         ch = text[i]
         if quote:
-            if ch == quote and not (quote == '"' and i > 0
-                                    and text[i - 1] == "\\"):
-                quote = None
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
         if ch in ("'", '"'):
-            quote = ch
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
         if ch == "\\":
@@ -638,25 +660,36 @@ _ANSI_C_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
                    "?": "?"}
 
 
-def _decode_ansi_c(text: str) -> str:
+def _decode_ansi_c_full(text: str) -> tuple[str, bool]:
     """解码 $'...' ANSI-C 引号与 $"..." 本地化引号（仅引号外）。
 
-    find $'-delete'、sed $'-i'、curl $'-o/tmp/out' 在 bash 里
-    展开后就是写选项，分词前必须解码成字面 token 再判定；
-    $"..." 与普通双引号等价。引号内的 $' 是字面量不解码。"""
+    返回 (规范化文本, 是否有未闭合引号)。分类入口先做此规范化，
+    各扫描器（掩码/分段/分词/展开）共用同一词法：$'\'' 解码为
+    普通单引号形态后，echo $'\''; reboot 的分号不再被掩进
+    引号。注释感知：注释内的 $'...' 是字面文本不解码（echo ok
+    # $'\''; reboot 中 reboot 在注释内不执行）。双引号状态用
+    _quote_step 逐字跟踪转义（"a\\" 闭合引号不误判转义）。
+    find $'-delete'、sed $'-i'、curl $'-o/tmp/out' 解码成字面
+    token 再判定；$"..." 与普通双引号等价。未闭合 $'.../$"...
+    无法确认命令边界，调用方判变更走审批。"""
     out, i, n = [], 0, len(text)
-    quote = None
+    quote, escaped = None, False
+    unclosed = False
     while i < n:
         ch = text[i]
         if quote:
             out.append(ch)
-            if ch == quote and not (quote == '"' and i > 0
-                                    and text[i - 1] == "\\"):
-                quote = None
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t;|&(\n"):
+            # 注释到行尾原样保留，其中的 $'...' 不解码
+            while i < n and text[i] != "\n":
+                out.append(text[i])
+                i += 1
+            continue
         if ch in ("'", '"'):
-            quote = ch
+            quote, escaped = _quote_step(quote, escaped, ch)
             out.append(ch)
             i += 1
             continue
@@ -666,13 +699,17 @@ def _decode_ansi_c(text: str) -> str:
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == '"':
             out.append('"')
-            quote = '"'
+            quote, escaped = '"', False
             i += 2
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == "'":
             j = i + 2
             buf = []
-            while j < n and text[j] != "'":
+            closed = False
+            while j < n:
+                if text[j] == "'":
+                    closed = True
+                    break
                 if text[j] == "\\" and j + 1 < n:
                     esc = text[j + 1]
                     if esc in _ANSI_C_ESCAPES:
@@ -715,33 +752,46 @@ def _decode_ansi_c(text: str) -> str:
                 else:
                     buf.append(text[j])
                     j += 1
+            if not closed:
+                unclosed = True
             decoded = "".join(buf)
             out.append("'" + decoded.replace("'", "'\\''") + "'")
-            i = j + 1 if j < n else n
+            i = j + 1 if closed else n
             continue
         out.append(ch)
         i += 1
-    return "".join(out)
+    if quote:
+        unclosed = True
+    return "".join(out), unclosed
+
+
+def _decode_ansi_c(text: str) -> str:
+    return _decode_ansi_c_full(text)[0]
+
+
+# 花括号展开超限哨兵：备选 >64 时不回退原文（原文形态会让
+# -{delete,...} 等写选项藏进未展开文本），以哨兵 token 标记，
+# 非纯输出动词见哨兵判变更走审批。
+_BRACE_OVERFLOW = "\x00brace-overflow\x00"
 
 
 def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
     """单个词的花括号展开（仅未引号部分）：-{delete,print}、
     {in,out}、{1..3}、{a..z} 与嵌套。引号内 {a,b} 是字面量
     不展开（grep '{a,b}'、awk '{print $1, $2}' 不误伤）。
-    超过 cap 时原样返回，调用方按 glob 形态保守判定。"""
+    备选超过 cap 返回哨兵 [_BRACE_OVERFLOW]，不回退原文。
+    引号状态用 _quote_step 共用状态机（偶数反斜杠不转义）。"""
     # 找第一个未引号、含逗号或 .. 的 {..} 组
     i, n = 0, len(word)
-    quote = None
+    quote, escaped = None, False
     while i < n:
         ch = word[i]
         if quote:
-            if ch == quote and not (quote == '"' and i > 0
-                                    and word[i - 1] == "\\"):
-                quote = None
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
         if ch in ("'", '"'):
-            quote = ch
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
         if ch == "\\":
@@ -749,14 +799,15 @@ def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
             continue
         if ch == "{":
             depth, j = 1, i + 1
-            inner_quote = None
+            inner_quote, inner_escaped = None, False
             while j < n and depth:
                 cj = word[j]
                 if inner_quote:
-                    if cj == inner_quote:
-                        inner_quote = None
+                    inner_quote, inner_escaped = _quote_step(
+                        inner_quote, inner_escaped, cj)
                 elif cj in ("'", '"'):
-                    inner_quote = cj
+                    inner_quote, inner_escaped = _quote_step(
+                        inner_quote, inner_escaped, cj)
                 elif cj == "\\":
                     j += 1
                 elif cj == "{":
@@ -768,15 +819,14 @@ def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
                 return [word]
             inner = word[i + 1:j - 1]
             # 顶层逗号切分（嵌套/引号内逗号不切）
-            parts, buf, d, q = [], [], 0, None
+            parts, buf, d, q, q_esc = [], [], 0, None, False
             for cj in inner:
                 if q:
                     buf.append(cj)
-                    if cj == q:
-                        q = None
+                    q, q_esc = _quote_step(q, q_esc, cj)
                     continue
                 if cj in ("'", '"'):
-                    q = cj
+                    q, q_esc = _quote_step(q, q_esc, cj)
                     buf.append(cj)
                 elif cj == "{":
                     d += 1
@@ -791,6 +841,7 @@ def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
                     buf.append(cj)
             parts.append("".join(buf))
             alternatives = None
+            overflow = False
             if len(parts) > 1:
                 alternatives = parts
             else:
@@ -798,53 +849,61 @@ def _brace_expand_word(word: str, cap: int = 64) -> list[str]:
                     r"(-?\d+)\.\.(-?\d+)(?:\.\.-?\d+)?", inner)
                 if m:
                     lo, hi = int(m.group(1)), int(m.group(2))
-                    if abs(hi - lo) <= cap:
+                    if abs(hi - lo) + 1 > cap:
+                        overflow = True
+                    else:
                         step = 1 if hi >= lo else -1
                         alternatives = [str(v) for v in
                                         range(lo, hi + step, step)]
                 else:
                     m = re.fullmatch(r"([A-Za-z])\.\.([A-Za-z])",
                                      inner)
-                    if m and abs(ord(m.group(2))
-                                 - ord(m.group(1))) <= cap:
-                        step = 1 if m.group(2) >= m.group(1) else -1
-                        alternatives = [
-                            chr(v) for v in range(
-                                ord(m.group(1)),
-                                ord(m.group(2)) + step, step)]
+                    if m:
+                        if abs(ord(m.group(2))
+                               - ord(m.group(1))) + 1 > cap:
+                            overflow = True
+                        else:
+                            step = 1 if m.group(2) >= m.group(1) else -1
+                            alternatives = [
+                                chr(v) for v in range(
+                                    ord(m.group(1)),
+                                    ord(m.group(2)) + step, step)]
+            if overflow:
+                return [_BRACE_OVERFLOW]
             if alternatives is None:
                 # 不是展开组（如 awk {print}），继续找后面的组
                 i = j
                 continue
             if len(alternatives) > cap:
-                return [word]
+                return [_BRACE_OVERFLOW]
             expanded = []
             for alt in alternatives:
                 for variant in _brace_expand_word(
                         word[:i] + alt + word[j:], cap):
+                    if variant == _BRACE_OVERFLOW:
+                        return [_BRACE_OVERFLOW]
                     expanded.append(variant)
                     if len(expanded) > cap:
-                        return [word]
+                        return [_BRACE_OVERFLOW]
             return expanded
         i += 1
     return [word]
 
 
 def _split_raw_words(text: str) -> list[str]:
-    """按未引号空白切原始词（保留引号供花括号展开判定）。"""
-    words, buf, quote = [], [], None
+    """按未引号空白切原始词（保留引号供花括号展开判定）。
+    引号状态用 _quote_step 共用状态机（偶数反斜杠不转义）。"""
+    words, buf, quote, escaped = [], [], None, False
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
         if quote:
             buf.append(ch)
-            if ch == quote and not (quote == '"' and i > 0
-                                    and text[i - 1] == "\\"):
-                quote = None
+            quote, escaped = _quote_step(quote, escaped, ch)
             i += 1
             continue
         if ch in ("'", '"'):
-            quote = ch
+            quote, escaped = _quote_step(quote, escaped, ch)
             buf.append(ch)
             i += 1
             continue
@@ -883,7 +942,9 @@ def _tokenize(segment: str, spans: list[dict]):
             nxt = masked[pos + 1] if pos + 1 < len(masked) else ""
             if prev not in "|><&" and nxt not in ">&":
                 cleaned[pos] = " "
-    text = _decode_ansi_c("".join(cleaned))
+    text, unclosed = _decode_ansi_c_full("".join(cleaned))
+    if unclosed:
+        return None
     tokens = []
     try:
         for word in _split_raw_words(text):
@@ -971,7 +1032,16 @@ def _dangerous_env_name(name: str, value: str = "") -> bool:
                        "_ARCHIVE", "_FILE", "_LOGFILE", "_LOG_FILE",
                        "_OUTPUT", "_DUMP", "_HOME", "_COMMAND",
                        "_CMD", "_TOKEN", "_SECRET", "_PASSWORD",
-                       "_PASSWD", "_API_KEY", "_PRIVATE_KEY")):
+                       "_PASSWD", "_API_KEY", "_PRIVATE_KEY",
+                       # 代理/信任根/目标切换语义类后缀：任意工具的
+                       # *_PROXY 改流量路径、*_CA_*/ *_CERT_* /
+                       # *_KEY_FILE 换信任根、*_HOST/*_URL/
+                       # *_SERVER/*_ENDPOINT/*_ADDR/*_ADDRESS
+                       # 换目标端点，一律判变更走审批
+                       "_PROXY", "_CA_BUNDLE", "_CA_CERT", "_CA_PATH",
+                       "_CA_FILE", "_CERT_FILE", "_CERT_DIR",
+                       "_KEY_FILE", "_ADDRESS", "_ADDR", "_ENDPOINT",
+                       "_HOST", "_URL", "_SERVER")):
         return True
     if "_MODULE_" in upper or upper.startswith("UCX_") and \
             upper.endswith(("_DIR", "_PATH")):
@@ -1616,6 +1686,7 @@ def _classify_nvidia_smi(rest):
         return _change("medium", "nvidia-smi -l/--loop 持续刷新不退出，"
                                  "保守按变更走审批")
     i = 0
+    in_subcommand = False
     while i < len(rest):
         token = rest[i]
         if token.startswith("--"):
@@ -1632,19 +1703,41 @@ def _classify_nvidia_smi(rest):
             continue
         if token.startswith("-") and token != "-":
             base = token.split("=", 1)[0]
-            if base in write_shorts or any(
-                    base.startswith(w) and len(base) > len(w)
-                    and base[len(w):].replace(",", "").replace(
-                        ".", "").isdigit()
-                    for w in ("-pm", "-pl", "-c", "-lgc", "-lmc")):
-                return _change("high", "nvidia-smi 修改 GPU 设置")
+            # 写短选项粘连值解析：-f/tmp/out、-ac1200,1000、
+            # -pm1、-pl300、-lgc1000 等与分开写同级判定。
+            # 最长写短名优先（-aac/-acp 先于 -ac、-caa 先于 -c），
+            # 粘连剩余须为值形态（数字/逗号/路径/等号起）。
+            for w in sorted(write_shorts, key=len, reverse=True):
+                if in_subcommand and w == "-c":
+                    continue  # dmon/pmon -c 是采样次数，非 compute-mode
+                if base == w:
+                    return _change("high", "nvidia-smi 修改 GPU 设置")
+                if base.startswith(w) and len(base) > len(w) and \
+                        (base[len(w)].isdigit()
+                         or base[len(w)] in ",./="):
+                    return _change("high", "nvidia-smi 修改 GPU 设置")
+            # 子命令查询选项带值：dmon/pmon -s <选择器>、-d <延迟>、
+            # -c <次数>（全局 -c 是 compute-mode 写选项，子命令内
+            # -c 是采样次数，上方已按上下文区分）、
+            # topo -m、nvlink -s/-g 等不误判
+            if in_subcommand and base in ("-s", "-d", "-i", "-g",
+                                          "-o", "-t", "-c"):
+                i += 2 if token == base else 1
+                continue
             # -i/-d/-l 等带值查询选项吞掉下一个 token（-q -d MEMORY）
             i += 2 if base in ("-i", "-d", "-l", "-g", "-u") \
                 and token == base else 1
             continue
-        if token not in query_subs:
-            return _change("high", "nvidia-smi 未识别参数，保守按变更")
-        i += 1
+        if token in query_subs:
+            in_subcommand = True
+            i += 1
+            continue
+        if in_subcommand:
+            # 子命令参数值（dmon -s p 的 p 已由带值选项吞掉；
+            # topo/nvlink 的位置参数）不误判
+            i += 1
+            continue
+        return _change("high", "nvidia-smi 未识别参数，保守按变更")
     return _readonly("nvidia-smi 查询")
 
 
@@ -1917,12 +2010,12 @@ def _classify_ip(rest):
     tail = rest[i + 1:]
     if _unknown_long_token(tail, _IP_GLOBAL_LONGS):
         return _change("high", "ip 未识别/缩写长选项，保守按变更")
-    positionals = [t for t in tail if not t.startswith("-")]
-    if not positionals:
-        return _readonly("ip 网络状态查询")
     if obj == "monitor":
         return _change("medium", "ip monitor 持续监听不退出，"
                                  "保守按变更走审批（或 timeout 限时）")
+    positionals = [t for t in tail if not t.startswith("-")]
+    if not positionals:
+        return _readonly("ip 网络状态查询")
     # 子对象后才是动作：xfrm state/policy、l2tp tunnel/session、
     # ioam namespace
     action_index = 0
@@ -2050,8 +2143,17 @@ def _sed_script_write(script: str):
             i = skip_delimited(i, delim)
             i = skip_delimited(i - 1, delim) if i > 0 else i
             continue
-        if cmd in "aicrR":
-            # 文本/文件名占到行尾或分号
+        if cmd in "rR":
+            # r/R 把文件内容读进输出：文件名过敏感检查
+            start = i
+            while i < n and script[i] not in ";\n":
+                i += 1
+            filename = script[start:i].strip()
+            if filename and _sensitive_path(filename, verb="cat"):
+                return f"sed {cmd} 读取敏感文件 {filename}"
+            continue
+        if cmd in "aic":
+            # 文本占到行尾或分号
             while i < n and script[i] not in ";\n":
                 i += 1
             continue
@@ -2352,9 +2454,43 @@ def _decode_ip_host(host: str):
     return None
 
 
+# 各通道（主机 curl/wget、事务 http_check、cluster 推理服务）
+# 共用同一元数据集合与归一，单一事实源在此处。
 _METADATA_HOSTS = {"169.254.169.254", "100.100.100.200",
                    "metadata.google", "metadata.google.internal",
-                   "metadata", "fd00:ec2::254"}
+                   "metadata.goog", "metadata", "instance-data",
+                   "fd00:ec2::254"}
+_METADATA_IPS = {"169.254.169.254", "100.100.100.200",
+                 "fd00:ec2::254"}
+
+
+def is_metadata_host(hostname) -> bool:
+    """云元数据目标判定：短名/全名、整数/十六进制/八进制 IPv4、
+    IPv6 展开式与 v4 映射形态（::ffff:169.254.169.254、
+    ::ffff:a9fe:a9fe、0:0:0:0:0:ffff:a9fe:a9fe）统一归一后
+    比对同一集合，各通道不得各维护一份。"""
+    host = str(hostname or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return False
+    host = host.split("%", 1)[0]  # IPv6 zone id 不改变目标
+    if host in _METADATA_HOSTS:
+        return True
+    decoded = _decode_ip_host(host)
+    if decoded in _METADATA_IPS:
+        return True
+    try:
+        ip = ipaddress.ip_address(decoded or host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return str(mapped) in _METADATA_IPS
+        # IPv4 兼容形态 ::a9fe:a9fe（前 96 位为零）同样解出内嵌 v4
+        if int(ip) >> 32 == 0 and int(ip) > 1:
+            embedded = str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+            return embedded in _METADATA_IPS
+    return str(ip) in _METADATA_IPS
 
 
 def _url_issue(url: str):
@@ -2378,8 +2514,7 @@ def _url_issue(url: str):
     else:
         host = host.split(":", 1)[0]
     host = host.lower()
-    decoded = _decode_ip_host(host)
-    if host in _METADATA_HOSTS or decoded in _METADATA_HOSTS:
+    if is_metadata_host(host):
         return "指向云元数据地址"
     return None
 
@@ -2668,6 +2803,8 @@ def _classify_wget(rest):
         return _change("medium", "wget 未识别/缩写长选项，保守按变更")
     stdout = False
     spider = False
+    max_redirect = None
+    urls = []
     i = 0
     arg_shorts = set("OoaPiBelwtTU")
     while i < len(rest):
@@ -2701,6 +2838,8 @@ def _classify_wget(rest):
                 return _change("low", "下载文件到磁盘")
             if name == "spider":
                 spider = True
+            if name == "max-redirect":
+                max_redirect = value
             if name == "tries" and value == "0":
                 return _change("medium", "wget --tries=0 无限重试")
             i += 2 if ("=" not in token and name in arg_longs) else 1
@@ -2739,8 +2878,29 @@ def _classify_wget(rest):
         issue = _url_issue(token)
         if issue:
             return _change("medium", f"wget {issue}，保守按变更")
+        urls.append(token)
         i += 1
     if stdout or spider:
+        # wget 默认跟随重定向（上限 20）：非回环目标可被 302
+        # 跳到内网/元数据地址，判变更；--max-redirect=0 不跟随
+        # 只读；回环健康检查保持只读。
+        if max_redirect != "0":
+            for url in urls:
+                host = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", url)
+                host = host.split("/")[0].rsplit("@", 1)[-1]
+                if host.startswith("["):
+                    host = host[1:].split("]", 1)[0]
+                else:
+                    host = host.split(":")[0]
+                host = host.lower()
+                decoded = _decode_ip_host(host) or host
+                if decoded not in ("127.0.0.1", "::1", "0.0.0.0") \
+                        and host not in ("localhost",):
+                    return _change(
+                        "medium",
+                        "wget 非回环目标默认跟随重定向（可跳内网/"
+                        "元数据），保守按变更走审批；"
+                        "--max-redirect=0 可只读直达")
         return _readonly("HTTP 只读请求")
     return _change("low", "下载文件到磁盘")
 
@@ -3077,16 +3237,28 @@ def _classify_subcommand_tool(verb, rest):
                 "medium",
                 f"{verb} --{_long_name(token)} 切换目标/身份或写文件，"
                 "保守按变更走审批")
-    # 目标切换短选项在子命令后同样拦截（systemctl status docker
-    # -H otherhost 的 getopt 置换、kubectl get pods -s server）
+    # 目标切换短选项在子命令后、短选项簇内任意位置同样拦截
+    # （systemctl status -aHother、docker ps -DHtcp://evil、
+    # kubectl get pods -Ashttps://evil）；簇解析按带值选项停步，
+    # 值里的字母不算旗标（kubectl -nsfoo 的 s 是命名空间值）。
     _target_shorts = {"docker": "H", "systemctl": "HM",
                       "kubectl": "s"}.get(verb, "")
+    _cluster_arg_shorts = {
+        "docker": set("fneuvwlo"), "systemctl": set("tpno"),
+        "kubectl": set("nolcvfk")}.get(verb, set())
     if _target_shorts:
         for token in rest:
-            if re.fullmatch(r"-[%s].*" % _target_shorts, token):
-                return _change(
-                    "medium",
-                    f"{verb} {token} 切换目标/身份，保守按变更")
+            if not token.startswith("-") or token.startswith("--") \
+                    or token == "-":
+                continue
+            for ch in token[1:]:
+                if ch in _target_shorts:
+                    return _change(
+                        "medium",
+                        f"{verb} {token} 切换目标/身份，"
+                        "保守按变更走审批")
+                if ch in _cluster_arg_shorts:
+                    break
     if verb == "docker" and any(
             t.startswith("--") and _long_name(t) in (
                 "tls", "tlsverify", "tlscacert", "tlscert", "tlskey")
@@ -3160,15 +3332,48 @@ def _classify_subcommand_tool(verb, rest):
             return _change("medium", "kubectl get --raw/-f 读本地"
                                      "文件或原始 API，保守按变更")
         for token in args:
-            if re.fullmatch(r"-[a-zA-Z]*[fkK].*", token) and \
-                    not token.startswith("--"):
-                return _change("medium", "kubectl get -f/-k 读本地"
-                                         "文件，保守按变更")
-        positionals = [t for t in args if not t.startswith("-")]
-        if positionals and positionals[0].split("/")[0].lower() in (
-                "secret", "secrets"):
-            return _change("medium", "kubectl 读取 Secret 凭据，"
-                                     "保守按变更走审批")
+            if not token.startswith("-") or token.startswith("--") \
+                    or token == "-":
+                continue
+            for ch in token[1:]:
+                if ch in "fkK":
+                    return _change(
+                        "medium", "kubectl get -f/-k 读本地文件，"
+                                  "保守按变更走审批")
+                if ch in "nolcvs":
+                    break  # 带值选项的值不是旗标（-nsfoo 不误判）
+        # Secret 任意位置：get pods secret、get pods,secret、
+        # describe secret x 都读凭据；选项值（-l app=secret）不算
+        positionals = []
+        skip_next = False
+        for token in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if token.startswith("--"):
+                if "=" not in token and _long_name(token) in (
+                        "output", "namespace", "selector",
+                        "field-selector", "sort-by", "container",
+                        "tail", "since", "since-time", "template",
+                        "chunk-size", "limit-bytes",
+                        "max-log-requests", "request-timeout",
+                        "filename", "kustomize"):
+                    skip_next = True
+                continue
+            if token.startswith("-") and token != "-":
+                # 簇末尾是带值选项且无粘连值时吞下一个 token
+                cluster = token[1:]
+                for pos, ch in enumerate(cluster):
+                    if ch in "nolcvs":
+                        skip_next = pos == len(cluster) - 1
+                        break
+                continue
+            positionals.append(token)
+        for token in positionals:
+            parts = re.split(r"[,/]", token.lower())
+            if any(part in ("secret", "secrets") for part in parts):
+                return _change("medium", "kubectl 读取 Secret 凭据，"
+                                         "保守按变更走审批")
     if verb == "systemctl" and sub == "show-environment":
         return _change("medium", "systemctl show-environment 输出"
                                  "环境变量（可能含凭据），保守按变更")
@@ -3421,34 +3626,167 @@ _SPECIAL_VERBS = {
 _PURE_OUTPUT_VERBS = {"echo", "printf", "test", "[", "[[", "true",
                       "false", ":", "pwd", "whoami"}
 
-_SENSITIVE_PATH_RES = (
-    re.compile(r"(?:^|/)\.ssh(?:/|$|/(?:id_[^/]+|[^/]+\.(?:pem|key))$)"),
-    re.compile(r"(?:^|/)\.gnupg/"),
-    re.compile(r"(?:^|/)\.aws/credentials$"),
-    re.compile(r"(?:^|/)\.kube/config$"),
-    re.compile(r"(?:^|/)\.docker/config\.json$"),
-    re.compile(r"^/etc/(?:shadow|gshadow)$"),
-    re.compile(r"^/etc/ssl/private/"),
-    re.compile(r"^/proc/[^/]+/environ$"),
-    re.compile(r"(?:^|/)\.(?:netrc|pgpass)$"),
-    re.compile(r"/[^/]+\.(?:pem|key|kdbx)$"),
-    re.compile(r"(?:^|/)credentials$"),
-)
+# 敏感目录段：子路径一律敏感；目录本身只拦读内容/递归，
+# ls/stat 等元数据查看放行（ls ~/.aws、ls ~/.ssh 只读，
+# grep -r . ~/.aws 判变更）。
+_SENSITIVE_DIR_SEGMENTS = {".ssh", ".gnupg", ".aws", ".kube"}
+_LISTING_VERBS = {"ls", "stat", "du", "df", "file", "readlink",
+                  "realpath", "basename", "dirname", "findmnt",
+                  "lsblk", "blkid"}
+_CONTENT_VERBS = {
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "sed", "awk",
+    "gawk", "mawk", "cut", "tr", "wc", "sha256sum", "md5sum",
+    "cksum", "sum", "strings", "od", "xxd", "hexdump", "tac", "nl",
+    "rev", "diff", "comm", "jq", "sort", "uniq", "column", "dd",
+    "less", "more", "base64", "openssl",
+}
 
 
-def _sensitive_path(token: str) -> bool:
+def _normalize_path_segments(value: str) -> list[str]:
+    """路径段归一：消解 //、.、..（词法层面，不碰文件系统）。
+
+    /etc//shadow、/etc/./shadow、/etc/../etc/shadow 都归一为
+    [etc, shadow]；~/x/../.ssh/id_rsa 归一为 [~, .ssh, id_rsa]；
+    相对路径的 leading .. 保留（无法确定 cwd 上级）。"""
+    segments: list[str] = []
+    for part in str(value or "").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if segments and segments[-1] not in ("..", "~"):
+                segments.pop()
+            elif not segments or segments[-1] == "..":
+                segments.append(part)
+            continue
+        segments.append(part)
+    return segments
+
+
+def _glob_could_match(segment: str, literal: str) -> bool:
+    """glob 段是否可能展开为敏感字面段（shad* → shadow）。"""
+    if not any(ch in segment for ch in "*?["):
+        return segment == literal
+    import fnmatch
+    return fnmatch.fnmatchcase(literal, segment)
+
+
+def _sensitive_path(token: str, verb: str = "",
+                    recursive: bool = False) -> bool:
     """私钥/影子口令/凭据文件/environ 类敏感读面（与 RouterOS
     show-sensitive 同口径：读也要走审批，普通文件读保持只读）。
-    只认路径形态（含 / 或 ~），grep 的纯词 pattern 不误伤；
-    .env 须带目录或 ~ 前缀。"""
+
+    路径段模式 + 归一消解 //、.、..；glob 段按可能展开判
+    （cat /etc/shad*、~/.ssh/id_* 判变更，ls /data/* 与
+    ls /etc/shad* 元数据查看不误伤）；.ssh/.gnupg/.aws/.kube
+    子路径敏感、目录本身只拦读内容/递归。只认路径形态（含 /
+    或 ~），grep 的纯词 pattern 不误伤；.env 须带目录或 ~ 前缀。"""
     value = token.split("=", 1)[1] if "=" in token and \
         token.split("=", 1)[0].startswith("-") else token
     if "/" not in value and not value.startswith("~"):
+        # 裸敏感文件名（cat .env.local、cat id_rsa.pem）同样敏感；
+        # grep/awk 的纯词 pattern 不误伤
+        if verb in ("grep", "egrep", "fgrep", "rg", "awk", "sed",
+                    "find", "ls", "stat", "echo", "printf"):
+            return False
+        return bool(re.fullmatch(
+            r"\.env(?:\..*)?|\.netrc|\.pgpass|credentials|"
+            r".*\.(?:pem|key|kdbx)", value))
+    segments = _normalize_path_segments(value)
+    if not segments:
         return False
-    if re.search(r"(?:^|/)\.env(?:\.[^/]+)?$", value):
+    has_glob = any(any(ch in seg for ch in "*?[") for seg in segments)
+    # glob 只有读内容/递归时才按可能展开判；元数据查看放行
+    glob_counts = (not has_glob) or recursive or \
+        verb in _CONTENT_VERBS or verb == ""
+    last = segments[-1]
+    # .env / .env.local / .env*（带目录/~ 前缀才到这里）
+    if glob_counts and (last == ".env" or last.startswith(".env.")
+                        or (last.startswith(".env")
+                            and len(last) > 4
+                            and last[4] in "*?[")):
         return True
-    return any(pattern.search(value)
-               for pattern in _SENSITIVE_PATH_RES)
+    if re.fullmatch(r"\.(?:netrc|pgpass)", last) or \
+            last == "credentials":
+        return True
+    if re.search(r"\.(?:pem|key|kdbx)$", last) and glob_counts:
+        return True
+    if has_glob and glob_counts and any(
+            _glob_could_match(last, lit) for lit in (
+                "credentials", ".netrc", ".pgpass", "x.pem",
+                "x.key", "x.kdbx")):
+        return True
+    # etc/shadow、etc/gshadow（归一后段序；含 .. 的相对穿越同样）
+    for idx in range(len(segments) - 1):
+        if _glob_could_match(segments[idx], "etc") and (
+                _glob_could_match(segments[idx + 1], "shadow")
+                or _glob_could_match(segments[idx + 1], "gshadow")) \
+                and glob_counts:
+            return True
+        if segments[idx:idx + 3] == ["etc", "ssl", "private"]:
+            return True
+        if segments[idx] == ".docker" and \
+                segments[idx + 1] == "config.json":
+            return True
+    # /proc/<pid>/environ|cmdline|maps|mem（self 的 cmdline 放行，
+    # environ 含凭据一律拦）
+    if len(segments) >= 3 and segments[0] == "proc":
+        if segments[2] == "environ":
+            return True
+        if segments[1].isdigit() and segments[2] in (
+                "cmdline", "maps", "mem", "smaps", "stack"):
+            return True
+    # 敏感目录段：子路径敏感；目录本身按动词/递归判定
+    for idx, seg in enumerate(segments):
+        matched_dir = seg in _SENSITIVE_DIR_SEGMENTS or (
+            has_glob and any(_glob_could_match(seg, d)
+                             for d in _SENSITIVE_DIR_SEGMENTS))
+        if not matched_dir:
+            continue
+        if idx < len(segments) - 1:
+            # 子路径（glob 段同样：~/.ssh/id_*、~/.ss*/id_rsa）
+            if glob_counts or seg in _SENSITIVE_DIR_SEGMENTS:
+                return True
+            continue
+        # 目录本身
+        if recursive:
+            return True
+        if verb in _LISTING_VERBS:
+            return False
+        if verb in _CONTENT_VERBS or verb == "":
+            return True
+        return False
+    return False
+
+
+# 读即挂死/泄密的特殊设备（参数或输入重定向目标）：kmsg/mem/
+# tty/pts/stdin 等不再按只读直达；ls/stat 元数据查看放行。
+_SPECIAL_DEVICE_RE = re.compile(
+    r"^/dev/(?:mem|kmem|kmsg|tty\d*|console|stdin|stdout|stderr"
+    r"|pts/\d+|fd/[012])$")
+_INFINITE_DEVICES = {"/dev/zero", "/dev/urandom", "/dev/random",
+                     "/dev/full"}
+
+
+def _device_read_issue(path: str):
+    """特殊设备读判定：返回 (risk, 原因) 或 None。
+
+    裸块设备整盘读 high（cat /dev/sda、dd if=/dev/sda）；
+    /dev/tcp|udp 打开即建连接 high；无限设备读挂死 medium；
+    kmsg/mem/tty/stdin 等 medium。/dev/null 放行。"""
+    value = str(path or "").strip()
+    if value in ("", "/dev/null"):
+        return None
+    if "/dev/tcp/" in value or "/dev/udp/" in value:
+        return "high", "含 /dev/tcp|udp 打开即建网络连接"
+    normalized = "/" + "/".join(_normalize_path_segments(value)) \
+        if value.startswith("/") else value
+    if _is_bare_device(normalized):
+        return "high", f"读取裸块设备 {value}（整盘数据）"
+    if normalized in _INFINITE_DEVICES:
+        return "medium", f"读取无限设备 {value} 不退出"
+    if _SPECIAL_DEVICE_RE.match(normalized):
+        return "medium", f"读取特殊设备 {value}（挂死/泄密面）"
+    return None
 
 
 def _timeout_bounded_seconds(segment: str):
@@ -3488,8 +3826,12 @@ def _hang_issue(verb: str, rest) -> str | None:
                                  or "follow" in longs):
         return "journalctl -f 持续跟随不退出"
     if verb == "dmesg" and (has_short("w", "lsFn")
+                            or has_short("W", "lsFn")
                             or longs & {"follow", "follow-new"}):
-        return "dmesg -w 持续跟随不退出"
+        return "dmesg -w/-W 持续跟随不退出"
+    if verb == "ss" and (has_short("E", "fAFN")
+                         or "events" in longs):
+        return "ss -E 持续监听事件不退出"
     if verb == "sleep":
         total = 0.0
         for token in rest:
@@ -3573,6 +3915,12 @@ def _classify_segment(segment: str) -> dict:
             "medium", f"路径型命令 {verb_token}，保守按变更走审批"))
         return _worst(candidates)
     verb = verb_token
+    # 花括号展开超限哨兵：备选过多无法逐项核实，非纯输出动词
+    # 判变更（echo -{a,b,...} 纯输出不误伤）
+    if _BRACE_OVERFLOW in tokens and verb not in _PURE_OUTPUT_VERBS:
+        candidates.append(_change(
+            "medium", "花括号展开备选超过 64 个，展开结果无法逐项"
+                      "核实，保守按变更走审批"))
     # 危险展开（算术递归求值/赋值/间接/@ 变换）与动词无关：
     # echo/printf/test 不豁免，展开阶段即执行或改状态。
     for issue in _expansion_issues(seg):
@@ -3598,10 +3946,43 @@ def _classify_segment(segment: str) -> dict:
                     f"参数 {token} 为 dash 开头 glob，展开后可能"
                     "变成写选项，保守按变更走审批"))
                 break
+    # 输入重定向目标与参数同过敏感/特殊设备/挂死检查，纯输出
+    # 动词也查（cat < /etc/shadow、head < ~/.ssh/id_rsa、
+    # cat < /dev/tcp/...、cat < /dev/zero、cat < /dev/sda、
+    # echo hi < /etc/shadow 都不按只读直达）；<> 读写打开同口径。
+    # head/tail 带 -c/-n 限量读无限设备有界，不误伤。
+    bounded_read = verb in ("head", "tail") and any(
+        re.match(r"^-[a-zA-Z]*[cn]", t)
+        or t.startswith(("--bytes", "--lines")) for t in rest)
+    for span in spans:
+        if span["op"] not in ("<", "<>"):
+            continue
+        target = span["target"]
+        if not target or target.startswith("&"):
+            continue
+        issue = _device_read_issue(target)
+        if issue and not (bounded_read
+                          and issue[1].startswith("读取无限设备")):
+            candidates.append(_change(
+                issue[0],
+                f"输入重定向 {issue[1]}，保守按变更走审批"))
+        elif _sensitive_path(target, verb=verb or "cat"):
+            candidates.append(_change(
+                "medium",
+                f"输入重定向读取敏感文件 {target}"
+                "（私钥/口令/凭据/environ），保守按变更走审批"))
     # /dev/tcp、/dev/udp 打开即建网络连接（任意文件型动词参数）；
     # 敏感读面（私钥/shadow/environ/凭据）与 RouterOS
-    # show-sensitive 同口径走审批；无限设备读挂死。
+    # show-sensitive 同口径走审批；特殊/无限/裸块设备读挂死或
+    # 整盘泄密。纯输出动词参数只是文本，不查（重定向已在上方查）。
     if verb not in _PURE_OUTPUT_VERBS:
+        recursive = any(
+            t in ("-r", "-R", "--recursive", "--dereference-recursive")
+            or (t.startswith("-") and not t.startswith("--")
+                and verb in ("grep", "egrep", "fgrep", "ls", "du")
+                and any(c in t[1:] for c in "rR")
+                and not any(c in t[1:] for c in "ef"))
+            for t in rest)
         for token in rest:
             if "/dev/tcp/" in token or "/dev/udp/" in token:
                 candidates.append(_change(
@@ -3609,23 +3990,41 @@ def _classify_segment(segment: str) -> dict:
                             "保守按变更走审批"))
                 break
         for token in rest:
-            if _sensitive_path(token):
+            if _sensitive_path(token, verb=verb,
+                               recursive=recursive):
                 candidates.append(_change(
                     "medium",
                     f"读取敏感文件 {token}（私钥/口令/凭据/environ），"
                     "保守按变更走审批"))
                 break
-        # head/tail 带 -c/-n 限量读无限设备有界，不误伤
-        bounded_read = verb in ("head", "tail") and any(
-            re.match(r"^-[a-zA-Z]*[cn]", t)
-            or t.startswith(("--bytes", "--lines")) for t in rest)
-        if not bounded_read:
-            for token in rest:
-                if token in ("/dev/zero", "/dev/urandom",
-                             "/dev/random", "/dev/full"):
+        # grep -f/--file 读模式文件：敏感文件作模式同样泄密面
+        if verb in ("grep", "egrep", "fgrep"):
+            for idx, token in enumerate(rest):
+                value = None
+                if token in ("-f", "--file") and idx + 1 < len(rest):
+                    value = rest[idx + 1]
+                elif token.startswith("--file="):
+                    value = token.split("=", 1)[1]
+                elif re.match(r"^-[a-zA-Z]*f", token) \
+                        and not token.startswith("--"):
+                    value = token.split("f", 1)[1] or None
+                if value and _sensitive_path(value, verb="cat"):
                     candidates.append(_change(
                         "medium",
-                        f"读取无限设备 {token} 不退出，保守按变更走审批"))
+                        f"grep -f 读取敏感文件 {value}，"
+                        "保守按变更走审批"))
+                    break
+        if verb in _CONTENT_VERBS or verb == "dd":
+            for token in rest:
+                # dd if=<设备> 与 cat <设备> 同口径抬 high
+                path = token[3:] if verb == "dd" and \
+                    token.startswith("if=") else token
+                issue = _device_read_issue(path)
+                if issue and not (bounded_read and issue[1].startswith(
+                        "读取无限设备")):
+                    candidates.append(_change(
+                        issue[0],
+                        f"{issue[1]}，保守按变更走审批"))
                     break
     # 挂死形态（timeout 限时 ≤120 秒包装豁免）
     bounded = _timeout_bounded_seconds(seg)
@@ -3657,7 +4056,12 @@ def _classify_segment(segment: str) -> dict:
                 f"{verb} 参数含 glob/花括号展开，展开后位置参数"
                 "个数无法核实，保守按变更走审批"))
     if verb in _SPECIAL_VERBS:
-        candidates.append(_SPECIAL_VERBS[verb](rest))
+        special_result = _SPECIAL_VERBS[verb](rest)
+        if verb == "ip" and bounded is not None and bounded <= 120 \
+                and special_result["classification"] == "change" \
+                and "monitor 持续监听" in special_result["reason"]:
+            special_result = _readonly("ip monitor（timeout 限时）")
+        candidates.append(special_result)
     elif verb in ("docker", "systemctl", "kubectl", "ray", "pip",
                   "pip3"):
         candidates.append(_classify_subcommand_tool(verb, rest))
@@ -3688,12 +4092,19 @@ def classify_host_command(command: str) -> dict:
         return {"classification": "change", "risk": "medium",
                 "reason": "含占位参数，批准前必须补齐",
                 "blocked_label": "", "placeholder": True}
+    # 分类入口先把 $'...'/$"..." 规范化为普通引号形态，各扫描器
+    # 共用同一词法（ANSI-C 引号脱同步根治）；注释内不解码。
+    text, unclosed_quote = _decode_ansi_c_full(text)
     segments = _split_segments(text)
     for segment in segments:
         label = _catastrophic_label(segment)
         if label:
             return {"classification": "dangerous", "risk": "critical",
                     "reason": label, "blocked_label": label}
+    if unclosed_quote:
+        return {"classification": "change", "risk": "medium",
+                "reason": "引号未闭合，无法确认命令边界，保守按变更走审批",
+                "blocked_label": ""}
     if len(text) > 16000:
         # 超长命令分类成本与审批可读性闸门：判变更走审批
         # （灾难级已在上方先行判定，不因超长降级）

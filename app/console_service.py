@@ -226,6 +226,25 @@ def _read_text(session, timeout: float = 0.5) -> str:
 # ------------------------------------------------------------------ 串口占用注册表
 
 _registry_lock = threading.Lock()
+
+_console_failure_log: dict = {}
+_console_failure_lock = threading.Lock()
+
+
+def _audit_console_failure(username, device, detail) -> None:
+    """同设备同因连接失败 60 秒内只记首次，避免连点/重连刷爆平台日志。"""
+    key = (device.get("id"), str(detail))
+    now = time.monotonic()
+    with _console_failure_lock:
+        last, suppressed = _console_failure_log.get(key, (0.0, 0))
+        if now - last < 60:
+            _console_failure_log[key] = (last, suppressed + 1)
+            return
+        _console_failure_log[key] = (now, 0)
+    suffix = f"（此前 60 秒内同因失败 {suppressed} 次已合并）" if suppressed else ""
+    db.audit(username, "Console终端连接失败",
+             f"{device['name']}：{detail}{suffix}")
+
 _active_ports: dict[str, dict] = {}   # port_key -> {kind, device_id, device_name, username, started_at}
 _terminals: dict[str, dict] = {}      # port_key -> {stop_event, device_id, username, started_at}
 
@@ -1541,7 +1560,7 @@ async def run_terminal_websocket(websocket, device: dict, username: str,
         with _registry_lock:
             _terminals.pop(key, None)
         release_port(key)
-        db.audit(username, "Console终端连接失败", f"{device['name']}：{e.detail}")
+        _audit_console_failure(username, device, e.detail)
         await websocket.send_bytes(f"\r\n[错误] {e.detail}\r\n".encode())
         await websocket.close(code=4502)
         return
