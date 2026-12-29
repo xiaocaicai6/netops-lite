@@ -325,7 +325,7 @@ class TestTerminalPolish(unittest.TestCase):
 class TestUpdater(unittest.TestCase):
     def _git(self, cwd, *args):
         subprocess.run(["git", "-C", str(cwd), *args], check=True,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def _make_repos(self, tmp):
         remote = Path(tmp) / "remote.git"
@@ -338,15 +338,15 @@ class TestUpdater(unittest.TestCase):
         self._git(work, "config", "user.name", "t")
         (work / "app").mkdir()
         (work / "app" / "__init__.py").write_text(
-            '__version__ = "2.3.0"\n', encoding="utf-8")
+            '__version__ = "2.3.0"\n', encoding="utf-8", newline="\n")
         (work / "CHANGELOG.md").write_text(
             "# 更新日志\n\n## [2.3.0] - 2026-12-21\n\n自适应引擎。\n",
-            encoding="utf-8")
+            encoding="utf-8", newline="\n")
         self._git(work, "add", "-A")
         self._git(work, "commit", "-qm", "v2.3.0")
         branch = subprocess.run(
             ["git", "-C", str(work), "branch", "--show-current"],
-            capture_output=True, text=True).stdout.strip() or "master"
+            capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip() or "master"
         self._git(work, "push", "-q", "origin", branch)
         return remote, work, branch
 
@@ -360,10 +360,10 @@ class TestUpdater(unittest.TestCase):
             self._git(other, "config", "user.email", "t@t.t")
             self._git(other, "config", "user.name", "t")
             (other / "app" / "__init__.py").write_text(
-                '__version__ = "2.4.0"\n', encoding="utf-8")
+                '__version__ = "2.4.0"\n', encoding="utf-8", newline="\n")
             (other / "CHANGELOG.md").write_text(
                 "# 更新日志\n\n## [2.4.0] - 2026-12-22\n\n新功能摘要。\n",
-                encoding="utf-8")
+                encoding="utf-8", newline="\n")
             self._git(other, "add", "-A")
             self._git(other, "commit", "-qm", "v2.4.0")
             self._git(other, "push", "-q", "origin", branch)
@@ -380,7 +380,7 @@ class TestUpdater(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _remote, work, _branch = self._make_repos(tmp)
             (work / "CHANGELOG.md").write_text("本地实质改动\n",
-                                               encoding="utf-8")
+                                               encoding="utf-8", newline="\n")
             spawned = []
             result = updater.start_update(
                 "admin", root=work,

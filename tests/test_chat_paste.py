@@ -449,11 +449,11 @@ vm.runInContext(script, sandbox, {filename: 'index.html-script.js'});
         with tempfile.TemporaryDirectory() as tmp:
             script_path = Path(tmp) / "index-script.js"
             harness_path = Path(tmp) / "harness.js"
-            script_path.write_text(script, encoding="utf-8")
-            harness_path.write_text(textwrap.dedent(harness), encoding="utf-8")
+            script_path.write_text(script, encoding="utf-8", newline="\n")
+            harness_path.write_text(textwrap.dedent(harness), encoding="utf-8", newline="\n")
             proc = subprocess.run(
                 ["node", str(harness_path), str(script_path)],
-                cwd=ROOT, text=True, capture_output=True, timeout=30)
+                cwd=ROOT, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("workbench expand DOM smoke OK", proc.stdout)
 
@@ -469,7 +469,7 @@ vm.runInContext(script, sandbox, {filename: 'index.html-script.js'});
             self.assertIn(marker, html)
         self.assertNotIn('<script src="http', html)
         init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('"3.0.5"', init)
+        self.assertIn('"3.0.6"', init)
 
 
 if __name__ == "__main__":

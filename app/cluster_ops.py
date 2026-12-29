@@ -1779,7 +1779,14 @@ def service_benchmark(cluster_id, fernet_key=None, concurrency: int = 1,
     # 超上限或并发样本全同（无独立证据）吞吐数字无效。
     plausibility = ""
     aggregate_raw = total_tokens / elapsed if elapsed else 0
-    if ok and aggregate_raw > 5000 * max(concurrency, 1):
+    if ok and elapsed <= 0 and total_tokens > 0:
+        # elapsed=0 边界：瞬时返回时 aggregate_raw 被守卫成 0，
+        # 物理上限判定被绕过，虚报 usage 也判通过。耗时为 0 却
+        # 报出 token 数本身就是虚报/缓存证据，吞吐数字无效。
+        plausibility = (
+            f"测速耗时为 0 秒却报出 {total_tokens} 个 completion "
+            "token，疑似瞬时返回/虚报 usage")
+    elif ok and aggregate_raw > 5000 * max(concurrency, 1):
         plausibility = (
             f"吞吐 {aggregate_raw:,.0f} tok/s 超过物理合理性上限"
             f"（单流 5000 tok/s × 并发 {concurrency}），"

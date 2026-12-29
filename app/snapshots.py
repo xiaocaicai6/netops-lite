@@ -100,7 +100,7 @@ def create_snapshot(reason: str = "manual", now: datetime | None = None,
         }
         (target / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2),
-            encoding="utf-8")
+            encoding="utf-8", newline="\n")
     except Exception as e:  # noqa: BLE001 - 失败留痕后统一抛 SnapshotError
         shutil.rmtree(target, ignore_errors=True)
         message = f"数据快照失败（{REASON_LABELS[reason]}）：{e}"

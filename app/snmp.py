@@ -164,6 +164,53 @@ def _friendly_error(config: SnmpConfig, error_indication) -> SnmpError:
     return SnmpError(f"SNMP 请求失败（{target}）：{text}")
 
 
+_mib_utf8_patched = False
+
+
+def _ensure_mib_utf8() -> None:
+    """中文 Windows（默认编码 GBK）下 pysnmp MIB 加载必挂的修复。
+
+    pysnmp.smi.builder.DirMibSource._get_data 用 open(p, mode) 无
+    encoding 读 MIB 源文件，多个内置 MIB 含 UTF-8 非 ASCII 字符
+    （如 ©），GBK 解码抛 UnicodeDecodeError 且不在其 OSError 捕获
+    范围内，SnmpEngine 一建就炸，SNMP 功能完全不可用。把该方法
+    换成显式 UTF-8 读取（errors=replace 容错），幂等、只装一次；
+    start.bat 另设 PYTHONUTF8=1 兜底整进程。"""
+    global _mib_utf8_patched
+    if _mib_utf8_patched:
+        return
+    _mib_utf8_patched = True
+    try:
+        import os
+        from errno import ENOENT
+
+        from pysnmp.smi import builder as _builder
+
+        def _get_data_utf8(self, f, mode="r"):
+            p = os.path.join(self._srcName, "*")
+            try:
+                if f in os.listdir(self._srcName):
+                    p = os.path.join(self._srcName, f)
+                    if "b" in (mode or "r"):
+                        with open(p, mode) as fp:
+                            data = fp.read()
+                    else:
+                        with open(p, mode, encoding="utf-8",
+                                  errors="replace") as fp:
+                            data = fp.read()
+                    _root, extension = os.path.splitext(p)
+                    return data, extension
+            except OSError:
+                msg = f"File or directory {p} access error"
+                raise OSError(ENOENT, msg)
+            raise OSError(ENOENT,
+                          f"No such file or directory: {p}")
+
+        _builder.DirMibSource._get_data = _get_data_utf8
+    except Exception:  # noqa: BLE001 - 打补丁失败不挡主流程，靠 PYTHONUTF8
+        pass
+
+
 def _convert_value(value):
     """pysnmp 值 -> int/str/None（NoSuchInstance 等异常值转 None）。"""
     from pysnmp.proto import rfc1905
@@ -273,6 +320,7 @@ async def _session_coro(config: SnmpConfig, coro_factory):
             "pip install -r requirements.txt 后重启（纯 Python 包，"
             "Windows ARM64 可装）") from exc
     _check_v3_crypto(config)
+    _ensure_mib_utf8()
     engine = SnmpEngine()
     try:
         if _transport_factory is not None:

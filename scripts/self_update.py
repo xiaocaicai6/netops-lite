@@ -68,7 +68,7 @@ def write_state(status: str, steps: list, message: str = "",
     try:
         data_dir().mkdir(parents=True, exist_ok=True)
         (data_dir() / "update-state.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
         with open(data_dir() / "update.log", "a", encoding="utf-8") as fh:
             fh.write(f"[{state['updated_at']}] {status} {message}\n")
     except OSError:
@@ -97,7 +97,7 @@ def nssm_service_exists(name: str = "NetOpsLite") -> bool:
         return False
     try:
         result = subprocess.run(["sc", "query", name], capture_output=True,
-                                text=True, timeout=15)
+                                text=True, encoding="utf-8", errors="replace", timeout=15)
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -107,7 +107,7 @@ def relaunch_service(python: str) -> str:
     """拉起新版服务：NSSM 服务优先，否则直接起 run.py（脱离进程）。"""
     if nssm_service_exists():
         subprocess.run(["sc", "start", "NetOpsLite"], capture_output=True,
-                       text=True, timeout=60)
+                       text=True, encoding="utf-8", errors="replace", timeout=60)
         return "NSSM 服务 NetOpsLite"
     kwargs = {"cwd": str(ROOT), "stdout": subprocess.DEVNULL,
               "stderr": subprocess.DEVNULL,

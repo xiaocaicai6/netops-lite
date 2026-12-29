@@ -237,7 +237,7 @@ class TestDriftDetection(V191Base):
         folder = db.CONFIG_DIR / str(self.hw)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "legacy.txt").write_text(
-            "sysname CORE-HW\nvlan batch 10\nreturn\n", encoding="utf-8")
+            "sysname CORE-HW\nvlan batch 10\nreturn\n", encoding="utf-8", newline="\n")
         db.execute(
             "INSERT INTO config_backups(device_id, device_name, filename,"
             " created_at, size, source) VALUES (?, '核心', 'legacy.txt',"

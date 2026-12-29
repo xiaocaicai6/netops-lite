@@ -557,7 +557,7 @@ def backup_one(device_id: int, fernet_key: bytes, username: str,
     while (folder / filename).exists():
         counter += 1
         filename = time.strftime("%Y%m%d-%H%M%S") + f"-{counter}.txt"
-    (folder / filename).write_text(config_text, encoding="utf-8")
+    (folder / filename).write_text(config_text, encoding="utf-8", newline="\n")
     size = len(config_text.encode())
     from . import config_drift
     hash_value = config_drift.config_hash(config_text)

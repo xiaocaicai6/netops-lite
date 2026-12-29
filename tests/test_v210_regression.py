@@ -282,7 +282,7 @@ class TestAgentContextAndFrontend(unittest.TestCase):
                 path = fh.name
             try:
                 proc = subprocess.run(["node", "--check", path],
-                                      capture_output=True, text=True)
+                                      capture_output=True, text=True, encoding="utf-8", errors="replace")
             finally:
                 os.unlink(path)
             self.assertEqual(proc.returncode, 0, proc.stderr[:500])

@@ -64,7 +64,7 @@ def data_dir(root: Path = ROOT) -> Path:
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
-        capture_output=True, text=True, timeout=300)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
 
 def git_commit(root: Path = ROOT) -> str:
@@ -193,7 +193,7 @@ def backup_local_changes(root: Path, files: list[str]) -> Path:
          "from_version": parse_version(root), "files": files,
          "copied_files": copied, "deleted_files": missing,
          "patch": "local-changes.patch"},
-        ensure_ascii=False, indent=2), encoding="utf-8")
+        ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     (target / "恢复说明.txt").write_text(
         "这是更新前自动备份的本地改动，更新不会删除本目录。\n\n"
         "恢复方法（二选一）：\n"
@@ -201,7 +201,7 @@ def backup_local_changes(root: Path, files: list[str]) -> Path:
         "2. 在程序目录执行 git apply local-changes.patch\n"
         "   （未跟踪的新文件不在补丁里，用方法 1 复制）。\n\n"
         f"备份文件共 {len(files)} 个，清单见 manifest.json。\n",
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     return target
 
 
@@ -289,7 +289,7 @@ def make_snapshot(root: Path = ROOT, now: datetime | None = None) -> dict:
         "db_existed": db_path.is_file(),
     }
     (target / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     return manifest
 
 
@@ -349,7 +349,7 @@ def smoke_import(python: str, root: Path = ROOT) -> tuple[bool, str]:
     try:
         result = subprocess.run(
             [python, "-c", "import app.main; print(app.__version__)"],
-            cwd=str(root), capture_output=True, text=True, timeout=120)
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"冒烟执行失败：{e}"
     if result.returncode != 0:
@@ -478,7 +478,7 @@ def main(argv=None, on_step=None) -> int:
              "snapshot_id": snapshot["id"],
              "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     (data_dir(root) / "upgrade-last.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     def rollback(reason: str) -> int:
         print(f"[回滚] {reason}，正在自动回滚到升级前状态…")
@@ -532,7 +532,7 @@ def main(argv=None, on_step=None) -> int:
         result = subprocess.run(
             [python, "-m", "pip", "install", "-q", "-r",
              str(root / "requirements.txt")],
-            cwd=str(root), capture_output=True, text=True, timeout=900)
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
         if result.returncode != 0:
             return rollback("依赖安装失败："
                             + (result.stderr or "")[-1000:])

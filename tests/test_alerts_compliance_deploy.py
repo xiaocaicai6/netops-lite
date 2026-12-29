@@ -48,7 +48,7 @@ def _ensure_backup_one():
         while (folder / filename).exists():
             counter += 1
             filename = time.strftime("%Y%m%d-%H%M%S") + f"-{counter}.txt"
-        (folder / filename).write_text(config_text, encoding="utf-8")
+        (folder / filename).write_text(config_text, encoding="utf-8", newline="\n")
         backup_id = db.execute(
             "INSERT INTO config_backups(device_id, device_name, filename, created_at, size, source)"
             " VALUES (?, ?, ?, ?, ?, ?)",
@@ -403,7 +403,7 @@ class TestCompliance(BaseTestCase):
         folder = db.CONFIG_DIR / str(device_id)
         folder.mkdir(parents=True, exist_ok=True)
         filename = f"test-{int(time.time() * 1000)}.txt"
-        (folder / filename).write_text(text, encoding="utf-8")
+        (folder / filename).write_text(text, encoding="utf-8", newline="\n")
         return db.execute(
             "INSERT INTO config_backups(device_id, device_name, filename,"
             " created_at, size, source) VALUES (?, ?, ?, ?, ?, 'manual')",

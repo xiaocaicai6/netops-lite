@@ -188,7 +188,7 @@ def _save_backup_row(device: dict, config_text: str, source: str,
     while (folder / filename).exists():
         counter += 1
         filename = time.strftime("%Y%m%d-%H%M%S") + f"-{counter}.txt"
-    (folder / filename).write_text(config_text, encoding="utf-8")
+    (folder / filename).write_text(config_text, encoding="utf-8", newline="\n")
     return db.execute(
         "INSERT INTO config_backups(device_id, device_name, filename,"
         " created_at, size, source, config_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",

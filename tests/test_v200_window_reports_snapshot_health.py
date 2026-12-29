@@ -326,7 +326,7 @@ class TestSnapshots(V200Base):
     def test_create_list_and_configs_packed(self):
         config_dir = Path(db.CONFIG_DIR)
         config_dir.mkdir(parents=True, exist_ok=True)
-        (config_dir / "core.cfg").write_text("sysname core", encoding="utf-8")
+        (config_dir / "core.cfg").write_text("sysname core", encoding="utf-8", newline="\n")
         manifest = snapshots.create_snapshot("manual", username="admin")
         self.assertEqual(manifest["reason_label"], "手动")
         self.assertGreater(manifest["db_size"], 0)
@@ -461,10 +461,10 @@ class TestUpgradeScript(unittest.TestCase):
             root = Path(tmp)
             (root / "app").mkdir()
             (root / "app" / "__init__.py").write_text(
-                '__version__ = "1.9.2"\n', encoding="utf-8")
+                '__version__ = "1.9.2"\n', encoding="utf-8", newline="\n")
             data = root / "data"
             (data / "configs").mkdir(parents=True)
-            (data / "configs" / "a.cfg").write_text("old", encoding="utf-8")
+            (data / "configs" / "a.cfg").write_text("old", encoding="utf-8", newline="\n")
             import sqlite3
             conn = sqlite3.connect(str(data / "netops.db"))
             conn.execute("CREATE TABLE t (v TEXT)")
@@ -479,7 +479,7 @@ class TestUpgradeScript(unittest.TestCase):
                 conn.commit()
                 conn.close()
                 (data / "configs" / "a.cfg").write_text("new",
-                                                        encoding="utf-8")
+                                                        encoding="utf-8", newline="\n")
                 result = self.upgrade.restore_snapshot_dir(
                     data / "snapshots" / manifest["id"], root)
             self.assertEqual(result["configs_restored"], 1)
@@ -496,12 +496,12 @@ class TestUpgradeScript(unittest.TestCase):
             root = Path(tmp)
             (root / "app").mkdir()
             (root / "app" / "__init__.py").write_text(
-                '__version__ = "2.0.0"\n', encoding="utf-8")
-            (root / "app" / "main.py").write_text("", encoding="utf-8")
+                '__version__ = "2.0.0"\n', encoding="utf-8", newline="\n")
+            (root / "app" / "main.py").write_text("", encoding="utf-8", newline="\n")
             ok, msg = self.upgrade.smoke_import(sys.executable, root)
             self.assertTrue(ok, msg)
             (root / "app" / "main.py").write_text(
-                "raise RuntimeError('boom')\n", encoding="utf-8")
+                "raise RuntimeError('boom')\n", encoding="utf-8", newline="\n")
             ok, msg = self.upgrade.smoke_import(sys.executable, root)
             self.assertFalse(ok)
             self.assertIn("boom", msg)

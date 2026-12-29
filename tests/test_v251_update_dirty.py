@@ -43,7 +43,7 @@ class RepoBase(unittest.TestCase):
     def git(self, cwd, *args):
         return subprocess.run(
             ["git", "-c", "core.quotepath=false", "-C", str(cwd), *args],
-            check=True, capture_output=True, text=True)
+            check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def make_repos(self, tmp):
         remote = Path(tmp) / "remote.git"
@@ -57,13 +57,13 @@ class RepoBase(unittest.TestCase):
         self.git(work, "config", "core.autocrlf", "false")
         (work / "app").mkdir()
         (work / "app" / "__init__.py").write_text(
-            '__version__ = "2.5.0"\n', encoding="utf-8")
+            '__version__ = "2.5.0"\n', encoding="utf-8", newline="\n")
         (work / "CHANGELOG.md").write_text(
             "# 更新日志\n\n## [2.5.0] - 2026-12-22\n\n旧版。\n",
-            encoding="utf-8")
-        (work / "code.py").write_text("line1\nline2\n", encoding="utf-8")
-        (work / "gone.py").write_text("to delete\n", encoding="utf-8")
-        (work / "run.sh").write_text("echo hi\n", encoding="utf-8")
+            encoding="utf-8", newline="\n")
+        (work / "code.py").write_text("line1\nline2\n", encoding="utf-8", newline="\n")
+        (work / "gone.py").write_text("to delete\n", encoding="utf-8", newline="\n")
+        (work / "run.sh").write_text("echo hi\n", encoding="utf-8", newline="\n")
         self.git(work, "add", "-A")
         self.git(work, "commit", "-qm", "v2.5.0")
         branch = self.git(work, "branch", "--show-current").stdout.strip()
@@ -81,7 +81,7 @@ class RepoBase(unittest.TestCase):
         for rel, content in files.items():
             path = other / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            path.write_text(content, encoding="utf-8", newline="\n")
         self.git(other, "add", "-A")
         self.git(other, "commit", "-qm", "upstream")
         self.git(other, "push", "-q", "origin", branch)
@@ -124,11 +124,11 @@ class TestClassifyAndAutoUpdate(RepoBase):
                                {"newfile.txt": "upstream version\n"})
             self.git(work, "fetch", "-q", "origin")
             (work / "code.py").write_text("line1\n本地改动\n",
-                                          encoding="utf-8")
+                                          encoding="utf-8", newline="\n")
             (work / "gone.py").unlink()
             (work / "newfile.txt").write_text("本地未跟踪版本\n",
-                                              encoding="utf-8")
-            (work / "notes.txt").write_text("与新版无关\n", encoding="utf-8")
+                                              encoding="utf-8", newline="\n")
+            (work / "notes.txt").write_text("与新版无关\n", encoding="utf-8", newline="\n")
             dirty = updater.classify_dirty(work)
             self.assertIn("code.py", dirty["real"])
             self.assertIn("gone.py", dirty["real"])
@@ -173,7 +173,7 @@ class TestClassifyAndAutoUpdate(RepoBase):
         """不点更新（取消）时本地文件保持原样，判定本身不动工作区。"""
         with tempfile.TemporaryDirectory() as tmp:
             _remote, work, _branch = self.make_repos(tmp)
-            (work / "code.py").write_text("本地改动\n", encoding="utf-8")
+            (work / "code.py").write_text("本地改动\n", encoding="utf-8", newline="\n")
             updater.classify_dirty(work)
             self.assertEqual((work / "code.py").read_text(encoding="utf-8"),
                              "本地改动\n")
@@ -241,7 +241,7 @@ class TestProgressBar(unittest.TestCase):
             try:
                 Path(tmp, "update-state.json").write_text(json.dumps(
                     {"backup_dir": "data/update-backup-20261222-102100",
-                     "from_version": "2.5.0"}), encoding="utf-8")
+                     "from_version": "2.5.0"}), encoding="utf-8", newline="\n")
                 steps = self_update.fresh_steps()
                 self_update.set_step(steps, "save_config", "done")
                 self_update.set_step(steps, "backup", "done")
@@ -295,7 +295,7 @@ if (!done.includes('7/7 步')) throw new Error('完成计数不对');
 console.log('progress-smoke-ok');
 """)
         result = subprocess.run(["node", "-e", script],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("progress-smoke-ok", result.stdout)
 

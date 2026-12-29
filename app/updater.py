@@ -43,7 +43,7 @@ class UpdateError(Exception):
 def _git(root: Path, *args: str, timeout: int = 120):
     return subprocess.run(
         ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def parse_version_text(text: str) -> str:
@@ -221,7 +221,7 @@ def backup_local_changes(root: Path, files: list[str],
         "patch": "local-changes.patch",
     }
     (target / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     (target / "恢复说明.txt").write_text(
         "这是更新前自动备份的本地改动，更新不会删除本目录。\n\n"
         "恢复方法（二选一）：\n"
@@ -229,7 +229,7 @@ def backup_local_changes(root: Path, files: list[str],
         "2. 在程序目录执行 git apply local-changes.patch\n"
         "   （未跟踪的新文件不在补丁里，用方法 1 复制）。\n\n"
         f"备份文件共 {len(files)} 个，清单见 manifest.json。\n",
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     return target
 
 
@@ -387,7 +387,7 @@ def _write_state(state: dict) -> None:
     try:
         state_path().parent.mkdir(parents=True, exist_ok=True)
         state_path().write_text(json.dumps(state, ensure_ascii=False, indent=2),
-                                encoding="utf-8")
+                                encoding="utf-8", newline="\n")
     except OSError:
         pass
 

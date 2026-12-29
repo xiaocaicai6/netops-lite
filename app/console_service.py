@@ -454,7 +454,7 @@ def create_console_session(device: dict, username: str, kind: str,
     path = transcript_dir() / f"session-{session_id}-{device.get('id')}.log"
     path.write_text(
         f"# Console 会话 #{session_id} 设备={device.get('name')} 类型={kind} "
-        f"操作人={username} 开始={db.now_iso()}\n", encoding="utf-8")
+        f"操作人={username} 开始={db.now_iso()}\n", encoding="utf-8", newline="\n")
     db.execute("UPDATE console_sessions SET transcript_path=? WHERE id=?",
                (str(path), session_id))
     return session_id, path

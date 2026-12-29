@@ -2,6 +2,30 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.0.6] - 2026-12-29
+
+中文 Windows 编码四反馈修复（累计反馈 4 次、此前未合入，本版
+一次按同类修全）：
+
+- **SNMP MIB UTF-8**：pysnmp 的 DirMibSource 用无 encoding 的
+  open 读含 © 等非 ASCII 的内置 MIB 源文件，中文 Windows 默认
+  GBK 解码抛 UnicodeDecodeError，SnmpEngine 一建就炸、SNMP
+  功能完全不可用。app/snmp.py 建引擎前幂等修补该读取为显式
+  UTF-8（errors=replace）；start.bat / scripts/upgrade.bat
+  另设 PYTHONUTF8=1 兜底整进程。
+- **updater git UTF-8**：_git 的 subprocess text=True 无
+  encoding，git 输出的 UTF-8 中文路径/提交信息在 GBK 下解码
+  报错，「检查更新」必挂。改显式 encoding="utf-8" +
+  errors="replace"；同类全仓扫描：scripts/upgrade.py、
+  scripts/self_update.py 及全部测试的文本模式子进程一并补齐，
+  全仓再无无 encoding 的 text=True / read_text / write_text。
+- **测速 elapsed=0 漏判**：瞬时返回时吞吐被守卫成 0，物理
+  上限判定被绕过，虚报 usage 也判通过。耗时为 0 却报出
+  completion token 直接判虚报，吞吐数字无效。
+- **test_v251 LF 写入**：write_text 无 newline="\n"，Windows
+  上 \n 变 \r\n，3 个用例必失败。全仓 app/scripts/tests
+  的 write_text 一并补 newline="\n"，并加 AST 扫描回归防复发。
+
 ## [3.0.5] - 2026-12-28
 
 安全加固修复版（v3.0.4 独立对抗审计补跑确认问题 + 审计中

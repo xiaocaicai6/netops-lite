@@ -50,7 +50,7 @@ class TestPinning(unittest.TestCase):
 
     def test_nonstandard_port_entry_name(self):
         hostkeys.ensure_pinned("10.0.0.2", 2222, fetch=lambda h, p, t: self.key1)
-        text = hostkeys.known_hosts_path().read_text()
+        text = hostkeys.known_hosts_path().read_text(encoding="utf-8")
         self.assertIn("[10.0.0.2]:2222", text)
         # 同 IP 的 22 端口是另一条记录，不应被误判为已固定
         _, first = hostkeys.ensure_pinned(

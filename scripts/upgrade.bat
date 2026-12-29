@@ -1,5 +1,6 @@
 @echo off
 chcp 65001 >nul
+set PYTHONUTF8=1
 rem ============================================================
 rem 天枢智能运维升级：先快照再更新，冒烟/自检失败自动回滚
 rem 用法：先停服务（start.bat 窗口 Ctrl+C，或 NSSM 停 NetOpsLite），

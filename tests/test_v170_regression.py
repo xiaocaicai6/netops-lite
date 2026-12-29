@@ -387,11 +387,11 @@ console.log('v1.7 DOM smoke OK');
         with tempfile.TemporaryDirectory() as tmp:
             script_path = Path(tmp) / "index-script.js"
             harness_path = Path(tmp) / "harness.js"
-            script_path.write_text(script, encoding="utf-8")
-            harness_path.write_text(textwrap.dedent(harness), encoding="utf-8")
+            script_path.write_text(script, encoding="utf-8", newline="\n")
+            harness_path.write_text(textwrap.dedent(harness), encoding="utf-8", newline="\n")
             proc = subprocess.run(
                 ["node", str(harness_path), str(script_path)],
-                cwd=ROOT, text=True, capture_output=True, timeout=30)
+                cwd=ROOT, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("v1.7 DOM smoke OK", proc.stdout)
 
